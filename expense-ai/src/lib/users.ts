@@ -20,6 +20,18 @@ export async function findUserByEmail(email: string) {
   });
 }
 
+export async function upsertSignedInUser(email: string, name: string) {
+  const normalizedEmail = normalizeEmail(email);
+  const existingUser = await findUserByEmail(normalizedEmail);
+
+  return existingUser
+    ? prisma.user.update({
+        where: { id: existingUser.id },
+        data: { email: normalizedEmail, name },
+      })
+    : prisma.user.create({ data: { email: normalizedEmail, name } });
+}
+
 export async function findUserByEmailWithSelect<T extends Prisma.UserSelect>(email: string, select: T) {
   const normalizedEmail = normalizeEmail(email);
 

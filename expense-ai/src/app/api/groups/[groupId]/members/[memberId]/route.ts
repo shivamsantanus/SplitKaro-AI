@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { ensureUserCanExitGroup } from "@/lib/group-membership";
 import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
@@ -64,7 +63,7 @@ export async function PATCH(
   { params }: { params: Promise<{ groupId: string; memberId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getAuthSession();
 
     if (!session?.user?.email) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
@@ -150,7 +149,7 @@ export async function DELETE(
   { params }: { params: Promise<{ groupId: string; memberId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getAuthSession();
 
     if (!session?.user?.email) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });

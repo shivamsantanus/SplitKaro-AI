@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { callAI } from "@/lib/ai-client";
 
@@ -280,7 +279,7 @@ export async function POST(
 ) {
   try {
     const [session, body, { groupId }] = await Promise.all([
-      getServerSession(authOptions),
+      getAuthSession(),
       req.json(),
       params,
     ]);

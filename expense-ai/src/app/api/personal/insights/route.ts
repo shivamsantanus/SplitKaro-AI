@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import { personalInsightsService } from "@/lib/personal-insights-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
@@ -16,7 +15,7 @@ function parseOptionalInt(value: string | null) {
 
 export async function GET(req: Request) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getAuthSession();
 
     if (!session?.user?.email) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });

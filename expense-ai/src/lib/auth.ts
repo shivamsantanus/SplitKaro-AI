@@ -2,7 +2,7 @@ import { NextAuthOptions } from "next-auth";
 import GoogleProvider from "next-auth/providers/google";
 import CredentialsProvider from "next-auth/providers/credentials";
 import prisma from "@/lib/prisma";
-import { findUserByEmail, normalizeEmail } from "@/lib/users";
+import { findUserByEmail, normalizeEmail, upsertSignedInUser } from "@/lib/users";
 
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60; // 30 days
 
@@ -14,8 +14,25 @@ const useSecureCookies =
 
 // Local-only login so Google OAuth isn't required for dev testing. Never
 // registered in production, so it cannot become a live auth bypass.
-const isDevCredentialsEnabled = process.env.NODE_ENV !== "production";
+export const isDevCredentialsEnabled = process.env.NODE_ENV !== "production";
 const DEV_LOGIN_PASSWORD = (process.env.DEV_LOGIN_PASSWORD ?? "password").trim();
+
+export async function authorizeDevLogin(rawEmail: string, password: string) {
+  if (!isDevCredentialsEnabled) return null;
+  if (!rawEmail || !password) return null;
+  if (password.trim() !== DEV_LOGIN_PASSWORD) return null;
+
+  const email = normalizeEmail(rawEmail);
+  if (!email.includes("@")) return null;
+
+  const name = email.split("@")[0];
+  const existingUser = await findUserByEmail(email);
+  const dbUser = existingUser
+    ? await prisma.user.update({ where: { id: existingUser.id }, data: { name } })
+    : await prisma.user.create({ data: { email, name } });
+
+  return { id: dbUser.id, email: dbUser.email, name: dbUser.name };
+}
 
 const devCredentialsProvider = CredentialsProvider({
   id: "dev-credentials",
@@ -25,19 +42,7 @@ const devCredentialsProvider = CredentialsProvider({
     password: { label: "Password", type: "password" },
   },
   async authorize(credentials) {
-    if (!credentials?.email || !credentials.password) return null;
-    if (credentials.password.trim() !== DEV_LOGIN_PASSWORD) return null;
-
-    const email = normalizeEmail(credentials.email);
-    if (!email.includes("@")) return null;
-
-    const name = email.split("@")[0];
-    const existingUser = await findUserByEmail(email);
-    const dbUser = existingUser
-      ? await prisma.user.update({ where: { id: existingUser.id }, data: { name } })
-      : await prisma.user.create({ data: { email, name } });
-
-    return { id: dbUser.id, email: dbUser.email, name: dbUser.name };
+    return authorizeDevLogin(credentials?.email ?? "", credentials?.password ?? "");
   },
 });
 
@@ -90,15 +95,7 @@ export const authOptions: NextAuthOptions = {
           typeof profile.name === "string" && profile.name
             ? profile.name
             : email.split("@")[0];
-        const existingUser = await findUserByEmail(email);
-        const dbUser = existingUser
-          ? await prisma.user.update({
-              where: { id: existingUser.id },
-              data: { email, name },
-            })
-          : await prisma.user.create({
-              data: { email, name, password: undefined },
-            });
+        const dbUser = await upsertSignedInUser(email, name);
         token.sub = dbUser.id;
         token.id = dbUser.id;
         token.email = dbUser.email;

@@ -1,12 +1,11 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import { parseExpensesFromText } from "@/lib/telegram-expense-parser";
 
 export async function POST(req: Request) {
   try {
     const [session, body] = await Promise.all([
-      getServerSession(authOptions),
+      getAuthSession(),
       req.json(),
     ]);
 

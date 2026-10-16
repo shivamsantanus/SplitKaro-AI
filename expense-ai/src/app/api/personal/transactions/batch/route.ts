@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import { personalTransactionService } from "@/lib/personal-transaction-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { invalidatePersonalCaches } from "@/lib/cache-invalidation";
@@ -8,7 +7,7 @@ import { invalidatePersonalCaches } from "@/lib/cache-invalidation";
 export async function POST(req: Request) {
   try {
     const [session, body] = await Promise.all([
-      getServerSession(authOptions),
+      getAuthSession(),
       req.json(),
     ]);
 

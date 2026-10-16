@@ -329,6 +329,42 @@ This is the backend/frontend separation direction for the next architecture pass
 - move analytics next
 - split dashboard routes after backend contracts are stable
 
+## Native Mobile App Roadmap (Android + iOS, React Native)
+
+The PWA stays. A native app is added alongside it, reusing the same backend.
+
+### Approach
+
+- React Native with Expo (managed workflow, EAS Build/Submit), TypeScript strict
+- Expo Router for navigation, TanStack Query for server state (same as web)
+- Lives in the same repo at `mobile/`, beside `expense-ai/`, so the web build and Vercel are unaffected
+- Types, locale files and debt/split math are shared with the web app (mechanism decided in Phase 5)
+- The Next.js API remains the single backend. No separate server for mobile.
+
+### Backend changes required (do these first)
+
+- **Token auth for mobile.** NextAuth cookie sessions do not suit native. Add a mobile sign-in route that accepts a Google ID token from the native Google Sign-In SDK, verifies it, and returns a signed access token plus a refresh token.
+- **Bearer support in API routes.** Session validation currently uses `getServerSession`. Add one shared helper that accepts either the cookie session or `Authorization: Bearer`, and keep deriving `userId` from the verified token only.
+- **API versioning.** Mobile builds in the wild cannot be updated instantly. Keep response shapes backward compatible, or add `/api/v1/*` before breaking changes.
+- **Real-time.** SSE over Redis is unreliable in the background on mobile. Use SSE while the app is foregrounded and push notifications (Expo Notifications, FCM + APNs) otherwise. Add a `DeviceToken` model and publish pushes next to the existing Redis publish step.
+- **Rate limiting** on the new auth routes.
+
+### Native-specific wins
+
+- UPI: `upi://pay` with pre-filled params works through Android Intents, so the PWA copy-paste flow can be replaced on Android. iOS keeps bare app schemes (`phonepe://`, `tez://`, `paytmmp://`) with copy-paste.
+- Voice and message-share input: native speech recognition and the OS share sheet (add expenses from a shared message).
+- Biometric app lock, secure token storage (`expo-secure-store`), receipt camera.
+- Optional offline queue for expenses created without network.
+
+### Phases
+
+The detailed, one-chat-per-phase plan with status and handoff notes lives in [docs/native-app/PHASES.md](../docs/native-app/PHASES.md). The Expo app is at `mobile/` in the repo root, next to `expense-ai/`.
+
+### Open decisions
+
+- Whether to share UI primitives with the web (NativeWind) or keep the UI fully native
+- Minimum OS versions and Apple Developer / Play Console account ownership
+
 ## Environment Variables
 
 Set these before running the app.

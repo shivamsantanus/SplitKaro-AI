@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import { getExpenseCategoryLabel } from "@/lib/expense-categories";
 import { getIncomeCategoryLabel } from "@/lib/income-categories";
 import { personalTransactionService } from "@/lib/personal-transaction-service";
@@ -18,7 +17,7 @@ function parseOptionalInt(value: string | null) {
 
 export async function GET(req: Request) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getAuthSession();
 
     if (!session?.user?.email) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });

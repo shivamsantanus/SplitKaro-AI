@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
 import { randomUUID } from "crypto";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { publishGroupEvent } from "@/lib/realtime";
 import { invalidateGroupCaches } from "@/lib/cache-invalidation";
@@ -15,7 +14,7 @@ export async function POST(
   { params }: { params: Promise<{ groupId: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getAuthSession();
 
     if (!session?.user?.email) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });

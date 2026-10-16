@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { groupSettlementService } from "@/lib/group-settlement-service";
 import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
@@ -9,7 +8,7 @@ import { findUserByEmailWithSelect } from "@/lib/users";
 
 export async function POST(req: Request) {
   try {
-    const session = await getServerSession(authOptions);
+    const session = await getAuthSession();
 
     if (!session?.user?.email) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });

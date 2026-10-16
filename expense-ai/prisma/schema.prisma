@@ -43,9 +43,34 @@ model User {
   settlementsReceived Settlement[]    @relation("SettlementReceiver")
   activities          Activity[]
   placeholderGuests   User[]          @relation("UserPlaceholders")
+  mobileSessions      MobileSession[]
 
   @@index([placeholderGroupId])
   @@index([placeholderOwnerId])
+}
+
+// One row per signed-in native app install. Refresh tokens are
+// "<id>.<secret>" and rotate on every refresh; only SHA-256 hashes are stored.
+// rotationKey derives each successor, so any older token can be proven to
+// belong to this session (reuse detection) without storing every hash.
+model MobileSession {
+  id                       String    @id @default(uuid())
+  refreshTokenHash         String
+  previousRefreshTokenHash String?
+  rotationKey              String
+  generation               Int       @default(0)
+  rotatedAt                DateTime?
+  provider                 String    @default("google") // "google" | "dev"
+  platform                 String?
+  deviceName               String?
+  expiresAt                DateTime
+  lastUsedAt               DateTime  @default(now())
+  createdAt                DateTime  @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String
+
+  @@index([userId, expiresAt])
 }
 
 model Group {
