@@ -48,8 +48,12 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 ```
 
 - Process env beats `.env`.
+- **Redis:** `.env` `REDIS_URL` is a **cloud Redis Labs instance, probably shared with production**, and this machine has no local Redis, Docker or WSL. Every test shell must override `REDIS_URL=redis://127.0.0.1:<port>` and point it at a local stand-in.
+  - Until `scripts/dev-redis.mjs` exists (Phase 1, first step), the auth e2e can run with `REDIS_URL` pointed at a dead port. The rate limiter fails open in about 0.5 s, and `/api/me` doesn't use the cache.
+  - Routes that read or write the cache hang without a real stand-in.
+- **Outbound services:** also override `WHATSAPP_ACCESS_TOKEN`, `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` with dummies, so tests never send anything.
+- The seed script only deletes cache keys for the fixed test-user and test-group ids. It refuses non-local DB hosts, but it does **not** check the Redis host.
 - The local cluster runs in IST while Prisma stores UTC, so use `now() at time zone 'utc'` in manual SQL.
-- The seed script clears local Redis cache keys.
 - Stop the cluster when done: `pg_ctl -D <scratch>/pgdata stop`.
 
 ### Conventions
@@ -114,7 +118,8 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 2. The URL scheme (e.g. `splitkaro`).
 
 **Scope:**
-- **First, Q2: make the dev login safe to expose on the LAN.** Right now any `next dev` with the default `.env` lets anyone who can reach it sign in as **any live user** with the dev password, and renames existing users. That covers both the web dev login and `/api/mobile/auth/dev`. Before running the dev server on the LAN for a phone:
+- **First, add `expense-ai/scripts/dev-redis.mjs`.** This is a tiny in-memory RESP2 server (no dependencies) so tests never touch the cloud Redis. Commands: GET, SET (with EX), SETEX, DEL, KEYS, EXPIRE, TTL, INCR, MULTI/EXEC, PUBLISH, SUBSCRIBE/UNSUBSCRIBE, and `+OK` for `CLIENT`/`SELECT`, the node-redis v5 handshake. Also give `seed-test-users.mjs` a Redis-host guard to match its DB-host guard. Then update the recipe above to use them.
+- **Q2: make the dev login safe to expose on the LAN.** Right now any `next dev` with the default `.env` lets anyone who can reach it sign in as **any live user** with the dev password, and renames existing users. That covers both the web dev login and `/api/mobile/auth/dev`. Before running the dev server on the LAN for a phone:
   - require an explicit opt-in such as `ALLOW_DEV_LOGIN=1`;
   - refuse dev login when `DATABASE_URL` isn't a local host;
   - ~~add the same host guard to `scripts/seed-test-users.mjs`~~. Done in `4e22b54` (seed and `mint-test-session.mjs`); reuse that check for the dev login.
