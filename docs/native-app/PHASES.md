@@ -117,7 +117,7 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 - **First, Q2: make the dev login safe to expose on the LAN.** Right now any `next dev` with the default `.env` lets anyone who can reach it sign in as **any live user** with the dev password, and renames existing users. That covers both the web dev login and `/api/mobile/auth/dev`. Before running the dev server on the LAN for a phone:
   - require an explicit opt-in such as `ALLOW_DEV_LOGIN=1`;
   - refuse dev login when `DATABASE_URL` isn't a local host;
-  - add the same host guard to `scripts/seed-test-users.mjs`.
+  - ~~add the same host guard to `scripts/seed-test-users.mjs`~~. Done in `4e22b54` (seed and `mint-test-session.mjs`); reuse that check for the dev login.
 
   Ask the user before changing the web dev-login behaviour, because `TEST_USERS.md` documents it.
 - Remove template demo code. Set `app.json` identity (name, slug, scheme, bundle id/package, splash and icon placeholders).
@@ -350,7 +350,7 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 1. Back up Supabase, or confirm point-in-time recovery is available.
 2. Confirm Preview deployments can't touch the production DB.
 3. Review every pending migration's SQL. They should all be additive.
-   - **Q18:** the new solo-participant validation rejects edits to some existing live expenses. Size the impact with a read-only count on a Supabase snapshot or replica first.
+   - **Q18:** the solo-participant validation is already live (shipped to production via `main` in `4e22b54`, 2026-10-16, with the WhatsApp webhook signature check). Existing solo expenses with a group guest, another user's guest or a duplicate participant can't be edited. If users report it, size the impact with a read-only count on a Supabase snapshot or replica.
 4. Deploy at a low-traffic time, and check the `/api/mobile/auth/*` routes before the app goes live.
 
 **API compatibility rule from here on:** old app versions stay installed for months, so never remove or rename response fields. Add new ones, or introduce `/api/v1/*`.
