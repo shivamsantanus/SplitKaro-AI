@@ -11,7 +11,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 |---|---|---|
 | 0 | Backend token auth for mobile | ✅ Done (2026-10-16) |
 | 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
-| 2 | Google sign-in (+ Sign in with Apple for iOS) | ⬜ Next (after the urgent email-wildcard fix below) |
+| 2 | Google sign-in (+ Sign in with Apple for iOS) | ⬜ Next |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
@@ -24,7 +24,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 
 Phases 3–4 are backend-only and independent of the app phases. Phase 3 addresses suspected privacy leaks in the **live web app**, so consider running it before Phase 2. `Q<n>` references point to `API_CONTRACT.md` §8 Open questions.
 
-> **Urgent, found in Phase 1 (live web app):** email lookups match `_` and `%` as wildcards, which can let a Google sign-in land on someone else's account. See the first item of Phase 3. Fix it on `main` before other work.
+> **Found in Phase 1, fixed 2026-10-17 (live web app):** email lookups matched `_` and `%` as wildcards, so a Google sign-in could land on someone else's account. Shipped in `6ea9735`. The optional read-only audit for past takeovers is the first item of Phase 3.
 
 ---
 
@@ -191,7 +191,7 @@ Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` ex
   - Airplane mode: an offline banner, clear "Can't reach the server" errors, no crash and no sign-out, including during an expired-token refresh and on a cold start while offline. After reconnecting, the kept refresh token rotated normally.
   - Logout offline: login screen at once, and still after a cold start. The server session survives until it expires, as documented. Logout online calls `/logout` (204) and deletes the row.
   - `npm run typecheck`, `CI=1 npx expo lint --max-warnings 0` and `npx expo-doctor` (20/20) are clean. Backend `tsc` and eslint on the touched files are clean, and e2e is 45/45 twice back to back.
-  - Reviewed by a 4-lens adversarial review workflow: 11 confirmed findings, 10 fixed in this phase. The 11th is the live-app email-wildcard bug (Phase 3, first item).
+  - Reviewed by a 4-lens adversarial review workflow: 11 confirmed findings, 10 fixed in this phase. The 11th, the live-app email-wildcard bug, was fixed separately on `main` (`6ea9735`) and merged back.
 - **Not verified:**
   - The real splash screen: Expo Go and dev builds show the app icon, so check it in a release build (Phase 11).
   - iOS: there is no Mac here.
@@ -233,13 +233,11 @@ Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` ex
 **Method:** for each item, **reproduce it first** against the local test DB, with a script or curl added to `expense-ai/scripts/` where useful. Then fix it in the route or service, and re-run to show the fix. If a claim doesn't reproduce, record that and move on. No schema changes are expected; if one becomes necessary, stop and ask.
 
 **Scope:**
-- **Email lookups treat `_` and `%` as wildcards. Live account-takeover risk; do this first, on `main`.** Found and reproduced in Phase 1.
-  - Prisma compiles `email: { equals, mode: "insensitive" }` to a bare `ILIKE`. On the local test DB, `findUserByEmail("a_rav@splitkaro.test")` and `("aar%@…")` both return aarav.
-  - Google sign-in resolves users through `upsertSignedInUser` → `findUserByEmail`. A verified Google account whose email has `_` (or `%`) where the victim's has any character (e.g. `a_rav@x.com` matches `aarav@x.com`) signs in **as the victim**.
-  - `upsertSignedInUser` then overwrites the victim's `email` and `name` with the attacker's, so the victim's own next sign-in no longer matches and they lose the account.
-  - The same lookup backs `/api/users/find`, adding members by email, and every route that resolves the caller by `session.user.email`.
-  - Fix: escape `\`, `%` and `_` in one helper in `src/lib/users.ts` used by every insensitive email filter, or compare `lower(email)`.
-  - Reproduce before and after. Recheck the escaping if Prisma is upgraded.
+- ✅ **Email lookups treated `_` and `%` as wildcards (live account-takeover risk).** Found in Phase 1. Fixed in `6ea9735` and shipped to production through `main` on 2026-10-17 (Vercel deploy succeeded).
+  - Cause: Prisma compiles `email: { equals, mode: "insensitive" }` to a bare `ILIKE`. A Google sign-in as `a_rav@x.com` landed on `aarav@x.com`'s account and overwrote its email and name. The same lookup resolved the caller's session email in every route.
+  - Fix: every case-insensitive email filter now goes through `emailMatches()` in `src/lib/users.ts`. It matches the exact lowercase address, or an escaped case-insensitive pattern for older mixed-case rows.
+  - Verified before and after on local DBs, on `main` and on this branch after merging: 7 attack cases blocked; legitimate lookups, adding members and the caller's own routes unchanged; e2e 45/45. **Recheck the escaping if Prisma is upgraded.**
+  - **Open follow-up (user decision):** the fix stops new takeovers but can't undo one that already happened. A **read-only** query on production (or a snapshot) can look for a user whose email, used as an `ILIKE` pattern, matches another user's email.
 - **Q4:** a member who left or was removed can still read group detail, including UPI IDs, from cache. `GET /api/groups/:id` serves the cache before checking membership, and leave/remove don't clear the departed member's cache key.
 - **Q3:** `POST /api/groups/:id/parse` has no membership check, length cap or rate limit. It returns member user ids and sends member names to Gemini. Malformed JSON gives 500 before the auth check.
 - **Q9:** guests can be promoted to admin. Adding by email is open to any member and ignores archived groups. Archived groups still accept expenses and settlements. Ask the user which of these are intended.
