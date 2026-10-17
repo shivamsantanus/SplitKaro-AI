@@ -8,3 +8,5 @@ obj/
 .vscode/
 
 package-lock.json
+# The app builds on EAS from the repo, so its dependency versions must be pinned.
+!mobile/package-lock.json

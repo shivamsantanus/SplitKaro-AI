@@ -2,6 +2,7 @@
   "expo": {
     "name": "SplitKaro AI",
     "slug": "splitkaro-ai",
+    "owner": "luckythesinners-team",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
@@ -38,6 +39,11 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "extra": {
+      "eas": {
+        "projectId": "ef9d6f71-9fcb-4d0f-a50f-2dadeeb35551"
+      }
     }
   }
 }

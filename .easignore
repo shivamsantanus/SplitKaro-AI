@@ -1,0 +1,37 @@
+# EAS Build uploads from the repository root. When this file exists, EAS uses it
+# INSTEAD of every .gitignore, and eas-cli on Windows ignores nested .gitignore
+# files anyway (it compares backslash paths with forward-slash prefixes). So list
+# everything here: only mobile/ is needed to build the app.
+
+.git
+node_modules
+.vs
+.vscode
+.claude
+
+# The web app, docs and anything else outside the app
+expense-ai
+docs
+
+# Generated native projects and build output
+mobile/android
+mobile/ios
+mobile/.expo
+mobile/dist
+mobile/web-build
+mobile/modules/*/android/build
+mobile/modules/*/android/.cxx
+mobile/expo-env.d.ts
+*.tsbuildinfo
+
+# Local config and secrets: EAS gets non-secret values from EAS environment variables
+.env
+.env.*
+!mobile/.env.example
+*.keystore
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
