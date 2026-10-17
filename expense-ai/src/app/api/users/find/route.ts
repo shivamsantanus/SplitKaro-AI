@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { normalizeEmail } from "@/lib/users";
+import { emailMatches } from "@/lib/users";
 
 export async function GET(req: Request) {
   try {
@@ -21,10 +21,7 @@ export async function GET(req: Request) {
     const user = await prisma.user.findFirst({
       where: {
         isPlaceholder: false,
-        email: {
-          equals: normalizeEmail(email),
-          mode: "insensitive",
-        },
+        ...emailMatches(email),
       },
       select: {
         id: true,
