@@ -12,7 +12,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 0 | Backend token auth for mobile | ✅ Done (2026-10-16) |
 | 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
 | 2 | Google sign-in, Android (iOS + Sign in with Apple deferred) | ✅ Done (2026-10-17): code and backend tests; the real-account check moved to 2A |
-| 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ⬜ Next |
+| 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | 🟡 In progress: Google client + real sign-in done; error states, Playground token, EAS left |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
@@ -311,6 +311,23 @@ node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MO
 ## Phase 2A — Accounts & credentials (guided, one account at a time)
 
 **Goal:** finish Phase 2's real-account acceptance by setting up the external accounts with the user.
+
+**Progress (2026-10-17, done in the Phase 2 chat at the user's request):**
+- ✅ **Step 1, Google Cloud.**
+  - The website's OAuth project is **Split-Karo** (number `701058166095`, ID `split-karo-491319`), with web client `701058166095-pv52…`.
+  - Android client "SplitKaro Android" was created there for `com.splitkaro.app` with SHA-1 `9D:05:…:FB:23`.
+  - A first attempt landed in another project (`94765799379`, a Firebase one) and was deleted. The user can open Split-Karo with their own Google account. The git history suggests Anurag set up Google login (`441d9db`).
+- ✅ **Step 2, real sign-in**, on the user's **physical phone**: Redmi 9 (M2004J19C), Android 12 / MIUI, Play services 26.32. Run over USB with `adb reverse tcp:8081 tcp:8081` and `adb reverse tcp:3100 tcp:3100`, and `EXPO_PUBLIC_API_URL=http://localhost:3100` in `.env.local`. The server ran without the JWKS mock.
+  - `shivamtrialss@gmail.com` was pre-inserted as a "website" user. A real Google sign-in returned 200 and landed on **that same user id**; still one row, and the name became the Google name (Q16).
+  - Session row: `google` / `android` / `M2004J19C`.
+  - Force-stop and cold start: still signed in (only `GET /api/me 200`, no new sign-in).
+  - Sign out: `/logout` 204 and the credential state cleared. Signing in again gave 200, with one session row left.
+- ⚠️ **Opening the dev build from the launcher icon crashes on this phone.** The crash is `IllegalArgumentException: Activity client record must not be null`, in framework code only. Cause: expo-dev-launcher's `DevLauncherController` (in `src/debug`, so dev builds only) restarts MainActivity with `CLEAR_TASK` right after launch, and Android 12/MIUI trips over it. The Android 16 emulator didn't crash. Workarounds while testing: reopen from Recents, or `adb shell am start -a android.intent.action.VIEW -d "exp+splitkaro-ai://?__expo_url=http%3A%2F%2Flocalhost%3A8081"`. **Phase 11:** confirm a release build opens from the icon on this phone.
+- Note: `expo run:android --device <serial>` builds only that device's ABI. The emulator APK (x86_64) won't install on the phone (`INSTALL_FAILED_NO_MATCHING_ABIS`), so rebuild per device type. On MIUI the install can drop the USB connection mid-way; `adb install -r` the APK again.
+- **Remaining for 2A:**
+  - Step 2's error states with a real account: server stopped, the mock in outage mode (503), and an unregistered key.
+  - Step 3: a wrong-audience token from the Playground.
+  - Step 4: Expo/EAS.
 
 **How to run it:** take one account at a time.
 - First ask whether the account exists.

@@ -89,6 +89,16 @@ are off (the default). `plugins/with-windows-cmake-object-path.js` sets
 `expo.android.cmakeObjectPathMax=0` when prebuild runs on Windows, so CMake hashes long
 object names instead. EAS (Linux) builds keep Expo's default.
 
+**A physical phone over USB** (USB debugging on). This skips Wi-Fi and firewall setup:
+
+```bash
+adb reverse tcp:8081 tcp:8081      # Metro
+adb reverse tcp:3100 tcp:3100      # API server; set EXPO_PUBLIC_API_URL=http://localhost:3100
+npx expo run:android --device <serial from "adb devices">
+```
+
+The forwarding resets whenever the USB connection drops, so re-run the two `adb reverse` lines after a reconnect. A dev build is built for one CPU architecture, so an emulator APK won't install on a phone; build per device. On Android 12 (MIUI), opening a **dev** build from the launcher icon can crash inside expo-dev-launcher; reopen it from Recents instead (see Phase 2A in `PHASES.md`).
+
 **Testing offline on an emulator.** Load the bundle over the adb tunnel, so airplane mode
 cuts only the API and Google, not Metro:
 
