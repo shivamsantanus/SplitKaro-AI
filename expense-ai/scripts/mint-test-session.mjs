@@ -9,9 +9,14 @@ const MAX_AGE = 30 * 24 * 60 * 60;
 
 const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+// Prisma connects to a ?host= query parameter in preference to the URL's host, so the
+// URL only counts as local when both are; otherwise this returns the non-local one.
 function databaseHost() {
   try {
-    return new URL(process.env.DATABASE_URL ?? "").hostname;
+    const url = new URL(process.env.DATABASE_URL ?? "");
+    const hostParams = url.searchParams.getAll("host");
+    if (hostParams.length > 1) return "multiple ?host= parameters";
+    return [url.hostname, ...hostParams].find((host) => !LOCAL_DB_HOSTS.has(host)) ?? url.hostname;
   } catch {
     return "";
   }
@@ -58,7 +63,9 @@ async function main() {
   const token = await encode({
     secret,
     maxAge: MAX_AGE,
-    token: { sub: user.id, id: user.id, email: user.email, name: user.name },
+    // Tagged like a dev-login cookie, so any server with dev login off (production
+    // included, if it ever shared this secret) rejects it.
+    token: { sub: user.id, id: user.id, email: user.email, name: user.name, provider: "dev-credentials" },
   });
 
   // Must match the cookie name in src/lib/auth.ts, which keys off the

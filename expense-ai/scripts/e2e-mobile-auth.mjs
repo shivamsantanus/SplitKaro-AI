@@ -2,6 +2,7 @@
 // against a throwaway local Postgres, never the live Supabase DB.
 // Recipe: docs/native-app/PHASES.md -> "Local test database".
 // Usage (from expense-ai/): node scripts/e2e-mobile-auth.mjs
+// (server on http://localhost:3100; set E2E_BASE_URL for an --experimental-https one)
 import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -11,7 +12,7 @@ require("dotenv").config({ quiet: true });
 const { encode } = require("next-auth/jwt");
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-const BASE = process.env.E2E_BASE_URL ?? "https://localhost:3100";
+const BASE = process.env.E2E_BASE_URL ?? "http://localhost:3100";
 const PG_PORT = process.env.E2E_PG_PORT ?? "55432";
 const PSQL = `psql -h localhost -p ${PG_PORT} -U postgres -d splitkaro_test -tAc`;
 
@@ -25,8 +26,12 @@ const check = (name, ok, extra = "") => {
 const sql = (q) =>
   execSync(`${PSQL} "${q.replaceAll("now()", "(now() at time zone 'utc')").replace(/"/g, '\\"')}"`).toString().trim();
 
+// The auth limit is 30/min per x-forwarded-for, and one run makes ~20 dev logins,
+// so each run gets its own bucket or back-to-back runs fail with 429.
+const RUN_CLIENT_IP = `e2e-${randomUUID()}`;
+
 async function call(path, { method = "POST", body, bearer, cookie } = {}) {
-  const headers = { "Content-Type": "application/json" };
+  const headers = { "Content-Type": "application/json", "X-Forwarded-For": RUN_CLIENT_IP };
   if (bearer !== undefined) headers.Authorization = `Bearer ${bearer}`;
   if (cookie) headers.Cookie = cookie;
   const res = await fetch(BASE + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -42,6 +47,13 @@ const rowCount = (where) => Number(sql(`select count(*) from "MobileSession" whe
 
 for (let i = 0; i < 90; i++) {
   try { await fetch(BASE + "/api/me"); break; } catch { await new Promise((r) => setTimeout(r, 2000)); }
+}
+
+// Checked before the marker probe, whose dev-provider token is also rejected when dev
+// login is off. An empty body gets a 400 before the route touches the DB.
+if ((await call("/api/mobile/auth/dev", { body: {} })).status === 404) {
+  console.error(`ABORT: dev login is off on ${BASE}. Start the server with ALLOW_DEV_LOGIN=1 and a local DATABASE_URL.`);
+  process.exit(1);
 }
 
 // Safety probe before any write through the server: a marker user that exists
@@ -66,8 +78,11 @@ sql(`delete from "MobileSession"`);
 sql(`delete from "User" where email = 'cascade-check@splitkaro.test'`);
 
 // 1. login + use
+sql(`update "User" set name = 'Kabir Custom' where email = 'kabir@splitkaro.test'`);
 const login = await devLogin("kabir@splitkaro.test", { platform: "android", deviceName: "  Pixel 8  " });
 check("dev login returns tokens", login.status === 200 && login.json?.accessToken && login.json?.refreshToken, String(login.status));
+check("dev login keeps an existing user's name", sql(`select name from "User" where email = 'kabir@splitkaro.test'`) === "Kabir Custom");
+sql(`update "User" set name = 'kabir' where email = 'kabir@splitkaro.test'`);
 const R1 = login.json.refreshToken;
 check("row stored with provider=dev, trimmed device, hash not raw token",
   sql(`select provider||'|'||platform||'|'||"deviceName" from "MobileSession" where "refreshTokenHash" <> '${R1}' limit 1`) === "dev|android|Pixel 8"

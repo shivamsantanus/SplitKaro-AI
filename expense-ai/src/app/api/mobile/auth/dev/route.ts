@@ -6,7 +6,8 @@ import { getClientIp, isRateLimited } from "@/lib/rate-limit";
 export const runtime = "nodejs";
 
 // Mirrors the web dev-credentials login so the app can be tested without
-// Google OAuth. Returns 404 in production so it is not a live auth bypass.
+// Google OAuth. Returns 404 unless dev login is enabled (non-production,
+// ALLOW_DEV_LOGIN=1 and a local DB), so it is not a live auth bypass.
 export async function POST(req: Request) {
   if (!isDevCredentialsEnabled) {
     return NextResponse.json({ message: "Not found" }, { status: 404 });

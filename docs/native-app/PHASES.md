@@ -10,8 +10,8 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Backend token auth for mobile | ✅ Done (2026-10-16) |
-| 1 | App shell, auth flow (dev login), API client | ⬜ Next |
-| 2 | Google sign-in (+ Sign in with Apple for iOS) | ⬜ |
+| 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
+| 2 | Google sign-in (+ Sign in with Apple for iOS) | ⬜ Next (after the urgent email-wildcard fix below) |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
@@ -23,6 +23,8 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 11 | Release: store builds, privacy, production backend rollout | ⬜ |
 
 Phases 3–4 are backend-only and independent of the app phases. Phase 3 addresses suspected privacy leaks in the **live web app**, so consider running it before Phase 2. `Q<n>` references point to `API_CONTRACT.md` §8 Open questions.
+
+> **Urgent, found in Phase 1 (live web app):** email lookups match `_` and `%` as wildcards, which can let a Google sign-in land on someone else's account. See the first item of Phase 3. Fix it on `main` before other work.
 
 ---
 
@@ -41,18 +43,25 @@ initdb -D <scratch>/pgdata -U postgres --auth=trust -E UTF8
 pg_ctl -D <scratch>/pgdata -o "-p 55432" -l <scratch>/pg.log -w start
 psql -h localhost -p 55432 -U postgres -c "create database splitkaro_test"
 cd expense-ai
-export DATABASE_URL=postgresql://postgres@localhost:55432/splitkaro_test DIRECT_URL=$DATABASE_URL
+node scripts/dev-redis.mjs                        # separate terminal: in-memory Redis on 127.0.0.1:6399
+export DATABASE_URL=postgresql://postgres@localhost:55432/splitkaro_test
+export DIRECT_URL=$DATABASE_URL REDIS_URL=redis://127.0.0.1:6399 ALLOW_DEV_LOGIN=1 \
+  WHATSAPP_ACCESS_TOKEN=dummy TELEGRAM_BOT_TOKEN=dummy GEMINI_API_KEY=dummy
 npx prisma migrate deploy && node scripts/seed-test-users.mjs
-npx next dev --experimental-https -p 3100        # same shell, so the env overrides .env
-node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the server is on another DB
+npx next dev -H 0.0.0.0 -p 3100                   # same shell, so the env overrides .env
+node scripts/e2e-mobile-auth.mjs                  # 45 checks, against http://localhost:3100
 ```
 
-- Process env beats `.env`.
-- **Redis:** `.env` `REDIS_URL` is a **cloud Redis Labs instance, probably shared with production**, and this machine has no local Redis, Docker or WSL. Every test shell must override `REDIS_URL=redis://127.0.0.1:<port>` and point it at a local stand-in.
-  - Until `scripts/dev-redis.mjs` exists (Phase 1, first step), the auth e2e can run with `REDIS_URL` pointed at a dead port. The rate limiter fails open in about 0.5 s, and `/api/me` doesn't use the cache.
-  - Routes that read or write the cache hang without a real stand-in.
-- **Outbound services:** also override `WHATSAPP_ACCESS_TOKEN`, `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` with dummies, so tests never send anything.
-- The seed script only deletes cache keys for the fixed test-user and test-group ids. It refuses non-local DB hosts, but it does **not** check the Redis host.
+Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` expands before `DATABASE_URL` is set, and `prisma migrate deploy` uses `DIRECT_URL`.
+
+- Process env beats `.env`. The server and the e2e script both read `DEV_LOGIN_PASSWORD` from `.env`; if you override it, override it in both shells.
+- **Plain HTTP on purpose:** a phone or emulator can't trust `--experimental-https`'s self-signed cert. The same server serves the app (`http://10.0.2.2:3100` from the emulator) and the e2e script. If you run `--experimental-https` instead (for the browser web app), set `E2E_BASE_URL=https://localhost:3100`.
+- **One `next dev` per checkout:** Next 16 holds a lock in `.next/dev`, so a second server in `expense-ai/` exits at once. Stop the running one first.
+- **Dev login** needs `ALLOW_DEV_LOGIN=1` and a local `DATABASE_URL` host (see `expense-ai/TEST_USERS.md`). With either missing, the e2e script aborts with a message saying so.
+- **Redis:** `.env` `REDIS_URL` is a **cloud Redis Labs instance, probably shared with production**, and this machine has no local Redis, Docker or WSL. Every test shell must set `REDIS_URL=redis://127.0.0.1:6399` and run `scripts/dev-redis.mjs` (no dependencies, loopback only, data lives in memory until it exits).
+- **Outbound services:** the dummy `WHATSAPP_ACCESS_TOKEN`, `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` above keep tests from sending anything.
+- The seed script only deletes cache keys for the fixed test-user and test-group ids. It refuses non-local DB and Redis hosts. `-- --no-cache-flush` skips the flush.
+- The e2e script deletes **every** `MobileSession` row in the test DB, so any app signed in to the same server is signed out by it.
 - The local cluster runs in IST while Prisma stores UTC, so use `now() at time zone 'utc'` in manual SQL.
 - Stop the cluster when done: `pg_ctl -D <scratch>/pgdata stop`.
 
@@ -62,7 +71,7 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
   - Expo SDK **58**. Read the versioned docs (`https://docs.expo.dev/versions/v58.0.0/`) before touching any Expo API, rather than relying on memory.
   - Add packages with `npx expo install`.
   - Never hand-edit `ios/` or `android/`.
-- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, and the e2e auth script still at 44/44 if backend auth was touched.
+- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, and the e2e auth script still at 45/45 if backend auth was touched.
 - **API reference:** `docs/native-app/API_CONTRACT.md` (endpoint shapes, realtime events, query keys, screens, i18n/theme notes) and `docs/native-app/api-types.ts` (draft TS types). Trust the code over these files if they disagree, and fix the doc.
 
 ---
@@ -72,7 +81,7 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 **Handoff:**
 - **Routes:**
   - `POST /api/mobile/auth/google` `{ idToken, platform?, deviceName? }`
-  - `POST /api/mobile/auth/dev` `{ email, password }` (non-production only)
+  - `POST /api/mobile/auth/dev` `{ email, password }` (non-production only; since Phase 1 also needs `ALLOW_DEV_LOGIN=1` and a local DB)
   - `POST /api/mobile/auth/refresh` `{ refreshToken }`
   - `POST /api/mobile/auth/logout` `{ refreshToken }` → 204
   - `DELETE /api/mobile/auth/sessions` (bearer or cookie) → `{ revoked }`, which signs out all devices
@@ -90,14 +99,14 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
   - Refresh proactively before expiry, and on a 401 retry once after a refresh.
   - Run at most one refresh at a time (single flight).
   - On a network error or 5xx from `/refresh`, keep the tokens and retry later **with the same refresh token**. Sign out locally only on a 401 from `/refresh`.
-  - On logout, call `/logout`, then clear storage even if the call fails.
+  - On logout, clear local state, and call `/logout` whether or not that call succeeds. (Phase 1 clears first, then calls, so sign-out is instant and works offline.)
 - **Secret rotation:** rotating `NEXTAUTH_SECRET` invalidates access tokens and web sessions, but not mobile refresh sessions, because those use per-session keys. To force every app install to sign in again, run `DELETE FROM "MobileSession"`.
 - **Files:**
   - `src/lib/mobile-auth-service.ts`, `src/lib/session.ts`, `src/lib/rate-limit.ts`
   - `src/app/api/mobile/auth/**`
   - `MobileSession` model + migration `20261016000000_add_mobile_sessions` (additive only: one new table)
   - `GOOGLE_MOBILE_CLIENT_IDS` in `.env.example`
-  - `scripts/e2e-mobile-auth.mjs`: 44 checks
+  - `scripts/e2e-mobile-auth.mjs`: 44 checks (45 since Phase 1)
 - **Review history:** two adversarial review rounds (29 agents). All confirmed findings were fixed. The rejected ones (refuted claims) included email-based linking on *web* Google sign-in, which predates this work and was left unchanged.
 - **The migration is not applied to Supabase.** It will apply on the first deploy that runs `migrate deploy` (see the rules above).
 - **Not exercised at runtime yet:**
@@ -107,7 +116,7 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 
 ---
 
-## Phase 1 — App shell, auth flow, API client
+## Phase 1 — App shell, auth flow, API client ✅
 
 **Goal:** a running app on an Android emulator or device. The user signs in with dev login, sees their profile from `/api/me`, survives app restarts and token expiry, and can sign out.
 
@@ -119,14 +128,14 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 
 **Scope:**
 - **First, add `expense-ai/scripts/dev-redis.mjs`.** This is a tiny in-memory RESP2 server (no dependencies) so tests never touch the cloud Redis. Commands: GET, SET (with EX), SETEX, DEL, KEYS, EXPIRE, TTL, INCR, MULTI/EXEC, PUBLISH, SUBSCRIBE/UNSUBSCRIBE, and `+OK` for `CLIENT`/`SELECT`, the node-redis v5 handshake. Also give `seed-test-users.mjs` a Redis-host guard to match its DB-host guard. Then update the recipe above to use them.
-- **Q2: make the dev login safe to expose on the LAN.** Right now any `next dev` with the default `.env` lets anyone who can reach it sign in as **any live user** with the dev password, and renames existing users. That covers both the web dev login and `/api/mobile/auth/dev`. Before running the dev server on the LAN for a phone:
+- **Q2: make the dev login safe to expose on the LAN.** ✅ Done in Phase 1 (see Handoff). Before it, any `next dev` with the default `.env` let anyone who could reach it sign in as **any live user** with the dev password, and renamed existing users. That covers both the web dev login and `/api/mobile/auth/dev`. Before running the dev server on the LAN for a phone:
   - require an explicit opt-in such as `ALLOW_DEV_LOGIN=1`;
   - refuse dev login when `DATABASE_URL` isn't a local host;
   - ~~add the same host guard to `scripts/seed-test-users.mjs`~~. Done in `4e22b54` (seed and `mint-test-session.mjs`); reuse that check for the dev login.
 
   Ask the user before changing the web dev-login behaviour, because `TEST_USERS.md` documents it.
 - Remove template demo code. Set `app.json` identity (name, slug, scheme, bundle id/package, splash and icon placeholders).
-- Config: `EXPO_PUBLIC_API_URL`. A phone can't trust the Next dev server's self-signed HTTPS cert, so for device testing run `next dev` over plain HTTP on the LAN IP, or use a tunnel. Document the choice in the mobile README.
+- Config: `EXPO_PUBLIC_API_URL`. A phone can't trust the Next dev server's self-signed HTTPS cert, so for device testing run `next dev` over plain HTTP on the LAN IP, or use a tunnel. Document the choice in the mobile README. (Phase 1 chose plain HTTP and ruled out public tunnels, which would put dev login on the internet.)
 - TanStack Query provider with the web app's defaults (`staleTime` 30s, `gcTime` 5 min, `retry` 1). Refetch on app focus via `AppState`, and use `NetInfo`-aware online status if that's in the SDK docs.
 - Token storage with `expo-secure-store`.
 - API client (one module):
@@ -134,7 +143,7 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
   - single-flight refresh, with one shared in-flight promise
   - proactive refresh when under 60 s remains
   - on 401, refresh once and retry
-  - on refresh failure, sign out
+  - on refresh failure, sign out (as built: only a 401 from `/refresh` signs out; a network error, 5xx or other status keeps the tokens, per the Phase 0 obligations)
 - Auth state:
   - an auth context exposing `status: loading | signedOut | signedIn`
   - Expo Router protected route groups (check the SDK 58 docs for the current protected-routes API)
@@ -148,9 +157,50 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 - a revoked session (`DELETE /api/mobile/auth/sessions` from another device) → next refresh → back at login
 - airplane mode: a clear error, no crash, no sign-out
 - logout while offline still clears local state
-- `npx tsc --noEmit` and `npx expo lint` clean
+- `npm run typecheck` (`tsc --noEmit` after regenerating typed routes) and `npx expo lint` clean
 
 **Out of scope:** Google sign-in, real screens, theming beyond basics.
+
+**Handoff:**
+- **Decisions (user, 2026-10-16):** display name **SplitKaro AI**, bundle id / package **`com.splitkaro.app`**, URL scheme **`splitkaroai`**. Dev-login guards apply to web and mobile, and dev login no longer renames users.
+- **Backend changes** (`expense-ai/`):
+  - `src/lib/auth.ts`: `isDevCredentialsEnabled` = not production **and** `ALLOW_DEV_LOGIN=1` **and** a local `DATABASE_URL`. Prisma connects to a `?host=` query parameter, so that must be local too.
+  - Dev login only names a user when it creates one, and two parallel first logins share one row.
+  - Web cookies now carry `provider`, and `mint-test-session.mjs` tags its cookies `dev-credentials` too. Wherever dev login is off, a `dev-credentials` cookie is rejected: routes answer 401, and the browser's cookie is cleared on its next `/api/auth/session` call. Verified by booting a server without `ALLOW_DEV_LOGIN`: tagged cookie 401, Google and untagged cookies 200. Cookies minted before this have no tag and can't be told apart.
+  - `/login` is now a server `page.tsx` that passes `devLoginEnabled` to `LoginClient.tsx`, so the dev box shows only when the provider is registered.
+  - `scripts/dev-redis.mjs`: in-memory RESP2 stand-in (GET, SET EX/PX/NX/XX/KEEPTTL, SETEX, DEL, EXISTS, KEYS, EXPIRE, TTL, INCR, DBSIZE, MULTI/EXEC/DISCARD, PUBLISH, SUBSCRIBE/UNSUBSCRIBE, PING, ECHO, QUIT, RESET, FLUSHALL, FLUSHDB, plus `+OK` for CLIENT/SELECT/AUTH). RESP arrays only (no inline commands, so a web page can't drive it), loopback only.
+  - `seed-test-users.mjs` and `mint-test-session.mjs`: `?host=`-aware DB guard. The seed also refuses a non-local `REDIS_URL` before any write; `--no-cache-flush` skips the flush.
+  - `e2e-mobile-auth.mjs`: **45 checks** (new: dev login keeps an existing user's name). It aborts clearly if dev login is off, and uses its own rate-limit bucket per run, so back-to-back runs pass.
+  - `.env.example`, `TEST_USERS.md` and `API_CONTRACT.md` (§1.1, §2.2-A, Q2) are updated.
+- **App** (`mobile/`, see `mobile/README.md` for setup and an architecture map):
+  - Template demo code, web support (`react-native-web`, `react-dom`, the `web` block), `expo-image`, `expo-web-browser`, `ios.icon`, `LICENSE`, `scripts/reset-project.js` and the `reset-project`/`web` npm scripts are removed. Added: `expo-secure-store` (with its config plugin), `expo-network` and `@tanstack/react-query`. Dev dependencies `eslint@^9` and `eslint-config-expo` were added with `eslint.config.js` (generated by `expo lint`), plus an `npm run typecheck` script.
+  - `android.allowBackup` is false, because a restored SecureStore ciphertext can't be decrypted.
+  - `src/api/client.ts` is the one API client: bearer header, `ApiError` / `NetworkError` / `SessionEndedError`, 15 s timeout via `AbortSignal`, `credentials: 'omit'`. It also does single-flight refresh, proactive refresh under 60 s (clock skew corrected from the `Date` header), and refresh-once-and-retry on 401.
+  - Sign-out happens only on a 401 from `/refresh`, or a 404 `User not found` from a call that opts in (see below). Any other refresh failure keeps the tokens. A generation counter stops any refresh or retry from crossing a sign-out or sign-in, and SecureStore writes are serialized.
+  - `signOutIfUserMissing` is opt-in per call (used by `/api/me`), because other routes reuse the text "User not found".
+  - `src/auth/auth-context.tsx` exposes `status` (`loading` until stored tokens are read). `src/app/_layout.tsx` keeps the splash up while `loading` and uses `Stack.Protected` with `redirectTo`. Groups: `(auth)/login`, `(app)/index`.
+  - `src/query/query-client.ts`: web defaults; no retry on 4xx or a session end; mutations don't retry. Focus comes from `AppState`, online status from `expo-network` (only type `NONE` counts as offline). The `["me"]` query is in `src/hooks/queries/use-me.ts`.
+  - Strings live in `src/constants/strings.ts` (Phase 5 moves them to the locale files). Theme is the basic light/dark palette in `src/constants/theme.ts`.
+  - Dev builds show a diagnostics card: expire or corrupt the access token in memory, and fire 3 parallel `/api/me`.
+- **Acceptance**, run on the `Pixel_6_API_34` emulator in Expo Go 58.0.4 against the local test server. Server-side counts come from the `next dev` request log and the `MobileSession` table.
+  - Login, kill, reopen: still signed in, and the server saw only `GET /api/me`. After a restart the stored rotated refresh token was used (the session hash rotated).
+  - Expiry, proactive path: expire locally plus 3 parallel requests gave **exactly 1** `/refresh` and 3 × 200.
+  - Expiry, reactive path: a corrupted token gave 3 × 401, **1** `/refresh` and 3 × 200.
+  - Natural expiry: signed in, backgrounded for 16 minutes until the real access token expired, then foregrounded. The AppState focus refetch did exactly 1 `/refresh` (200) and then `GET /api/me` 200, with no sign-out.
+  - Revoke-all from a second "device" (curl): the old access token still works (as specified), and the next refresh got 401, so the app went back to login and stayed there after a cold start.
+  - Airplane mode: an offline banner, clear "Can't reach the server" errors, no crash and no sign-out, including during an expired-token refresh and on a cold start while offline. After reconnecting, the kept refresh token rotated normally.
+  - Logout offline: login screen at once, and still after a cold start. The server session survives until it expires, as documented. Logout online calls `/logout` (204) and deletes the row.
+  - `npm run typecheck`, `CI=1 npx expo lint --max-warnings 0` and `npx expo-doctor` (20/20) are clean. Backend `tsc` and eslint on the touched files are clean, and e2e is 45/45 twice back to back.
+  - Reviewed by a 4-lens adversarial review workflow: 11 confirmed findings, 10 fixed in this phase. The 11th is the live-app email-wildcard bug (Phase 3, first item).
+- **Not verified:**
+  - The real splash screen: Expo Go and dev builds show the app icon, so check it in a release build (Phase 11).
+  - iOS: there is no Mac here.
+  - A physical phone on the LAN (Windows Firewall rule). Expo Go on a physical device may still be SDK 57 in the Play Store, and Phase 2 needs a dev build anyway.
+- **Leftovers / notes for later phases:**
+  - Icons and splash images are still template placeholders; the splash background is brand green (Phase 11).
+  - A logout that fails offline leaves the server session alive until it expires. Retrying a pending logout once back online is optional polish.
+  - Rotate `NEXTAUTH_SECRET` in any local `.env` that ever ran dev login, especially if it was ever the same as production's. Untagged dev cookies minted before Phase 1 can't be rejected any other way.
+  - The test server must not run on a public tunnel; see `mobile/README.md`.
 
 ---
 
@@ -183,13 +233,20 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 **Method:** for each item, **reproduce it first** against the local test DB, with a script or curl added to `expense-ai/scripts/` where useful. Then fix it in the route or service, and re-run to show the fix. If a claim doesn't reproduce, record that and move on. No schema changes are expected; if one becomes necessary, stop and ask.
 
 **Scope:**
+- **Email lookups treat `_` and `%` as wildcards. Live account-takeover risk; do this first, on `main`.** Found and reproduced in Phase 1.
+  - Prisma compiles `email: { equals, mode: "insensitive" }` to a bare `ILIKE`. On the local test DB, `findUserByEmail("a_rav@splitkaro.test")` and `("aar%@…")` both return aarav.
+  - Google sign-in resolves users through `upsertSignedInUser` → `findUserByEmail`. A verified Google account whose email has `_` (or `%`) where the victim's has any character (e.g. `a_rav@x.com` matches `aarav@x.com`) signs in **as the victim**.
+  - `upsertSignedInUser` then overwrites the victim's `email` and `name` with the attacker's, so the victim's own next sign-in no longer matches and they lose the account.
+  - The same lookup backs `/api/users/find`, adding members by email, and every route that resolves the caller by `session.user.email`.
+  - Fix: escape `\`, `%` and `_` in one helper in `src/lib/users.ts` used by every insensitive email filter, or compare `lower(email)`.
+  - Reproduce before and after. Recheck the escaping if Prisma is upgraded.
 - **Q4:** a member who left or was removed can still read group detail, including UPI IDs, from cache. `GET /api/groups/:id` serves the cache before checking membership, and leave/remove don't clear the departed member's cache key.
 - **Q3:** `POST /api/groups/:id/parse` has no membership check, length cap or rate limit. It returns member user ids and sends member names to Gemini. Malformed JSON gives 500 before the auth check.
 - **Q9:** guests can be promoted to admin. Adding by email is open to any member and ignores archived groups. Archived groups still accept expenses and settlements. Ask the user which of these are intended.
 - **Q16:** `PUT /api/me` doesn't clear caches, so a changed UPI ID or name stays stale for group-mates. Google sign-in overwrites a user-chosen name (decision for the user).
 - Malformed JSON and wrong field types return 500, and some routes return raw Prisma or JS error text as 400. Return clean 400 `{ message }` errors without internals. UPI IDs and emails must never appear in error text or logs.
 
-**Acceptance:** every confirmed item has a before/after reproduction, the web app still works in the browser for those flows, typecheck and lint are clean, and the e2e auth script passes 44/44.
+**Acceptance:** every confirmed item has a before/after reproduction, the web app still works in the browser for those flows, typecheck and lint are clean, and the e2e auth script passes 45/45.
 
 ---
 
@@ -225,8 +282,8 @@ node scripts/e2e-mobile-auth.mjs                  # 44 checks; aborts if the ser
 - **Q24:** fix the web's colour inconsistencies, or match the web exactly?
 
 **Scope:**
-- **API types:** move `docs/native-app/api-types.ts` into `mobile/src/api/types.ts`. Verify each type against the actual route code, and correct both the type and the doc.
-- **Query hooks:** create a `mobile/src/hooks/queries/` layout, and reuse the web app's query keys where it makes sense. Mutations invalidate through one helper, mirroring `cache-invalidation.ts`.
+- **API types:** replace Phase 1's minimal `mobile/src/api/types.ts` with `docs/native-app/api-types.ts`, keeping `AuthUser`, `AuthTokens` and `MeProfile` compatible with `src/api/client.ts`. Verify each type against the actual route code, and correct both the type and the doc.
+- **Query hooks:** extend `mobile/src/hooks/queries/` (Phase 1 added `use-me.ts` with key `["me"]`), and reuse the web app's query keys where it makes sense. Mutations invalidate through one helper, mirroring `cache-invalidation.ts`.
 - **i18n:**
   - Load the same locale files as the web (`expense-ai/src/locales/`). Ask the user: copy them with a sync script, or move them into a shared package.
   - Language context with the same API as the web's `LanguageContext`.

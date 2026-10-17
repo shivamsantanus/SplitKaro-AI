@@ -3,18 +3,35 @@
 Seeded accounts and fixtures for local manual testing of SplitKaro AI.
 
 Production login is Google OAuth only, but `src/lib/auth.ts` also registers a
-`dev-credentials` provider that is **only** built when `NODE_ENV !== "production"`.
-That is how you sign in as these users — no Google account needed, and the provider
-never ships to production so it cannot become a live auth bypass.
+`dev-credentials` provider. It is built **only** when all three hold:
+
+- `NODE_ENV !== "production"` (so it never ships to production);
+- `ALLOW_DEV_LOGIN=1` is set (an explicit opt-in);
+- the `DATABASE_URL` host is `localhost`, `127.0.0.1` or `[::1]`.
+
+That is how you sign in as these users, with no Google account needed. The same rules
+gate the native app's `POST /api/mobile/auth/dev`. They exist because a dev server that
+is reachable on the LAN would otherwise let anyone sign in as any user in the database
+it points at.
 
 ---
 
 ## Quick start
 
+Add `ALLOW_DEV_LOGIN=1` to `.env`, with **both** `DATABASE_URL` and `DIRECT_URL` on a
+local Postgres that has the schema (run `npx prisma migrate deploy` once; it uses
+`DIRECT_URL`). Then:
+
 ```bash
+node scripts/dev-redis.mjs                       # terminal 1: in-memory Redis on 127.0.0.1:6399
+export REDIS_URL=redis://127.0.0.1:6399          # terminal 2, and in the same shell:
 npm run seed:test     # create (or reset) all test users + fixtures
 npm run dev           # https://localhost:3000
 ```
+
+The seed refuses to run when `REDIS_URL` isn't local, because its cache flush must
+never reach the shared cloud Redis. To skip the flush instead, run
+`npm run seed:test -- --no-cache-flush`.
 
 Then open <https://localhost:3000/login>, scroll to the **"Dev login (local only)"**
 box below the Google button, and enter:
@@ -120,9 +137,14 @@ Add an expense in one and it should appear in the other without a refresh
 
 ### The dev login box isn't on `/login`
 
-It renders only when `NODE_ENV !== "production"`. Check you started with `npm run dev`,
-not `npm run start` (which runs a production build). No rebuild will make it appear
-in a production bundle — that's intentional.
+It renders only when the server has dev login enabled (see the top of this file).
+Check that:
+
+- you started with `npm run dev`, not `npm run start` (a production build never has it);
+- `ALLOW_DEV_LOGIN=1` is in `.env` or the shell;
+- `DATABASE_URL` points at `localhost`, `127.0.0.1` or `[::1]`.
+
+Restart the dev server after changing any of these, because they are read at boot.
 
 ### "Invalid dev credentials"
 
@@ -147,7 +169,8 @@ Google users — they just appear.
 ### You want to hit the API without a browser at all
 
 `scripts/mint-test-session.mjs` signs a real NextAuth session JWT with your
-`NEXTAUTH_SECRET` and prints a ready-made cookie:
+`NEXTAUTH_SECRET` and prints a ready-made cookie. The cookie is tagged as a dev-login
+session, so it only works on a server with dev login enabled (see the top of this file):
 
 ```bash
 npm run test:session aarav          # or a full email
@@ -165,22 +188,18 @@ self-signed certificate. The cookie name depends on the `NEXTAUTH_URL` scheme �
 which is why the script derives it rather than hardcoding it. To use it in a browser,
 paste the name/value into DevTools → Application → Cookies for `https://localhost:3000`.
 
-### Signing in wipes a test user's display name
+### Display names and dev sign-in
 
-Known behaviour, not a seed bug: the dev provider runs
-`prisma.user.update({ data: { name } })` on **every** sign-in with `name` set to the
-email's local part. That's why the seeded names are `aarav`, `diya`, … — they already
-match, so nothing drifts. Renaming a test user in Profile will be undone at their next
-dev sign-in. If you want edited names to stick, change the provider so it only sets
-`name` when creating the row (`existingUser ?? await prisma.user.create(...)`).
-UPI IDs are unaffected and do persist.
+Dev login sets `name` only when it creates a user, using the email's local part.
+Existing users keep their name, so a rename in Profile survives later dev sign-ins.
+Google sign-in is different: it still overwrites the name with the Google profile name.
 
 ### The UI shows stale data after seeding
 
 The seed writes straight to Postgres, so it flushes the affected Redis keys itself
 (`groups:*`, `group:*`, `analytics:*`, `activities:*`, `friends:*`, `personal:*`).
-If it printed *"Redis unreachable — skipped cache flush"*, either start Redis and
-re-run, or hard-refresh; entries expire on their own at the cache TTL. TanStack Query
+If it printed *"Redis unreachable — skipped cache flush"*, either start
+`node scripts/dev-redis.mjs` and re-run, or hard-refresh; entries expire on their own at the cache TTL. TanStack Query
 also holds a 30s `staleTime` client-side.
 
 ### Port 3000 is taken
@@ -238,4 +257,4 @@ re-seeds, so IDs and balances are identical every time.
 **These fixtures are local-only.** Both `seed-test-users.mjs` and
 `mint-test-session.mjs` refuse to run unless the `DATABASE_URL` host is `localhost`,
 `127.0.0.1` or `[::1]`, so they can't write to, or forge sessions for, the
-production Supabase instance.
+production Supabase instance. The seed also refuses a non-local `REDIS_URL`.

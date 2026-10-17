@@ -9,9 +9,22 @@ const TEST_DOMAIN = "@splitkaro.test";
 
 const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+// Prisma connects to a ?host= query parameter in preference to the URL's host, so the
+// URL only counts as local when both are; otherwise this returns the non-local one.
 function databaseHost() {
   try {
-    return new URL(process.env.DATABASE_URL ?? "").hostname;
+    const url = new URL(process.env.DATABASE_URL ?? "");
+    const hostParams = url.searchParams.getAll("host");
+    if (hostParams.length > 1) return "multiple ?host= parameters";
+    return [url.hostname, ...hostParams].find((host) => !LOCAL_DB_HOSTS.has(host)) ?? url.hostname;
+  } catch {
+    return "";
+  }
+}
+
+function redisHost() {
+  try {
+    return new URL(process.env.REDIS_URL ?? "").hostname;
   } catch {
     return "";
   }
@@ -35,8 +48,7 @@ const G = {
   manali: "a0000000-0000-4000-8000-000000000003",
 };
 
-// name === email local part on purpose: the dev-credentials provider rewrites
-// name to the local part on every sign-in, so other names would drift on login.
+// name === email local part, matching what dev login gives a user it creates.
 const USERS = [
   { id: U.aarav, name: "aarav", email: `aarav${TEST_DOMAIN}`, upiId: "aarav@okhdfcbank" },
   { id: U.diya, name: "diya", email: `diya${TEST_DOMAIN}`, upiId: "diya@okaxis" },
@@ -395,10 +407,24 @@ async function main() {
     return;
   }
 
+  // The cache flush runs KEYS and DEL, which must never reach the shared cloud
+  // Redis. Checked before any DB write so a refusal can't leave a half-done run.
+  const flushCache = !process.argv.includes("--no-cache-flush");
+  if (flushCache && process.env.REDIS_URL && !LOCAL_DB_HOSTS.has(redisHost())) {
+    console.error(
+      `Refusing to seed: REDIS_URL host "${redisHost() || "unparsable"}" is not local. ` +
+        "Start node scripts/dev-redis.mjs and set REDIS_URL=redis://127.0.0.1:6399, " +
+        "or pass --no-cache-flush (npm run seed:test -- --no-cache-flush) to skip the flush."
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const cleanOnly = process.argv.includes("--clean");
   const removed = await clean();
   if (!cleanOnly) await seed();
-  await flushCaches(removed.length ? removed : Object.values(U));
+  if (flushCache) await flushCaches(removed.length ? removed : Object.values(U));
+  else console.log("Skipped the Redis cache flush (--no-cache-flush); cached data may look stale for up to the cache TTL.");
 }
 
 main()

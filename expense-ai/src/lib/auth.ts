@@ -12,9 +12,29 @@ const SESSION_MAX_AGE = 30 * 24 * 60 * 60; // 30 days
 const useSecureCookies =
   process.env.NEXTAUTH_URL?.startsWith("https://") ?? !!process.env.VERCEL;
 
-// Local-only login so Google OAuth isn't required for dev testing. Never
-// registered in production, so it cannot become a live auth bypass.
-export const isDevCredentialsEnabled = process.env.NODE_ENV !== "production";
+const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+// Prisma connects to a ?host= query parameter in preference to the URL's host, so
+// both must be local. Socket paths are refused: a proxy socket can front a remote DB.
+function isLocalDatabase() {
+  try {
+    const url = new URL(process.env.DATABASE_URL ?? "");
+    const hostParams = url.searchParams.getAll("host");
+    return (
+      LOCAL_DB_HOSTS.has(url.hostname) &&
+      hostParams.length <= 1 &&
+      hostParams.every((host) => LOCAL_DB_HOSTS.has(host))
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Local-only login so Google OAuth isn't required for dev testing. A dev server
+// reachable on the LAN would otherwise let anyone sign in as any user, so it
+// needs an explicit opt-in and a local DB, and is never registered in production.
+export const isDevCredentialsEnabled =
+  process.env.NODE_ENV !== "production" && process.env.ALLOW_DEV_LOGIN === "1" && isLocalDatabase();
 const DEV_LOGIN_PASSWORD = (process.env.DEV_LOGIN_PASSWORD ?? "password").trim();
 
 export async function authorizeDevLogin(rawEmail: string, password: string) {
@@ -25,13 +45,20 @@ export async function authorizeDevLogin(rawEmail: string, password: string) {
   const email = normalizeEmail(rawEmail);
   if (!email.includes("@")) return null;
 
-  const name = email.split("@")[0];
-  const existingUser = await findUserByEmail(email);
-  const dbUser = existingUser
-    ? await prisma.user.update({ where: { id: existingUser.id }, data: { name } })
-    : await prisma.user.create({ data: { email, name } });
-
+  const dbUser = (await findUserByEmail(email)) ?? (await createDevUser(email));
   return { id: dbUser.id, email: dbUser.email, name: dbUser.name };
+}
+
+// Existing users keep the name they chose; only a brand-new row gets the local part.
+async function createDevUser(email: string) {
+  try {
+    return await prisma.user.create({ data: { email, name: email.split("@")[0] } });
+  } catch (error) {
+    // Two parallel first logins race on the unique email; the loser reuses the winner's row.
+    const created = await findUserByEmail(email);
+    if (created) return created;
+    throw error;
+  }
 }
 
 const devCredentialsProvider = CredentialsProvider({
@@ -89,6 +116,12 @@ export const authOptions: NextAuthOptions = {
       return session;
     },
     async jwt({ token, user, account, profile, trigger, session }) {
+      if (account) token.provider = account.provider;
+      // Routes resolve users by email, so a dev cookie must die with the gate (e.g. once
+      // DATABASE_URL points at live data, or on a server that shares this secret).
+      if (token.provider === "dev-credentials" && !isDevCredentialsEnabled) {
+        throw new Error("Dev login session rejected: dev login is disabled");
+      }
       if (account?.provider === "google" && profile?.email) {
         const email = normalizeEmail(String(profile.email));
         const name =

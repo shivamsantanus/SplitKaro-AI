@@ -21,13 +21,11 @@ Five domain reports were merged into this file. Where they disagreed, the route 
   - `npm run build:vercel` runs `prisma migrate deploy`, and `vercel.json` uses it for every deployment, Preview included.
   - If Preview shares the production `DATABASE_URL`, pushing a branch that contains the migration migrates live data.
   - Keep this work on a feature branch until Preview's database is confirmed.
-- **Dev login is on whenever `NODE_ENV !== "production"`** (`src/lib/auth.ts:17`). On a local `next dev` that uses the default `.env`, anyone who can reach the server can:
-  - sign in as **any** email with the dev password (default `"password"`);
-  - create that user if it doesn't exist;
-  - **rename an existing real user** to the local part of their email (`src/lib/auth.ts:20-35`).
-
-  Point `EXPO_PUBLIC_API_URL` only at a server that runs against the local test DB (`docs/native-app/PHASES.md`).
-- **`npm run seed:test` has no host guard.** It loads `.env` through dotenv. Run it only with `DATABASE_URL` overridden.
+- **Dev login is off unless all three hold** (`isDevCredentialsEnabled` in `src/lib/auth.ts`): `NODE_ENV !== "production"`, `ALLOW_DEV_LOGIN=1`, and a `DATABASE_URL` host of `localhost`, `127.0.0.1` or `[::1]`. This covers the web provider and `POST /api/mobile/auth/dev` (Q2, fixed in Phase 1).
+  - When it is on, anyone who can reach the server can sign in as **any** email with the dev password (default `"password"`), and a missing user is created. Existing users are **not** renamed.
+  - Where it is off, dev sessions die too: mobile dev access tokens get 401, and dev refresh sessions are deleted. Web cookies from dev login (and from `scripts/mint-test-session.mjs`) carry `provider: "dev-credentials"` and are rejected: routes answer 401, and the browser's cookie is cleared on its next `/api/auth/session` call. Cookies minted before Phase 1 carry no tag.
+  - Point `EXPO_PUBLIC_API_URL` only at a server that runs against the local test DB (`docs/native-app/PHASES.md`).
+- **`npm run seed:test` refuses non-local hosts** for both `DATABASE_URL` and `REDIS_URL`.
 - **Nothing is idempotent.** Every test write against production creates a real row, and a retried POST creates a duplicate.
 - **No other endpoint here needs a schema change.** The server fixes suggested in section 7 and in the open questions are code-only.
 
@@ -50,7 +48,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 
 **How the bearer header is handled** (`session.ts:9-18`)
 - A header matching `/^bearer(\s|$)/i` is authoritative, even when the token is invalid. There is no fallback to the cookie.
-- A missing, expired or tampered token, or a dev token on a production server, all return `401 {"message":"Unauthorized"}`. The client cannot tell these apart.
+- A missing, expired or tampered token, or a dev token on a server where dev login is off (production, no `ALLOW_DEV_LOGIN=1`, or a non-local DB; see §1.1), all return `401 {"message":"Unauthorized"}`. The client cannot tell these apart.
 - Client rule:
   1. Refresh once, then retry the request once.
   2. If the refresh returns 401, sign out locally.
@@ -68,7 +66,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 - **Lookup by email.** Almost every route looks the caller up again by `session.user.email`, case-insensitively (`src/lib/users.ts:35-47`). It does not use the token's id.
   - If the token is valid but no user row matches, the route returns `404 {"message":"User not found"}`.
   - `PUT` and `DELETE /api/expenses/:id` return `401 Unauthorized` for that case instead.
-  - Treat both as "account gone": sign out.
+  - Treat both as "account gone": sign out. Only do this where the 404 is about the caller: other routes (e.g. `/api/users/find`) reuse the text `User not found` for a looked-up user. The Phase 1 client signs out on it only for `GET /api/me` (`signOutIfUserMissing`).
 - **Routes that use token claims instead:**
   - `POST /api/groups/:id/parse` uses `session.user.id`.
   - `GET /api/users/find` and `POST /api/personal/parse` do no user lookup.
@@ -185,7 +183,7 @@ What both kinds share:
 | Method | Path | Purpose | Success | Notes |
 |---|---|---|---|---|
 | POST | `/api/mobile/auth/google` | Exchange a Google ID token for tokens | 200 `AuthTokens` | Public; 30/min/IP |
-| POST | `/api/mobile/auth/dev` | Dev login | 200 `AuthTokens` | 404 in production |
+| POST | `/api/mobile/auth/dev` | Dev login | 200 `AuthTokens` | 404 unless dev login is enabled (§1.1) |
 | POST | `/api/mobile/auth/refresh` | Rotate the refresh token | 200 `AuthTokens` | No bearer needed |
 | POST | `/api/mobile/auth/logout` | Revoke this device | 204 | Idempotent |
 | DELETE | `/api/mobile/auth/sessions` | Revoke all devices | 200 `{revoked}` | |
@@ -239,7 +237,7 @@ Each entry gives errors **in the order the server checks them**. "Malformed JSON
 
 #### A. Auth (`src/app/api/mobile/auth/**`)
 
-**`POST /api/mobile/auth/google`** (`mobile-auth-service.ts:89-159`)
+**`POST /api/mobile/auth/google`** (`verifyGoogleIdToken` + `createMobileSession` in `mobile-auth-service.ts`)
 - **Body:** `{ idToken: string; platform?: "ios" | "android"; deviceName?: string }`.
   - `idToken` is required and trimmed.
   - Any other `platform` value is stored as null.
@@ -262,20 +260,20 @@ Each entry gives errors **in the order the server checks them**. "Malformed JSON
   - Upserts the User by email (case-insensitive; never matches a guest row) and **overwrites `name` with the Google profile name**. That undoes any rename made through `PUT /api/me`.
   - Creates a `MobileSession` row (only a SHA-256 hash of the refresh token is stored) and prunes this user's expired sessions.
 
-**`POST /api/mobile/auth/dev`** (`src/lib/auth.ts:17-35`)
+**`POST /api/mobile/auth/dev`** (`authorizeDevLogin` in `src/lib/auth.ts`)
 - **Body:** `{ email: string; password: string; platform?; deviceName? }`.
 - **Errors:**
-  1. **404 `Not found` when `NODE_ENV=production`**. This is checked first.
+  1. **404 `Not found` unless dev login is enabled**: `NODE_ENV` is not production, `ALLOW_DEV_LOGIN=1`, and `DATABASE_URL` is a local host (section 1.1). This is checked first.
   2. 429
   3. 400 `Invalid request body`
   4. 400 `email and password are required` (either field not a string)
   5. 401 `Invalid email or password`. Returned when the password, trimmed, is not `DEV_LOGIN_PASSWORD` (default `"password"`), or the email has no `@`.
   6. 500
 - **200:** `AuthTokens`, with provider `dev`.
-- **Side effects:** creates the user if missing; otherwise **renames them to their email local part**.
-- **Dev tokens on a production server:** dev access tokens are rejected there, and dev refresh sessions are deleted.
+- **Side effects:** creates the user if missing, named after the email's local part. An existing user's name is left alone.
+- **Dev tokens where dev login is off:** dev access tokens are rejected (401), and dev refresh sessions are deleted on refresh. That covers production, and also a local server started without `ALLOW_DEV_LOGIN=1` or pointed at a remote DB.
 
-**`POST /api/mobile/auth/refresh`** (`mobile-auth-service.ts:177-230`)
+**`POST /api/mobile/auth/refresh`** (`rotateMobileSession` in `mobile-auth-service.ts`)
 - **Body:** `{ refreshToken: string }`. No bearer needed, and no rate limit.
 - **200:** `AuthTokens` with a new refresh token. The user's name and email are re-read from the DB.
 - **Errors:**
@@ -283,7 +281,7 @@ Each entry gives errors **in the order the server checks them**. "Malformed JSON
   - 401 `Session expired, please sign in again`. Returned for:
     - an unknown, malformed or forged token;
     - an expired session;
-    - a dev session on production;
+    - a dev session on a server where dev login is off (production, no `ALLOW_DEV_LOGIN=1`, or a non-local DB; see §1.1);
     - a previous token replayed after the 5-minute grace window, or any older token from the session. Both also delete the session.
   - 500
 - **Expiry:** each refresh moves the expiry to `min(now + 30 days, first sign-in + 180 days)`. A retry inside the grace window returns the same successor and the stored expiry.
@@ -1301,7 +1299,7 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 ### Auth
 
 5. Refresh on 401 once, with one refresh in flight at a time. Refresh proactively when less than 60 s remains.
-6. Treat 404 `User not found` (and 401 from expense PUT/DELETE) as signed out.
+6. Treat 404 `User not found` from `GET /api/me` (and 401 from expense PUT/DELETE) as signed out. Elsewhere the same text can mean a looked-up user is missing.
 7. Every Google sign-in overwrites the user's name with their Google name.
 
 ### Requests
@@ -1376,7 +1374,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q1.** Live-data rollout: the `MobileSession` migration (20261016000000_add_mobile_sessions, additive) is not on Supabase. Until it is deployed, sign-in and refresh against production return 500. Does Vercel Preview share the production DATABASE_URL? `build:vercel` runs `prisma migrate deploy` on every deployment, so pushing this branch could migrate live data. Who decides when it ships?
 
-**Q2.** Dev login is enabled whenever NODE_ENV is not production. A local `next dev` on the default .env (live Supabase) lets anyone who can reach it sign in as any email with the default password 'password', creates missing users, and renames existing users to their email local part. Should dev login also need an explicit opt-in env flag, and should seed-test-users.mjs refuse non-local DB hosts?
+**Q2. Resolved in Phase 1:** dev login now needs `ALLOW_DEV_LOGIN=1` and a local `DATABASE_URL` host on both web and mobile, and no longer renames existing users. The seed script refuses non-local DB and Redis hosts. Original question: Dev login is enabled whenever NODE_ENV is not production. A local `next dev` on the default .env (live Supabase) lets anyone who can reach it sign in as any email with the default password 'password', creates missing users, and renames existing users to their email local part. Should dev login also need an explicit opt-in env flag, and should seed-test-users.mjs refuse non-local DB hosts?
 
 **Q3.** POST /api/groups/:groupId/parse has no membership check, no length cap and no rate limit. It sends member names (or email local parts) to Gemini and returns member userIds to any signed-in caller. Malformed JSON gives 500 before the auth check. Should this be fixed before the app ships?
 
