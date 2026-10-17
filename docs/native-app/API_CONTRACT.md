@@ -243,10 +243,12 @@ Each entry gives errors **in the order the server checks them**. "Malformed JSON
   - Any other `platform` value is stored as null.
   - `deviceName` is trimmed and cut to 100 characters.
 - **Token checks:**
-  - signature verified against Google's JWKS;
-  - issuer `accounts.google.com`;
+  - signature verified against Google's JWKS (RS256 only; a token must name a `kid` from the set);
+  - issuer `accounts.google.com` or `https://accounts.google.com`;
   - audience is `GOOGLE_CLIENT_ID` or any id in `GOOGLE_MOBILE_CLIENT_IDS` (comma-separated);
-  - `email_verified === true`.
+  - `exp` and, if present, `nbf` (no clock tolerance);
+  - `email_verified === true` (the boolean; the string `"true"` is rejected).
+- **Android tokens (Phase 2):** the app passes the **web** client ID (`GOOGLE_CLIENT_ID`) as Credential Manager's `serverClientId`, so `aud` is the web client and no Android client ID belongs in `GOOGLE_MOBILE_CLIENT_IDS`. `azp` is the Android OAuth client of whichever key signed the build, so it differs per build and is not checked. No `nonce` is required; the app's native module can pass one if the server starts issuing them (Q26).
 - **200:** `AuthTokens`.
 - **Errors:**
   1. 429 `Too many attempts, try again shortly`. Keyed by the first IP in `x-forwarded-for`.
@@ -257,8 +259,11 @@ Each entry gives errors **in the order the server checks them**. "Malformed JSON
   6. 401 `Google account email is not verified`
   7. 500 `Something went wrong`. This also covers a missing client-id config and the missing `MobileSession` table.
 - **Side effects:**
-  - Upserts the User by email (case-insensitive; never matches a guest row) and **overwrites `name` with the Google profile name**. That undoes any rename made through `PUT /api/me`.
+  - Upserts the User by email (case-insensitive; never matches a guest row) and **overwrites `name` with the Google profile name**. That undoes any rename made through `PUT /api/me`. A missing name falls back to the email's local part.
+  - Parallel first sign-ins for one email (double tap, retry, web and app at once) share one User row. Before Phase 2 the losers got 500 (unique-email race in `upsertSignedInUser`, shared with web sign-in).
+  - When an address has both a legacy mixed-case row and a lowercase row, the lowercase row wins and the other is left alone. Before Phase 2 the mixed-case row could be picked, and normalizing its email hit the unique index: 500 on every attempt, web included.
   - Creates a `MobileSession` row (only a SHA-256 hash of the refresh token is stored) and prunes this user's expired sessions.
+- **Tested by** `expense-ai/scripts/e2e-google-auth.mjs` (46 checks, 47 with `GOOGLE_MOBILE_CLIENT_IDS` set), which signs its own tokens against a mocked Google key set; see "Local test database" in `PHASES.md`.
 
 **`POST /api/mobile/auth/dev`** (`authorizeDevLogin` in `src/lib/auth.ts`)
 - **Body:** `{ email: string; password: string; platform?; deviceName? }`.
@@ -1421,3 +1426,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 **Q24.** Colours: fix the web inconsistencies in native ('You are owed' in emerald instead of text-primary; 'you owe' always rose instead of orange in two places), or match the web exactly?
 
 **Q25.** Bot linking (/link-telegram, /link-whatsapp) accepts only the cookie session. Open these links in the system browser, or add bearer-capable API routes later?
+
+**Q26.** Replay protection for mobile Google sign-in. A Google ID token stays valid for about an hour, and the server accepts it from anyone who presents it. Google recommends a nonce: the server issues a single-use value (Redis, short TTL), the app passes it to Credential Manager (the native module already supports this), and the server requires the token's `nonce` claim to match, then deletes it. The cost is that new mobile sign-ins fail while Redis is down. Add it before launch (Phase 3), and should it fail closed?
+
+**Q27.** Web Google sign-in (NextAuth `jwt` callback in `src/lib/auth.ts`) links accounts by email without checking `email_verified`; the mobile route requires it. Google also says email is only authoritative for `@gmail.com` addresses or when `hd` is set, and recommends keying users on `sub`. Align the web check (Phase 3), and is email-based linking acceptable long term?

@@ -1,4 +1,5 @@
 import { ApiError, NetworkError, SessionEndedError } from '@/api/client';
+import { GoogleSignInError } from '@/auth/google-sign-in';
 import { API_URL } from '@/constants/config';
 import { strings } from '@/constants/strings';
 
@@ -26,4 +27,41 @@ export function signInErrorMessage(error: unknown) {
   }
   // Anything else came from SecureStore while saving the new session.
   return strings.errors.storage;
+}
+
+export function googleSignInErrorMessage(error: unknown) {
+  if (error instanceof GoogleSignInError) {
+    const message = googleFailureMessage(error);
+    // Dev builds show the native code (ERR_*), which pins down setup problems without logcat.
+    return __DEV__ && error.code ? `${message} [${error.code}]` : message;
+  }
+  if (error instanceof ApiError) {
+    // 401: the server rejected the Google token (bad signature, audience, or unverified email).
+    if (error.status === 401) return strings.errors.googleRejected;
+    // 503: the server couldn't fetch Google's signing keys.
+    if (error.status === 503) return strings.errors.googleUnavailable;
+  }
+  if (error instanceof ApiError || error instanceof NetworkError || error instanceof SessionEndedError) {
+    return errorMessage(error);
+  }
+  return strings.errors.storage;
+}
+
+function googleFailureMessage(error: GoogleSignInError) {
+  switch (error.reason) {
+    case 'playServices':
+      return strings.errors.googlePlayServices;
+    case 'network':
+      return strings.errors.googleNetwork;
+    case 'noAccount':
+      return strings.errors.googleNoAccount;
+    // A release build can't be fixed by the user; the setup hint only helps a developer.
+    case 'misconfigured':
+      return __DEV__ ? strings.errors.googleMisconfiguredDev : strings.errors.googleUnavailable;
+    // Play services gives the same error offline and for an unregistered signing SHA-1.
+    case 'reauthFailed':
+      return __DEV__ ? strings.errors.googleReauthFailedDev : strings.errors.googleReauthFailed;
+    default:
+      return strings.errors.googleFailed;
+  }
 }

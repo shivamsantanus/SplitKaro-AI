@@ -21,25 +21,36 @@ export function emailMatches(email: string): Prisma.UserWhereInput {
 }
 
 export async function findUserByEmail(email: string) {
-  // Excludes placeholders so an OAuth sign-in can never attach to a guest row.
-  return prisma.user.findFirst({
-    where: {
-      isPlaceholder: false,
-      ...emailMatches(email),
-    },
-  });
+  const normalizedEmail = normalizeEmail(email);
+  // Excludes placeholders so an OAuth sign-in can never attach to a guest row. The exact
+  // lowercase row is looked up first: some addresses also have a legacy mixed-case row, and
+  // picking that one would make upsertSignedInUser's email rewrite hit the unique index.
+  return (
+    (await prisma.user.findFirst({ where: { isPlaceholder: false, email: normalizedEmail } })) ??
+    prisma.user.findFirst({ where: { isPlaceholder: false, ...emailMatches(normalizedEmail) } })
+  );
 }
 
 export async function upsertSignedInUser(email: string, name: string) {
   const normalizedEmail = normalizeEmail(email);
   const existingUser = await findUserByEmail(normalizedEmail);
 
-  return existingUser
-    ? prisma.user.update({
-        where: { id: existingUser.id },
-        data: { email: normalizedEmail, name },
-      })
-    : prisma.user.create({ data: { email: normalizedEmail, name } });
+  if (existingUser) {
+    return prisma.user.update({
+      where: { id: existingUser.id },
+      data: { email: normalizedEmail, name },
+    });
+  }
+
+  try {
+    return await prisma.user.create({ data: { email: normalizedEmail, name } });
+  } catch (error) {
+    // Two first sign-ins for one email (a double tap, a retried request, web and app at
+    // once) race on the unique email; the loser signs in to the winner's row.
+    const created = await findUserByEmail(normalizedEmail);
+    if (created) return created;
+    throw error;
+  }
 }
 
 export async function findUserByEmailWithSelect<T extends Prisma.UserSelect>(email: string, select: T) {

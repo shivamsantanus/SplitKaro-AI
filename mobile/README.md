@@ -7,9 +7,10 @@ The work is planned phase by phase in [`../docs/native-app/PHASES.md`](../docs/n
 Endpoint shapes are in [`../docs/native-app/API_CONTRACT.md`](../docs/native-app/API_CONTRACT.md).
 Read `AGENTS.md` before touching any Expo API: SDK 58 changed many of them.
 
-Current state (Phase 1): dev login, a home screen showing `GET /api/me`, and sign-out,
-with the full token lifecycle. Google sign-in arrives in Phase 2. The app targets Android
-and iOS only; the web client is the PWA in `expense-ai`.
+Current state (Phase 2): Google sign-in on Android, dev login, a home screen showing
+`GET /api/me`, and sign-out, with the full token lifecycle. Google sign-in works once the
+Google Cloud OAuth clients exist (Phase 2A). iOS shows "coming soon" until Sign in with
+Apple is decided. The app targets Android and iOS only; the web client is the PWA in `expense-ai`.
 
 ## 1. Run a local API server
 
@@ -18,13 +19,14 @@ the app must only ever talk to the local test server.
 
 Follow "Local test database" in `PHASES.md`. It starts a throwaway Postgres on port
 55432, the in-memory Redis stand-in (`scripts/dev-redis.mjs`) and `next dev` on port 3100,
-with `ALLOW_DEV_LOGIN=1`.
+with `ALLOW_DEV_LOGIN=1`. For a **real** Google sign-in from the app, start `next dev`
+without the Google key-set mock that the Google e2e script uses.
 
 **Why plain HTTP.** A phone can't trust the self-signed certificate from
 `next dev --experimental-https`, so the server for the app runs over plain HTTP:
-`next dev -H 0.0.0.0 -p 3100`. Expo Go and debug builds allow cleartext HTTP; release
-builds don't. We don't use a public tunnel (ngrok and similar), because it would put dev
-login, which signs anyone in as any user, on the internet.
+`next dev -H 0.0.0.0 -p 3100`. Debug builds allow cleartext HTTP; release builds don't.
+We don't use a public tunnel (ngrok and similar), because it would put dev login, which
+signs anyone in as any user, on the internet.
 
 ## 2. Configure the app
 
@@ -32,33 +34,67 @@ login, which signs anyone in as any user, on the internet.
 cp .env.example .env.local      # gitignored
 ```
 
-Set `EXPO_PUBLIC_API_URL` in `.env.local`:
-
-| Where the app runs | Value |
+| Variable | Value |
 |---|---|
-| Android emulator | `http://10.0.2.2:3100` (the emulator's alias for your PC) |
-| Phone on the same Wi-Fi | `http://<your PC's LAN IP>:3100`. Allow Node through Windows Firewall on private networks. |
+| `EXPO_PUBLIC_API_URL` | Android emulator: `http://10.0.2.2:3100` (the emulator's alias for your PC). Phone on the same Wi-Fi: `http://<your PC's LAN IP>:3100`, and allow Node through Windows Firewall on private networks. |
+| `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` | The **web** OAuth client ID: the same value as `GOOGLE_CLIENT_ID` in `expense-ai/.env`. Not an Android or iOS client ID. Not a secret; it ships in the app. |
 
 `EXPO_PUBLIC_*` values are baked in when the bundle is built. After changing one, reload
-the app fully. If the value is missing or isn't an http(s) URL, the login screen says so.
+the app fully. If a value is missing or malformed, the login screen says so.
 
-## 3. Start the app
+## 3. Build and run (development build)
+
+The app needs a **development build**: Expo Go can't load our Google sign-in module, and
+Expo Go for SDK 58 isn't in the stores yet. `npx expo start --go` still runs the app in
+Expo Go with dev login only.
+
+**Prerequisites** (Windows, as set up on the dev PC):
+
+- **JDK 17.** Gradle uses `JAVA_HOME`, and Android Studio's bundled JBR is JDK 25, which
+  Expo doesn't support. In PowerShell, for the session:
+  `$env:JAVA_HOME = 'C:\Program Files\Eclipse Adoptium\jdk-17.0.20.101-hotspot'`
+- **Android SDK pieces for SDK 58:**
+  `sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006"`
+  (Platform 37 is `android-37.0` in sdkmanager; `android-37` doesn't exist.)
+- **The private debug keystore**, see section 6. Prebuild fails without it.
+- **An emulator with current Google Play services.** The `google_apis` images ship Play
+  services that can't update (2023's on API 34), which can't serve Sign in with Google.
+  Use a Google Play image, or a physical phone:
+
+  ```bash
+  sdkmanager "system-images;android-36;google_apis_playstore;x86_64"
+  avdmanager create avd -n Pixel_6_API_36_Play -k "system-images;android-36;google_apis_playstore;x86_64" -d pixel_6
+  # then in <ANDROID_AVD_HOME>/Pixel_6_API_36_Play.avd/config.ini: PlayStore.enabled=yes, hw.ramSize=4096
+  emulator -avd Pixel_6_API_36_Play -dns-server 8.8.8.8,1.1.1.1
+  ```
+
+  `-dns-server` works around the emulator's DNS timing out on this PC.
+
+**Build and start:**
 
 ```bash
 npm install
-npx expo start            # then press "a" for Android
+npx expo run:android      # first time, and after any native change: prebuild, Gradle build, install
+npx expo start            # JS-only changes: Metro for the installed dev build
 ```
 
-The CLI installs Expo Go for SDK 58 on an emulator automatically. The Play Store version
-may still be SDK 57; if so, use the emulator, or a development build
-(`npx expo run:android`, needed from Phase 2 anyway).
+A cold first build takes 10 to 25 minutes. After adding a package with native code,
+changing `app.json` or a config plugin, or editing `modules/`, run
+`npx expo prebuild --clean` and then `npx expo run:android`. Never edit `android/` by hand;
+it is generated and gitignored.
 
-**Testing offline on an emulator.** Load the bundle over the adb tunnel so that
-airplane mode cuts only the API, not Metro:
+**Windows long paths.** Native libraries' C++ codegen produces object file paths over 260
+characters, which the Ninja bundled with AGP's CMake can't handle while Windows long paths
+are off (the default). `plugins/with-windows-cmake-object-path.js` sets
+`expo.android.cmakeObjectPathMax=0` when prebuild runs on Windows, so CMake hashes long
+object names instead. EAS (Linux) builds keep Expo's default.
+
+**Testing offline on an emulator.** Load the bundle over the adb tunnel, so airplane mode
+cuts only the API and Google, not Metro:
 
 ```bash
 adb reverse tcp:8081 tcp:8081
-adb shell "am start -a android.intent.action.VIEW -d 'exp://localhost:8081' host.exp.exponent"
+adb shell am start -a android.intent.action.VIEW -d "exp+splitkaro-ai://?__expo_url=http%3A%2F%2Flocalhost%3A8081"
 adb shell cmd connectivity airplane-mode enable    # disable to go back online
 ```
 
@@ -80,6 +116,8 @@ and `.expo/types` are generated and gitignored. Plain `tsc` fails on a fresh clo
 | API client: bearer header, errors, token refresh, sign-in/out | `src/api/client.ts` |
 | Token storage (one SecureStore key, JSON) | `src/auth/token-storage.ts` |
 | Auth state (`loading` / `signedOut` / `signedIn`) | `src/auth/auth-context.tsx` |
+| Google sign-in, JS side: availability, error mapping | `src/auth/google-sign-in.ts` |
+| Google sign-in, native side (Android Credential Manager) | `modules/google-credential/` |
 | Route guards and splash handling | `src/app/_layout.tsx` (`Stack.Protected`) |
 | TanStack Query client, focus and online wiring | `src/query/query-client.ts` |
 
@@ -92,13 +130,90 @@ The rules follow the Phase 0 token contract:
   exactly once.
 - A 401 from `/refresh` signs the user out. A network error, 5xx or any other status keeps
   the tokens, and the next attempt reuses the same refresh token.
-- Sign-out clears local state first, so it works offline, then calls `/logout`.
+- Sign-out clears local state first, so it works offline, then calls `/logout`, then clears
+  Google's remembered account choice.
 - Every sign-in and sign-out bumps a generation counter. A refresh or retry from an older
   generation can never write tokens back or run as the next user.
 - A cold start trusts stored tokens without checking the device clock. A dead session is
   caught by the first refresh.
 
-## 6. Dev diagnostics
+**Google sign-in (Android).** The button runs Credential Manager's "Sign in with Google"
+flow (`GetSignInWithGoogleOption`), which always shows Google's account chooser and lets
+the user add an account. It returns a Google ID token whose audience is the web client ID.
+The app sends it straight to `POST /api/mobile/auth/google` and gets our own tokens back.
+The ID token is never stored.
+
+We wrap Credential Manager in our own small Expo module rather than use a library:
+
+- The free `@react-native-google-signin` package is built on Google's legacy Sign-In SDK,
+  which Google removed from `play-services-auth` 22.0.0 and no longer supports (Sept 2026).
+  Its Credential Manager version is paid.
+- `react-native-nitro-google-signin` was 4 months old with one maintainer, lost error codes
+  on Android, and needs a C++ build that hits the Windows path limit.
+- Don't add either alongside our module: it pulls `play-services-auth` 22, which breaks the
+  legacy library.
+- `googleid` is pinned to exactly 1.2.0: 1.2.1 ships Kotlin 2.4 metadata, which the Kotlin
+  2.2 compiler of RN 0.88 can't read. Recheck when Expo moves to Kotlin 2.3 or later.
+
+Native errors reach JS as `error.code`:
+
+| Code | Meaning | Shown |
+|---|---|---|
+| `ERR_CANCELED` | The user closed the chooser, or reopened the app from the launcher mid-flow | Nothing |
+| `ERR_DEVELOPER_CONFIG` | Play services rejected the setup: package, SHA-1 or client ID | Dev: setup hint. Release: "temporarily unavailable" |
+| `ERR_ACCOUNT_REAUTH_FAILED` | "Account reauth failed" after picking an account: offline, or an unregistered SHA-1 | Dev: both causes. Release: connection hint |
+| `ERR_INTERRUPTED` | Network trouble talking to Google | "Couldn't reach Google" |
+| `ERR_NO_CREDENTIAL` | No account could be offered, usually outdated Play services | Add an account / update Play services |
+| `ERR_PROVIDER_MISSING`, `ERR_UNSUPPORTED` | No usable Credential Manager provider | Update Google Play services |
+| anything else | | "Google sign-in didn't complete" |
+
+The app checks connectivity first, so offline it says so without opening Google's UI.
+Dev builds append the code to the message, e.g. `[ERR_DEVELOPER_CONFIG]`. Server errors map
+by status: 401 is a rejected account (bad token or unverified email), 503 means the server
+couldn't reach Google's keys.
+
+## 6. Google sign-in setup (Android)
+
+Google only issues ID tokens for our web client to an app whose package name **and signing
+certificate SHA-1** are registered as an Android OAuth client in the **same** Google Cloud
+project as that web client. Each signing key needs its own client: this PC's debug key, the
+EAS keystore, and later the Play App Signing key. Phase 2A walks through the console steps.
+
+**1. The private debug keystore.** Local builds are signed with
+`%USERPROFILE%\.android\splitkaro-debug.keystore`, not the React Native template's
+`android/app/debug.keystore`. That template key is public: every Expo app ships it. A client
+registered for its SHA-1 would let any APK named `com.splitkaro.app` get tokens for our
+backend. **Never register `5E:8F:16:06:2E:A3:CD:2C:4A:0D:54:78:76:BA:A6:F3:8C:AB:F6:25`.**
+
+Create it once per PC; prebuild fails until it exists:
+
+```bash
+keytool -genkeypair -keystore "%USERPROFILE%\.android\splitkaro-debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SplitKaro Debug, O=SplitKaro, C=IN"
+keytool -list -v -keystore "%USERPROFILE%\.android\splitkaro-debug.keystore" -alias androiddebugkey -storepass android   # SHA1: line
+```
+
+Keep the alias and passwords as shown: the template's signing config expects them. To use
+another file, set `SPLITKARO_DEBUG_KEYSTORE` to its path before prebuild; it must live
+outside the project. `plugins/with-local-debug-keystore.js` points the debug signing config
+at it, and EAS builds are left to EAS's own keystore. After creating or moving the keystore,
+run `npx expo prebuild --clean`, because `expo run:android` reuses an existing `android/`.
+To check a built APK:
+`apksigner verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk`.
+
+**2. The Android OAuth client** (Phase 2A): in the project that owns `GOOGLE_CLIENT_ID`,
+Google Auth Platform > Clients > Create client > Android, package `com.splitkaro.app`, and
+the SHA-1 from step 1. Don't add Android client IDs to the server's
+`GOOGLE_MOBILE_CLIENT_IDS`: tokens carry the web client as their audience.
+
+**3.** Set `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` (section 2), add a Google account to the
+emulator (Settings > Passwords & accounts), and run the server without the key-set mock.
+
+**EAS builds** (Phase 2A): `eas.json` has a `development` profile. An EAS build is signed with
+the EAS keystore (`npx eas-cli@latest credentials -p android` shows its SHA-1), and
+gitignored `.env.local` is not uploaded, so values needed at build time go in EAS
+environment variables.
+
+## 7. Dev diagnostics
 
 Dev builds (`__DEV__`) show a diagnostics card on the home screen:
 

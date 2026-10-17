@@ -1,13 +1,22 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { createContext, use, useEffect, useState, type ReactNode } from 'react';
 
-import { restoreSession, signInWithDevLogin, signOut, subscribeToSession } from '@/api/client';
+import {
+  restoreSession,
+  signInWithDevLogin,
+  signInWithGoogleIdToken,
+  signOut as signOutOfApp,
+  subscribeToSession,
+} from '@/api/client';
+import { forgetGoogleAccount, getGoogleIdToken } from '@/auth/google-sign-in';
 
 export type AuthStatus = 'loading' | 'signedOut' | 'signedIn';
 
 type AuthContextValue = {
   status: AuthStatus;
   signInWithDev: (email: string, password: string) => Promise<void>;
+  // Resolves 'cancelled' when the user backs out of Google's account picker.
+  signInWithGoogle: () => Promise<'signedIn' | 'cancelled'>;
   signOut: () => Promise<void>;
 };
 
@@ -15,6 +24,19 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 async function signInWithDev(email: string, password: string) {
   await signInWithDevLogin(email, password);
+}
+
+async function signInWithGoogle(): Promise<'signedIn' | 'cancelled'> {
+  const idToken = await getGoogleIdToken();
+  if (idToken === null) return 'cancelled';
+  await signInWithGoogleIdToken(idToken);
+  return 'signedIn';
+}
+
+async function signOut() {
+  await signOutOfApp();
+  // So a shared phone doesn't offer the previous user's Google account first.
+  await forgetGoogleAccount();
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -40,7 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [queryClient]);
 
-  return <AuthContext value={{ status, signInWithDev, signOut }}>{children}</AuthContext>;
+  return <AuthContext value={{ status, signInWithDev, signInWithGoogle, signOut }}>{children}</AuthContext>;
 }
 
 export function useAuth() {

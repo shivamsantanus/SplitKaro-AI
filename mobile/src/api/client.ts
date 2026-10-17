@@ -280,6 +280,20 @@ export async function signInWithDevLogin(email: string, password: string): Promi
     method: 'POST',
     body: { email, password, platform: Platform.OS, deviceName: Device.modelName ?? undefined },
   });
+  return completeSignIn(res);
+}
+
+// The ID token is exchanged once, straight away, and never stored: it lives about an
+// hour, and our own refresh token keeps the session alive after that.
+export async function signInWithGoogleIdToken(idToken: string): Promise<AuthUser> {
+  const res = await send('/api/mobile/auth/google', {
+    method: 'POST',
+    body: { idToken, platform: Platform.OS, deviceName: Device.modelName ?? undefined },
+  });
+  return completeSignIn(res);
+}
+
+async function completeSignIn(res: Response): Promise<AuthUser> {
   if (!res.ok) throw await readError(res);
   const { tokens, next } = await readTokens(res);
 

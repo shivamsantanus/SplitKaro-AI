@@ -5,14 +5,15 @@
   "dependencies": {
     "@expo/ui": "~58.0.19",
     "@tanstack/react-query": "^5.104.3",
-    "expo": "~58.0.12",
+    "expo": "~58.0.14",
     "expo-constants": "~58.0.12",
+    "expo-dev-client": "~58.0.14",
     "expo-device": "~58.0.5",
     "expo-font": "~58.0.8",
     "expo-glass-effect": "~58.0.4",
     "expo-linking": "~58.0.13",
     "expo-network": "~58.0.3",
-    "expo-router": "~58.0.21",
+    "expo-router": "~58.0.23",
     "expo-secure-store": "~58.0.2",
     "expo-splash-screen": "~58.0.9",
     "expo-status-bar": "~58.0.3",
@@ -34,8 +35,8 @@
   },
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
     "lint": "expo lint",
     "typecheck": "expo customize tsconfig.json && tsc --noEmit"
   },

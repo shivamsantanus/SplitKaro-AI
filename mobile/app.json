@@ -31,7 +31,9 @@
           "imageWidth": 76
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/with-local-debug-keystore",
+      "./plugins/with-windows-cmake-object-path"
     ],
     "experiments": {
       "typedRoutes": true,

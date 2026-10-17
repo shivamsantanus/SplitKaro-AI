@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.splitkaro.googlecredential'
+version = '1.0.0'
+
+android {
+  namespace "com.splitkaro.googlecredential"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+}
+
+dependencies {
+  implementation "androidx.credentials:credentials:1.6.0"
+  implementation "androidx.credentials:credentials-play-services-auth:1.6.0"
+  // 1.2.1 ships Kotlin 2.4 metadata, which the Kotlin 2.2 compiler of RN 0.88 can't read.
+  // Revisit when Expo moves to Kotlin 2.3+.
+  implementation("com.google.android.libraries.identity.googleid:googleid") {
+    version { strictly "1.2.0" }
+  }
+}

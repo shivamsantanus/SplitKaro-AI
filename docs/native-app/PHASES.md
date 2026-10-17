@@ -11,7 +11,8 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 |---|---|---|
 | 0 | Backend token auth for mobile | ✅ Done (2026-10-16) |
 | 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
-| 2 | Google sign-in (+ Sign in with Apple for iOS) | ⬜ Next |
+| 2 | Google sign-in, Android (iOS + Sign in with Apple deferred) | ✅ Done (2026-10-17): code and backend tests; the real-account check moved to 2A |
+| 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ⬜ Next |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
@@ -54,6 +55,22 @@ node scripts/e2e-mobile-auth.mjs                  # 45 checks, against http://lo
 
 Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` expands before `DATABASE_URL` is set, and `prisma migrate deploy` uses `DIRECT_URL`.
 
+**Google sign-in e2e (since Phase 2).** `scripts/e2e-google-auth.mjs` signs its own ID tokens, so the server must answer Google's key-set fetch from a local file. Start `next dev` with the mock preloaded instead of the plain command above:
+
+```bash
+export MOCK_GOOGLE_JWKS_FILE=<scratch>/google-jwks.json          # in both shells
+NODE_OPTIONS="--import file:///D:/SplitKaro%20AI/expense-ai/scripts/mock-google-jwks.mjs" \
+  npx next dev -H 0.0.0.0 -p 3100
+node scripts/e2e-mobile-auth.mjs                  # still 45 checks; the mock doesn't affect it
+node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MOBILE_CLIENT_IDS set in both shells
+```
+
+- `--import` takes a `file:///` URL, which also encodes the space in `SplitKaro AI` (a quoted `--require` path breaks when Next re-serializes `NODE_OPTIONS`). Set `NODE_OPTIONS` on the `next dev` line only, not with `export`.
+- The mock only activates with `NODE_ENV` not production **and** a local `DATABASE_URL` in the shell; otherwise it prints `NOT active`. It intercepts only `https://www.googleapis.com/oauth2/v3/certs`.
+- While it is active, **real** Google tokens fail (the server only knows the test keys). For a real sign-in from the app (Phase 2A), start `next dev` without it.
+- The Google e2e first walks the key-fetch failure modes (outage, timeout, HTTP 500, bad JSON, malformed set), each expecting 503. jose caches keys for 10 minutes with a 30 s cooldown, so a back-to-back run may wait 31 s once; that is expected.
+- It deletes only the users and sessions it created, but never run the two e2e scripts at the same time: `e2e-mobile-auth.mjs` deletes every `MobileSession`.
+
 - Process env beats `.env`. The server and the e2e script both read `DEV_LOGIN_PASSWORD` from `.env`; if you override it, override it in both shells.
 - **Plain HTTP on purpose:** a phone or emulator can't trust `--experimental-https`'s self-signed cert. The same server serves the app (`http://10.0.2.2:3100` from the emulator) and the e2e script. If you run `--experimental-https` instead (for the browser web app), set `E2E_BASE_URL=https://localhost:3100`.
 - **One `next dev` per checkout:** Next 16 holds a lock in `.next/dev`, so a second server in `expense-ai/` exits at once. Stop the running one first.
@@ -71,7 +88,8 @@ Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` ex
   - Expo SDK **58**. Read the versioned docs (`https://docs.expo.dev/versions/v58.0.0/`) before touching any Expo API, rather than relying on memory.
   - Add packages with `npx expo install`.
   - Never hand-edit `ios/` or `android/`.
-- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, and the e2e auth script still at 45/45 if backend auth was touched.
+- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, and both e2e auth scripts passing (45/45 and 46/46) if backend auth was touched.
+- **Accounts and consoles** (Google Cloud, Expo, Apple, Play Console): never assume they exist. Build everything that doesn't need them, then set each one up with the user in a guided phase, one account at a time (see Phase 2A).
 - **API reference:** `docs/native-app/API_CONTRACT.md` (endpoint shapes, realtime events, query keys, screens, i18n/theme notes) and `docs/native-app/api-types.ts` (draft TS types). Trust the code over these files if they disagree, and fix the doc.
 
 ---
@@ -204,25 +222,138 @@ Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` ex
 
 ---
 
-## Phase 2 — Google sign-in (+ Sign in with Apple)
+## Phase 2 — Google sign-in (Android) ✅
 
-**Goal:** real Google sign-in on Android and iOS dev builds.
+**Goal (as planned):** real Google sign-in on Android and iOS dev builds, an EAS `development` profile, Android OAuth clients, and the error states (cancelled, no Play services, network, 503).
 
-**Needs from the user:** access to the Google Cloud project that owns `GOOGLE_CLIENT_ID`, an Expo account for EAS, and an Apple Developer account for the iOS build.
+**Decisions (user, 2026-10-17):**
+- **Android-first.** iOS (Google on iOS plus Sign in with Apple, App Store rule 4.8) waits until the user decides how to handle Apple's private-relay emails. Until then iOS shows "Sign-in on iPhone is coming soon".
+- **Accounts get their own guided phase (2A).** Claude walks the user through creating each missing account one at a time, then the credentials go in. So the real-account acceptance moved to Phase 2A.
+- Dev builds: local `npx expo run:android` first, with an EAS `development` profile prepared.
 
-**Scope:**
-- Create an EAS project and a `development` build profile. A dev build is required because Expo Go lacks the native module.
-- `@react-native-google-signin/google-signin` with its config plugin. Use the web client ID as `webClientId`, so the ID token audience is `GOOGLE_CLIENT_ID`, which the server already accepts.
-- Create Android OAuth clients with the debug and EAS signing SHA-1s, and an iOS client. Add any extra audiences to the server's `GOOGLE_MOBILE_CLIENT_IDS`.
-- **App Store rule 4.8:** an iOS app offering Google login must also offer Sign in with Apple. Ask the user first:
-  - Ship Apple sign-in, which needs a backend `POST /api/mobile/auth/apple` that verifies Apple's identity token against Apple's JWKS. Apple can hide the user's email (private relay), so account linking by email won't always match an existing web account. Decide how to handle that.
-  - Or confirm Android-first, and defer iOS until this is decided.
-- Error states: cancelled, no Play Services, network, and 503 from the server.
+**Changed from the plan:** not `@react-native-google-signin/google-signin`. Its free version runs on Google's legacy Sign-In SDK, which Google removed from `play-services-auth` 22.0.0 (2026-08-26) and calls "no longer supported" since Sept 2026. Its Credential Manager version is paid. Research compared `react-native-nitro-google-signin` with our own module, and an independent judge picked our own: first-party code only, real error codes, no C++ build, nothing cached at rest. Details in `mobile/README.md` §5.
+
+**Handoff:**
+- **App** (`mobile/`):
+  - `modules/google-credential/`: a local Expo module (Kotlin, Android only, autolinked from `modules/`).
+    - Calls Credential Manager's "Sign in with Google" button flow (`GetSignInWithGoogleOption`, web client as `serverClientId`) and returns only the ID token.
+    - Errors carry explicit `ERR_*` codes, so they survive R8. A Kotlin in-flight guard covers double taps.
+    - `OnNewIntent` cancels a pending request, because a launcher relaunch (MainActivity is `singleTask`) destroys the chooser, which on Android ≤13 never reports back.
+    - `signOutAsync` clears the credential state.
+    - Pins: `androidx.credentials` 1.6.0, and `googleid` **strictly 1.2.0** (1.2.1 has Kotlin 2.4 metadata, which RN 0.88's Kotlin 2.2 can't read).
+  - `src/auth/google-sign-in.ts`:
+    - loads the module with `requireOptionalNativeModule`, so Expo Go and older builds show a "needs a dev build" state instead of crashing;
+    - support states;
+    - an offline pre-check via TanStack's `onlineManager`;
+    - maps codes to reasons. A user cancel resolves `null`, which the UI shows as nothing.
+  - `src/api/client.ts`: `signInWithGoogleIdToken`. It shares `completeSignIn` with dev login, so the generation counter, storage queue and revoke-on-storage-failure behave the same.
+  - `src/auth/auth-context.tsx`: `signInWithGoogle()` returns `'signedIn' | 'cancelled'`. Sign-out also clears Google's remembered account.
+  - `login.tsx`: the Google button, with dev login below it in dev builds only, sharing one lock.
+  - `error-message.ts`: `googleSignInErrorMessage`. Dev builds append the native code.
+  - `config.ts`: `GOOGLE_WEB_CLIENT_ID`, validated. `strings.ts` holds the new copy.
+  - `components/button.tsx` now has an explicit `accessibilityLabel`. Without it, Android kept announcing "busy" after loading ended.
+  - `plugins/with-local-debug-keystore.js` signs local builds with `%USERPROFILE%\.android\splitkaro-debug.keystore`, not the public RN template key.
+    - It fails the prebuild if the key is missing, and refuses a key inside the project.
+    - It is idempotent, and skips EAS builds.
+    - This PC's key has SHA-1 **`9D:05:27:7C:08:F4:AD:3E:89:EA:2F:EA:92:DB:53:26:6A:30:FB:23`**, verified on the built APK with `apksigner`.
+  - `plugins/with-windows-cmake-object-path.js` sets `expo.android.cmakeObjectPathMax=0` on Windows. Without it, the C++ codegen fails with "Filename longer than 260 characters".
+  - Other app changes:
+    - added `expo-dev-client`; bumped `expo` to 58.0.14 and `expo-router` to 58.0.23;
+    - prebuild changed the `android`/`ios` npm scripts to `expo run:*`;
+    - `eas.json` has a `development` profile (no `projectId` yet; that comes in 2A);
+    - `.env.example` gained `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`, and `.gitignore` gained `*.keystore`;
+    - `README.md` was rewritten (dev-build workflow, Google setup, error table).
+- **Backend** (`expense-ai/`, no route or schema change, no migration):
+  - `src/lib/users.ts`:
+    - `upsertSignedInUser` survives parallel first sign-ins (the unique-email race used to give the losers 500).
+    - `findUserByEmail` prefers the exact lowercase row over a legacy mixed-case duplicate. Picking the duplicate made the email rewrite hit the unique index (500 on every attempt).
+    - Both are shared with **web** Google sign-in. They reach the live app only when this branch merges, unless the user wants them cherry-picked to `main` sooner.
+  - `scripts/mock-google-jwks.mjs`: a dev-only preload that answers the JWKS fetch from a file. It is guarded by non-production and a local `DATABASE_URL`, and the private key stays in the test process.
+  - `scripts/e2e-google-auth.mjs`: 46 checks (47 with `GOOGLE_MOBILE_CLIENT_IDS`). It covers key-fetch failure modes → 503, claims, alg/kid attacks, wildcard emails, duplicate rows, races, body validation and rate limit. Recipe: "Local test database" above.
+- **This PC's setup** (done):
+  - JDK 17 via `JAVA_HOME` (Android Studio's JBR is 25);
+  - SDK `platforms;android-37.0`, `build-tools;37.0.0`, `ndk;27.1.12297006`;
+  - AVD **`Pixel_6_API_36_Play`** (Android 16, Play services 25.08). Boot it with `emulator -avd Pixel_6_API_36_Play -no-audio -dns-server 8.8.8.8,1.1.1.1`;
+  - the private debug keystore.
+
+  The old `Pixel_6_API_34` (`google_apis`) has Play services 23.18, which can't serve Sign in with Google, so don't use it for Google tests.
+- **Acceptance run** (2026-10-17):
+  - Backend:
+    - Google e2e 46/46 and 47/47; mobile e2e 45/45; `tsc` and eslint clean.
+    - Race, before/after, at function level: old code failed in 9 of 10 rounds (P2002); fixed code 0 of 10. The dev server staggers requests, so the e2e race check passes either way: it's a regression guard only.
+    - Duplicate rows, before/after through the route: 500, then 200.
+  - App, on `Pixel_6_API_36_Play` with a dev build:
+    - Google's "Choose an account — to continue to SplitKaro AI" chooser opens.
+    - Backing out is silent. Play services reports a real cancel as `[16] Cancelled by user.`, which the first version misread as "reauth failed". Found on device and fixed.
+    - Home, then the launcher icon, mid-flow: logcat shows "Cancellation invoked from the client", and the button unlocks.
+    - Airplane mode: "Couldn't reach Google", with 0 Credential Manager calls.
+    - Double tap: exactly 1 credential request.
+    - Dev login and sign-out regression: `/logout` 204, the session row deleted, and `ClearCredentialStateOperation` succeeded.
+    - On the old API 34 image the request fails as `ERR_NO_CREDENTIAL`, and the error mapping showed the right message.
+  - `npm run typecheck`, `CI=1 npx expo lint --max-warnings 0` and `npx expo-doctor` (20/20) are clean.
+  - Reviewed by a 5-lens adversarial workflow (50 agents): 13 confirmed findings, all fixed.
+- **Not verified** (needs Phase 2A or later):
+  - A real Google account signing in, and "same email as the web lands on the same user id" with a real token. The e2e covers this with test-signed tokens.
+  - A real wrong-audience token.
+  - The app's UI for a server 401/503 and for misconfiguration (`ERR_DEVELOPER_CONFIG` / `ERR_ACCOUNT_REAUTH_FAILED`). These need a Google account on the device.
+  - Android ≤13 (the Play-services fallback path, which the relaunch fix mainly targets): no API ≤33 Play image was tested.
+  - A minified (R8) release build, to confirm `error.code` survives.
+  - EAS builds.
+- **Leftovers / notes:**
+  - The repo-root `.gitignore` ignores every `package-lock.json`, so EAS installs `mobile/` without a lockfile. Decide in 2A.
+  - `npm audit` reports 27 advisories, all transitive in Expo/RN tooling. Only `--force` (breaking) fixes them; left alone.
+  - Google's sign-in button branding (the "G" logo and guidelines) is for Phase 5/11.
+  - Q26 (server nonce) and Q27 (web sign-in skips `email_verified`) are Phase 3 decisions.
+  - The debug keystore is per PC. Another machine needs its own key and its own Android OAuth client.
+
+---
+
+## Phase 2A — Accounts & credentials (guided, one account at a time)
+
+**Goal:** finish Phase 2's real-account acceptance by setting up the external accounts with the user.
+
+**How to run it:** take one account at a time.
+- First ask whether the account exists.
+- Then guide the user through the console step by step. The user does the clicks and types their own passwords; Claude never handles them.
+- Add the resulting IDs and verify, before moving on to the next account.
+- Client IDs and SHA-1s aren't secrets. Client secrets and tokens don't go into chat.
+
+**Steps:**
+1. **Google Cloud**, in the project that owns the web `GOOGLE_CLIENT_ID` (the live NextAuth client):
+   - Confirm the user can open Google Auth Platform > Clients and sees that web client (compare the ID with `expense-ai/.env`).
+   - Create client > **Android**: package `com.splitkaro.app`, SHA-1 `9D:05:27:7C:08:F4:AD:3E:89:EA:2F:EA:92:DB:53:26:6A:30:FB:23` (this PC's private debug key). **Never** register the public RN key `5E:8F:16:…:F6:25`.
+   - Leave Audience and publishing status alone: `openid`/`email`/`profile` are exempt from Testing limits and verification.
+   - Don't put the Android client ID anywhere (not in `GOOGLE_MOBILE_CLIENT_IDS`).
+2. **Real sign-in** on `Pixel_6_API_36_Play`:
+   - Run the server recipe **without** the JWKS mock.
+   - Before signing in, insert a `User` row with the account's email into the test DB, to stand in for the web account.
+   - The user signs in through the chooser ("Add another account" if the device has none).
+   - Check that `/api/me` returns the inserted id.
+   - Then check:
+     - kill and reopen: still signed in;
+     - sign out, then sign in again: the chooser shows;
+     - server stopped: "Can't reach the server";
+     - server restarted with the mock serving `{"outage":true}`: "temporarily unavailable".
+   - Misconfiguration: build once with an unregistered key (`SPLITKARO_DEBUG_KEYSTORE=<another key>`, `npx expo prebuild --clean`, run). Record which code Android 16 returns.
+3. **Wrong-audience real token:** OAuth 2.0 Playground with scope `openid email`. Copy the `id_token` (its aud is `407408718192.apps.googleusercontent.com`) and POST it to `/api/mobile/auth/google`: expect 401 `Invalid Google sign-in token`. Revoke the Playground's access afterwards.
+4. **Expo account + EAS:**
+   - Create a free Expo account if none exists, then `npx eas-cli@latest login`.
+   - Before the first build:
+     - decide on tracking `mobile/package-lock.json`;
+     - check what EAS would upload from this monorepo (it archives from the git root); add a `.easignore` if `expense-ai/` would go up.
+   - `npx eas-cli@latest init` (writes `extra.eas.projectId` and `owner`).
+   - `npx eas-cli@latest build -p android --profile development`. EAS generates the keystore.
+   - `npx eas-cli@latest credentials -p android` shows the SHA-1. Create a second Android OAuth client for it.
+   - Install the APK, run `npx expo start`, and sign in.
+5. **Optional:** a physical Android phone (USB debugging; Windows Firewall rules for ports 3100 and 8081).
+6. **Not in 2A:** the Apple Developer account (with the iOS decision) and the Play Console (Phase 11).
 
 **Acceptance:**
-- A real Google account signs in on an Android dev build. The same email used on the web lands on the same user id.
-- An unverified or wrong-audience token gets 401.
-- Re-run the e2e auth script if the backend changed.
+- A real Google account signs in on the local and the EAS dev builds.
+- A pre-existing email lands on the same user id.
+- The Playground token gets 401.
+- The error states above are observed and recorded.
+- Both e2e suites still pass.
 
 ---
 
@@ -243,8 +374,12 @@ Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` ex
 - **Q9:** guests can be promoted to admin. Adding by email is open to any member and ignores archived groups. Archived groups still accept expenses and settlements. Ask the user which of these are intended.
 - **Q16:** `PUT /api/me` doesn't clear caches, so a changed UPI ID or name stays stale for group-mates. Google sign-in overwrites a user-chosen name (decision for the user).
 - Malformed JSON and wrong field types return 500, and some routes return raw Prisma or JS error text as 400. Return clean 400 `{ message }` errors without internals. UPI IDs and emails must never appear in error text or logs.
+- **From Phase 2:**
+  - **Q27:** web Google sign-in (NextAuth `jwt` callback) links by email without checking `email_verified`; the mobile route requires it.
+  - **Q26:** a server-issued, single-use nonce for mobile Google sign-in (replay protection). The native module already accepts one; decide whether sign-in may fail closed while Redis is down.
+  - Phase 2 fixed two `users.ts` bugs that also affect web sign-in (the first-sign-in race, and a legacy mixed-case duplicate row blocking sign-in). They are on this branch only. A **read-only** query sizes the duplicate case on live data: `select lower(email), count(*) from "User" where not "isPlaceholder" group by 1 having count(*) > 1`. Ask the user whether to cherry-pick the fix to `main`.
 
-**Acceptance:** every confirmed item has a before/after reproduction, the web app still works in the browser for those flows, typecheck and lint are clean, and the e2e auth script passes 45/45.
+**Acceptance:** every confirmed item has a before/after reproduction, the web app still works in the browser for those flows, typecheck and lint are clean, and both e2e auth scripts pass.
 
 ---
 
@@ -405,6 +540,11 @@ Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` ex
 - Crash reporting: ask the user which service.
 - EAS production profiles, then submit to TestFlight and the Play internal track.
 - An OTA update channel policy.
+- **Google sign-in for release** (from Phase 2):
+  - Register the Play App Signing key's SHA-1 as an Android OAuth client (Play Console > App integrity; there may be more than one certificate), plus the upload key if it isn't the EAS one.
+  - In a minified (R8) release build, confirm that Google sign-in errors still reach JS with their `ERR_*` codes.
+  - Follow Google's sign-in button branding.
+  - Recheck the `googleid` 1.2.0 pin if Expo has moved to Kotlin 2.3 or later.
 
 **Production backend rollout (with the user, step by step):**
 1. Back up Supabase, or confirm point-in-time recovery is available.

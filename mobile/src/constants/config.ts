@@ -13,3 +13,11 @@ function normalizeApiUrl(value: string) {
 
 // Empty when unset or malformed; the login screen explains how to fix it.
 export const API_URL = normalizeApiUrl(rawApiUrl);
+
+const rawGoogleWebClientId = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID?.trim() ?? '';
+
+// The backend's WEB OAuth client (its GOOGLE_CLIENT_ID), not an Android or iOS one: it
+// becomes the ID token's audience, which the server checks. Empty when unset or malformed.
+export const GOOGLE_WEB_CLIENT_ID = /^[\w-]+\.apps\.googleusercontent\.com$/.test(rawGoogleWebClientId)
+  ? rawGoogleWebClientId
+  : '';
