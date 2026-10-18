@@ -13,6 +13,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
 | 2 | Google sign-in, Android (iOS + Sign in with Apple deferred) | ✅ Done (2026-10-17): code and backend tests; the real-account check moved to 2A |
 | 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ✅ Done (2026-10-18) |
+| 2B | Remaining accounts, guided one at a time: Google Cloud Owner check, Play Console, Apple Developer, Firebase (FCM), crash reporting. Checklist: `ACCOUNTS.md` | ⬜ Next (2026-10-18) |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
