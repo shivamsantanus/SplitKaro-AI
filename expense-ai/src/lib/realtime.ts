@@ -1,5 +1,6 @@
 import prisma from "@/lib/prisma";
 import { createRedisSubscriber, ensureRedis } from "@/lib/redis";
+import { logRouteError } from "@/lib/http";
 
 type RealtimeEvent = {
   type: string;
@@ -22,19 +23,23 @@ function getGroupChannel(groupId: string) {
 
 export async function createRealtimeStream(userId: string, signal?: AbortSignal) {
   const encoder = new TextEncoder();
-  const [subscriber, memberships] = await Promise.all([
-    createRedisSubscriber(),
-    prisma.groupMember.findMany({
+  const subscriberPromise = createRedisSubscriber();
+  let memberships: { groupId: string }[];
+  try {
+    memberships = await prisma.groupMember.findMany({
       where: { userId },
       select: { groupId: true },
-    }),
-  ]);
+    });
+  } catch (error) {
+    // The stream never starts, so nothing else would close the subscriber connection.
+    void subscriberPromise.then((client) => client.quit()).catch(() => {});
+    throw error;
+  }
+  const subscriber = await subscriberPromise;
 
-  const channels = [
-    getUserChannel(userId),
-    ...memberships.map((membership) => getGroupChannel(membership.groupId)),
-  ];
-  const uniqueChannels = [...new Set(channels)];
+  const userChannel = getUserChannel(userId);
+  // Kept in sync with membership changes announced on the user's own channel.
+  const groupChannels = new Set(memberships.map((membership) => getGroupChannel(membership.groupId)));
   let cleanupPromise: Promise<void> | null = null;
   let cleanupHandler: (() => Promise<void>) | null = null;
 
@@ -79,15 +84,15 @@ export async function createRealtimeStream(userId: string, signal?: AbortSignal)
 
           if (subscriber.isOpen) {
             try {
-              await subscriber.unsubscribe(uniqueChannels);
+              await subscriber.unsubscribe();
             } catch (error) {
-              console.error("Realtime unsubscribe error:", error);
+              logRouteError("Realtime unsubscribe error:", error);
             }
 
             try {
               await subscriber.quit();
             } catch (error) {
-              console.error("Realtime subscriber close error:", error);
+              logRouteError("Realtime subscriber close error:", error);
             }
           }
 
@@ -98,16 +103,123 @@ export async function createRealtimeStream(userId: string, signal?: AbortSignal)
       };
       cleanupHandler = cleanup;
 
+      // Membership events published while the subscriber reconnects are lost, so end the stream
+      // and let the client reconnect through the subscribe-and-reconcile path. destroy() because
+      // unsubscribe/quit would queue behind the dead socket.
+      const onConnectionLost = () => {
+        if (cleanupPromise) return;
+        cleanupPromise = (async () => {
+          clearInterval(heartbeat);
+          signal?.removeEventListener("abort", abortHandler);
+          try {
+            subscriber.destroy();
+          } catch {
+            // Already torn down.
+          }
+          closeConnection();
+        })();
+      };
+      subscriber.once("reconnecting", onConnectionLost);
+      subscriber.once("end", onConnectionLost);
+
       const abortHandler = () => {
         void cleanup();
       };
+      signal?.addEventListener("abort", abortHandler);
+      if (signal?.aborted) {
+        await cleanup();
+        return;
+      }
 
-      await subscriber.subscribe(uniqueChannels, (message) => {
-        safeEnqueue(formatSseMessage("update", JSON.parse(message) as RealtimeEvent));
-      });
+      const decidedByEvent = new Set<string>();
+      // Updates wait for the reconcile below, so a group the user just left is never forwarded.
+      let pending: { channel: string; event: RealtimeEvent }[] | null = [];
+
+      const onMessage = (message: string, channel: string) => {
+        let event: RealtimeEvent | null;
+        try {
+          event = JSON.parse(message) as RealtimeEvent | null;
+        } catch {
+          return;
+        }
+        if (!event || typeof event !== "object" || cleanupPromise) {
+          return;
+        }
+
+        // Also drops group events that arrive before an UNSUBSCRIBE is acknowledged.
+        if (channel !== userChannel && !groupChannels.has(channel)) {
+          return;
+        }
+
+        if (channel === userChannel && typeof event.groupId === "string") {
+          const groupChannel = getGroupChannel(event.groupId);
+
+          if (event.type === "MEMBER_LEFT" || event.type === "MEMBER_REMOVED") {
+            decidedByEvent.add(groupChannel);
+            if (groupChannels.delete(groupChannel)) {
+              // Passing the listener marks the channel as unsubscribing in node-redis, so a
+              // re-add before the UNSUBSCRIBE reply sends a real SUBSCRIBE instead of being dropped.
+              void subscriber.unsubscribe(groupChannel, onMessage).catch(() => {});
+            }
+          } else if (event.type === "MEMBER_ADDED") {
+            decidedByEvent.add(groupChannel);
+            if (!groupChannels.has(groupChannel)) {
+              groupChannels.add(groupChannel);
+              void subscriber.subscribe(groupChannel, onMessage).catch(() => {
+                groupChannels.delete(groupChannel);
+              });
+            }
+          }
+        }
+
+        if (pending) {
+          pending.push({ channel, event });
+          return;
+        }
+        safeEnqueue(formatSseMessage("update", event));
+      };
+
+      await subscriber.subscribe([userChannel, ...groupChannels], onMessage);
+
+      // Membership events published between the first read and the SUBSCRIBE ack were lost;
+      // publishers commit before publishing, so one re-read now sees every such change.
+      let current: Set<string>;
+      try {
+        const rows = await prisma.groupMember.findMany({ where: { userId }, select: { groupId: true } });
+        current = new Set(rows.map((row) => getGroupChannel(row.groupId)));
+      } catch (error) {
+        logRouteError("Realtime membership reconcile error:", error);
+        await cleanup();
+        return;
+      }
+      if (cleanupPromise) {
+        return;
+      }
+
+      // A live event decided after the re-read began is newer than the snapshot, so it wins.
+      for (const channel of [...groupChannels]) {
+        if (!current.has(channel) && !decidedByEvent.has(channel)) {
+          groupChannels.delete(channel);
+          void subscriber.unsubscribe(channel, onMessage).catch(() => {});
+        }
+      }
+      for (const channel of current) {
+        if (!groupChannels.has(channel) && !decidedByEvent.has(channel)) {
+          groupChannels.add(channel);
+          void subscriber.subscribe(channel, onMessage).catch(() => {
+            groupChannels.delete(channel);
+          });
+        }
+      }
 
       safeEnqueue(formatSseMessage("connected", { ok: true }));
-      signal?.addEventListener("abort", abortHandler);
+      const held = pending;
+      pending = null;
+      for (const { channel, event } of held) {
+        if (channel === userChannel || groupChannels.has(channel)) {
+          safeEnqueue(formatSseMessage("update", event));
+        }
+      }
     },
     async cancel() {
       if (cleanupHandler) {

@@ -4,6 +4,7 @@ import { decode, encode } from "next-auth/jwt";
 import type { Session } from "next-auth";
 import prisma from "@/lib/prisma";
 import { isDevCredentialsEnabled } from "@/lib/auth";
+import { ensureRedis } from "@/lib/redis";
 import { normalizeEmail, upsertSignedInUser } from "@/lib/users";
 
 const ACCESS_TOKEN_MAX_AGE = 15 * 60;
@@ -24,6 +25,18 @@ const REFRESH_TOKEN_PATTERN = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 const ACCESS_TOKEN_SALT = "splitkaro.mobile-access-token";
 
 const GOOGLE_ISSUERS = ["https://accounts.google.com", "accounts.google.com"];
+// Long enough for the account chooser to add an account with a password and 2FA.
+const GOOGLE_NONCE_TTL_SECONDS = 10 * 60;
+// Fails closed, so the bound must still fit a cold TLS connect to the cloud Redis.
+const GOOGLE_NONCE_REDIS_TIMEOUT_MS = 2000;
+// A nonce is random(16) || expiry(u32 BE seconds) || tag(16): 36 bytes, 48 base64url chars.
+const GOOGLE_NONCE_BODY_BYTES = 20;
+const GOOGLE_NONCE_TAG_BYTES = 16;
+const GOOGLE_NONCE_PATTERN = /^[A-Za-z0-9_-]{48}$/;
+const GOOGLE_NONCE_KEY_LABEL = "mobile-google-nonce-v1";
+const GOOGLE_SIGN_IN_UNAVAILABLE = "Google sign-in is temporarily unavailable";
+const INVALID_GOOGLE_TOKEN = "Invalid Google sign-in token";
+const GOOGLE_SIGN_IN_EXPIRED = "Sign-in expired, please try again";
 const googleJwks = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 
 // Only these come from the token's own header; any other key-fetch failure
@@ -39,7 +52,7 @@ const getGoogleKey: JWTVerifyGetKey = async (header, token) => {
     ) {
       throw error;
     }
-    throw new MobileAuthError("Google sign-in is temporarily unavailable", 503);
+    throw new MobileAuthError(GOOGLE_SIGN_IN_UNAVAILABLE, 503);
   }
 };
 
@@ -102,6 +115,69 @@ export function parseDeviceInfo(body: Record<string, unknown>): MobileDeviceInfo
   return { platform, deviceName };
 }
 
+const googleNonceUsedKey = (nonce: string) => `google-nonce-used:${nonce}`;
+
+function googleNonceTag(body: Buffer) {
+  const key = createHmac("sha256", getSecret()).update(GOOGLE_NONCE_KEY_LABEL).digest();
+  return createHmac("sha256", key).update(body).digest().subarray(0, GOOGLE_NONCE_TAG_BYTES);
+}
+
+async function withNonceRedis<T>(operation: (redis: Awaited<ReturnType<typeof ensureRedis>>) => Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new MobileAuthError(GOOGLE_SIGN_IN_UNAVAILABLE, 503)), GOOGLE_NONCE_REDIS_TIMEOUT_MS);
+  });
+
+  try {
+    // Fail closed: any Redis failure, a missing REDIS_URL or a hung reconnect is a 503,
+    // because skipping the nonce check would reopen token replay.
+    const run = (async () => operation(await ensureRedis()))().catch(() => {
+      throw new MobileAuthError(GOOGLE_SIGN_IN_UNAVAILABLE, 503);
+    });
+    return await Promise.race([run, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Stateless: anonymous callers can't create Redis keys. Only a used nonce is
+// recorded, and only after a token carrying it passed Google's signature check.
+export function issueGoogleNonce() {
+  const expiresAtSeconds = Math.floor(Date.now() / 1000) + GOOGLE_NONCE_TTL_SECONDS;
+  const body = Buffer.alloc(GOOGLE_NONCE_BODY_BYTES);
+  randomBytes(GOOGLE_NONCE_BODY_BYTES - 4).copy(body);
+  body.writeUInt32BE(expiresAtSeconds, GOOGLE_NONCE_BODY_BYTES - 4);
+  return {
+    nonce: Buffer.concat([body, googleNonceTag(body)]).toString("base64url"),
+    expiresAt: new Date(expiresAtSeconds * 1000).toISOString(),
+  };
+}
+
+async function consumeGoogleNonce(nonce: unknown) {
+  // Checked before Redis so arbitrary claim values never become key names. 48 chars decode
+  // to exactly 36 bytes with no spare bits, so a nonce has one spelling and the used
+  // marker can't be dodged by re-encoding it.
+  if (typeof nonce !== "string" || !GOOGLE_NONCE_PATTERN.test(nonce)) {
+    throw new MobileAuthError(INVALID_GOOGLE_TOKEN, 401);
+  }
+  const raw = Buffer.from(nonce, "base64url");
+  const body = raw.subarray(0, GOOGLE_NONCE_BODY_BYTES);
+  if (!timingSafeEqual(raw.subarray(GOOGLE_NONCE_BODY_BYTES), googleNonceTag(body))) {
+    throw new MobileAuthError(INVALID_GOOGLE_TOKEN, 401);
+  }
+  const remainingSeconds = body.readUInt32BE(GOOGLE_NONCE_BODY_BYTES - 4) - Math.floor(Date.now() / 1000);
+  if (remainingSeconds <= 0) throw new MobileAuthError(GOOGLE_SIGN_IN_EXPIRED, 401);
+  // SET NX is atomic: of several requests carrying one nonce, exactly one gets OK. The
+  // marker outlives the nonce by a second, so it can't lapse while the nonce is still valid.
+  const marked = await withNonceRedis((redis) =>
+    redis.set(googleNonceUsedKey(nonce), "1", {
+      expiration: { type: "EX", value: remainingSeconds + 1 },
+      condition: "NX",
+    }),
+  );
+  if (marked !== "OK") throw new MobileAuthError(GOOGLE_SIGN_IN_EXPIRED, 401);
+}
+
 export async function verifyGoogleIdToken(idToken: string) {
   const audience = googleAudiences();
   if (audience.length === 0) throw new Error("GOOGLE_CLIENT_ID is not configured");
@@ -111,7 +187,7 @@ export async function verifyGoogleIdToken(idToken: string) {
     ({ payload } = await jwtVerify(idToken, getGoogleKey, { issuer: GOOGLE_ISSUERS, audience }));
   } catch (error) {
     if (error instanceof joseErrors.JOSEError) {
-      throw new MobileAuthError("Invalid Google sign-in token", 401);
+      throw new MobileAuthError(INVALID_GOOGLE_TOKEN, 401);
     }
     throw error;
   }
@@ -120,9 +196,11 @@ export async function verifyGoogleIdToken(idToken: string) {
     throw new MobileAuthError("Google account email is not verified", 401);
   }
 
-  const email = normalizeEmail(payload.email);
-  const name = typeof payload.name === "string" && payload.name ? payload.name : email.split("@")[0];
-  return upsertSignedInUser(email, name);
+  // Consumed only after the signature and email checks, so a forged token can't burn a
+  // real nonce, and before any user or session write, so a replay changes nothing.
+  await consumeGoogleNonce(payload.nonce);
+
+  return upsertSignedInUser(normalizeEmail(payload.email), payload.name);
 }
 
 async function issueTokens(

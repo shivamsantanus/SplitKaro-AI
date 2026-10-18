@@ -1,99 +1,65 @@
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
 import { redirect } from "next/navigation";
-import { ensureRedis } from "@/lib/redis";
 import prisma from "@/lib/prisma";
-import { sendMessage } from "@/lib/telegram-bot";
+import { getAuthSession } from "@/lib/session";
+import { logRouteError } from "@/lib/http";
+import { isLinkToken, peekTelegramLinkToken } from "@/lib/telegram-bot";
+import { ChatLinkConfirm, type ChatLinkStatus } from "@/components/shared/ChatLinkConfirm";
 
 interface Props {
-  searchParams: Promise<{ token?: string }>;
+  searchParams: Promise<{ token?: string | string[] }>;
 }
 
+// Only shows what would be linked: the token is consumed and the account changed by
+// POST /api/telegram/link once the signed-in user confirms, never by opening this URL.
 export default async function LinkTelegramPage({ searchParams }: Props) {
-  const { token } = await searchParams;
-  const session = await getServerSession(authOptions);
+  const { token: tokenParam } = await searchParams;
+  const token = typeof tokenParam === "string" ? tokenParam : null;
+  const session = await getAuthSession();
 
   if (!session?.user?.id) {
-    const callbackUrl = token ? `/link-telegram?token=${token}` : "/link-telegram";
+    const callbackUrl = token ? `/link-telegram?token=${encodeURIComponent(token)}` : "/link-telegram";
     redirect(`/login?callbackUrl=${encodeURIComponent(callbackUrl)}`);
   }
 
-  if (!token) {
-    return (
-      <ResultPage
-        ok={false}
-        message="Invalid link. Use /start in the SplitKaro Telegram bot to get a new link."
-      />
-    );
+  const userId = session.user.id;
+  const view = {
+    status: "missing" as ChatLinkStatus,
+    name: null as string | null,
+    handle: null as string | null,
+    replacesExisting: false,
+  };
+
+  if (isLinkToken(token)) {
+    try {
+      const request = await peekTelegramLinkToken(token);
+      if (!request) {
+        view.status = "expired";
+      } else {
+        const [owner, user] = await Promise.all([
+          prisma.user.findUnique({ where: { telegramChatId: request.chatId }, select: { id: true } }),
+          prisma.user.findUnique({ where: { id: userId }, select: { telegramChatId: true } }),
+        ]);
+        view.status = owner && owner.id !== userId ? "taken" : "confirm";
+        view.name = request.firstName;
+        view.handle = request.username;
+        view.replacesExisting = !!user?.telegramChatId && user.telegramChatId !== request.chatId;
+      }
+    } catch (error) {
+      // Redis or the DB is down: fail closed and never offer a confirmation.
+      logRouteError("Telegram link page error", error);
+      view.status = "unavailable";
+    }
   }
 
-  const redis = await ensureRedis();
-  const raw = await redis.get(`tg:link:${token}`);
-
-  if (!raw) {
-    return (
-      <ResultPage
-        ok={false}
-        message="This link has expired or already been used. Use /start in the bot to get a new one."
-      />
-    );
-  }
-
-  const { chatId } = JSON.parse(raw) as { chatId: string };
-
-  // Prevent one Telegram account from being linked to multiple SplitKaro accounts
-  const existing = await prisma.user.findUnique({
-    where: { telegramChatId: chatId },
-    select: { id: true },
-  });
-
-  if (existing && existing.id !== session.user.id) {
-    return (
-      <ResultPage
-        ok={false}
-        message="This Telegram account is already linked to another SplitKaro account."
-      />
-    );
-  }
-
-  await prisma.user.update({
-    where: { id: session.user.id },
-    data: { telegramChatId: chatId },
-  });
-
-  // Consume the token so it can't be reused
-  await redis.del(`tg:link:${token}`);
-
-  const name = session.user.name ?? "there";
-
-  await sendMessage(
-    chatId,
-    `✅ <b>Account linked!</b>\n\nHello, ${name}! You can now add expenses directly from Telegram.\n\nTry it:\n• <code>lunch 200</code>\n• <code>coffee 80, metro 30</code>`
-  );
-
-  return <ResultPage ok name={name} />;
-}
-
-function ResultPage({
-  ok,
-  name,
-  message,
-}: {
-  ok: boolean;
-  name?: string;
-  message?: string;
-}) {
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen p-6 text-center gap-4">
-      <span className="text-6xl">{ok ? "✅" : "❌"}</span>
-      <h1 className="text-2xl font-bold">
-        {ok ? "Account Linked!" : "Link Failed"}
-      </h1>
-      <p className="text-muted-foreground max-w-sm">
-        {ok
-          ? `Hey ${name}! Your Telegram is now linked to SplitKaro. Go back to Telegram and start adding expenses!`
-          : message}
-      </p>
-    </div>
+    <ChatLinkConfirm
+      channel="telegram"
+      status={view.status}
+      token={view.status === "confirm" ? token : null}
+      name={view.name}
+      handle={view.handle}
+      phoneLast4={null}
+      replacesExisting={view.replacesExisting}
+    />
   );
 }

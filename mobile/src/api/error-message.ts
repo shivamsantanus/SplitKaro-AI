@@ -36,9 +36,14 @@ export function googleSignInErrorMessage(error: unknown) {
     return __DEV__ && error.code ? `${message} [${error.code}]` : message;
   }
   if (error instanceof ApiError) {
+    // The one 401 the user can fix by trying again: the single-use nonce expired (10 minutes
+    // in the chooser) or was already used. Only the message tells it apart from a rejection.
+    if (error.status === 401 && error.message === 'Sign-in expired, please try again') {
+      return strings.errors.googleExpired;
+    }
     // 401: the server rejected the Google token (bad signature, audience, or unverified email).
     if (error.status === 401) return strings.errors.googleRejected;
-    // 503: the server couldn't fetch Google's signing keys.
+    // 503: the server couldn't fetch Google's signing keys or check the nonce.
     if (error.status === 503) return strings.errors.googleUnavailable;
   }
   if (error instanceof ApiError || error instanceof NetworkError || error instanceof SessionEndedError) {

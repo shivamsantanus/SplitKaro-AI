@@ -37,7 +37,7 @@ Each item must have exactly these fields:
 - "category": if "type" is "EXPENSE", one of: ${expenseCategories}. If "type" is "INCOME", one of: ${incomeCategories}.
 - "transactionDate": YYYY-MM-DD. Resolve relative dates: "today" → ${today}, "yesterday" → ${yesterday}. If no date mentioned, use ${today}.
 
-Text: "${text.replace(/"/g, "'")}"
+Text: ${JSON.stringify(text)}
 
 Return only the JSON array, e.g.: [{"type":"EXPENSE","description":"coffee","amount":80,"category":"FOOD","transactionDate":"${today}"},{"type":"INCOME","description":"salary","amount":50000,"category":"SALARY","transactionDate":"${today}"}]`;
 

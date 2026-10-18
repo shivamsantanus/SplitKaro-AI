@@ -1,5 +1,5 @@
 // SplitKaro API types for the native app.
-// Source: expense-ai/ working tree, 2026-10-16. Companion to docs/native-app/API_CONTRACT.md.
+// Source: expense-ai/ working tree, 2026-10-18 (Phase 3). Companion to docs/native-app/API_CONTRACT.md.
 // Self-contained (no imports). The route code is the source of truth: if a response disagrees, fix this file.
 // Dates are ISO-8601 UTC strings. Amounts are JSON numbers (Prisma Float, INR, unrounded unless noted).
 // Debt sign everywhere: amount > 0 = that person owes you (or the subject member); amount < 0 = you owe them.
@@ -44,11 +44,17 @@ export type TransactionCategory = ExpenseCategory | IncomeCategory;
 
 // ---------- Errors and generic bodies ----------
 
+// Every app route's error body since Phase 3. Malformed, empty or non-object JSON is 400 "Invalid request body";
+// internal failures are 500 "Something went wrong".
 export interface ApiErrorBody {
   message: string;
+  // Add-by-email 404/400 only: the caller's own normalised inputs that failed.
+  emails?: string[];
+  // AI parse 429 only. Branch on this, not on the message.
+  code?: "rate_limited" | "daily_limit";
 }
 
-// Only the regex-fallback 400 of POST /api/groups/:groupId/parse uses this key.
+// No app route returns this since Phase 3 (only the bot webhooks use `error`).
 export interface ParseErrorBody {
   error: string;
 }
@@ -75,6 +81,19 @@ export interface UserNameRef {
 
 export interface NameOnlyRef {
   name: string | null;
+}
+
+// Name is never null: a missing or blank name is "Someone".
+export interface DisplayNameRef {
+  id: UUID;
+  name: string;
+}
+
+// No email. Used by group expense lists, group settlements and the solo detail.
+export interface ParticipantRef {
+  id: UUID;
+  name: string | null;
+  isPlaceholder: boolean;
 }
 
 export interface GroupRef {
@@ -111,8 +130,18 @@ export interface DeviceInfo {
   deviceName?: string;
 }
 
+// The ID token must carry a nonce from POST /api/mobile/auth/google/nonce in its `nonce` claim;
+// the nonce is not sent in this body.
 export interface GoogleSignInRequest extends DeviceInfo {
   idToken: string;
+}
+
+// POST /api/mobile/auth/google/nonce. Fetch a fresh one for every sign-in attempt; single use.
+export interface GoogleSignInNonce {
+  // 48 base64url characters; opaque to the client.
+  nonce: string;
+  // 10 minutes after issue.
+  expiresAt: ISODateString;
 }
 
 // Non-production servers only (404 in production).
@@ -159,10 +188,10 @@ export interface MeProfile {
   createdAt: ISODateString;
 }
 
-// At least one field. upiId "" clears it; null or non-strings cause a 500.
+// At least one field. name: trimmed, 1-100 characters. upiId: null, "" or whitespace clears it; at most 100 characters.
 export interface UpdateMeRequest {
   name?: string;
-  upiId?: string;
+  upiId?: string | null;
 }
 
 export type UpdateMeResponse = MeProfile;
@@ -181,8 +210,8 @@ export interface FindUserQuery {
   email: string;
 }
 
-// Can be the caller.
-export type FindUserResponse = UserRef;
+// No email. Looking yourself up is a 400; 20 lookups per minute per user.
+export type FindUserResponse = UserNameRef;
 
 // ---------- Groups: list ----------
 
@@ -223,7 +252,7 @@ export interface SoloGroupSummary {
   // Every individual expense you paid, settled ones included.
   totalSpent: number;
   yourBalance: number;
-  // Raw floats; name falls back to email, or "Unknown" for settlement-only counterparties.
+  // Raw floats; name falls back to "Someone".
   debts: DebtSummary[];
   // ["👤"]
   members: string[];
@@ -257,7 +286,8 @@ export interface GroupMemberUser {
   id: UUID;
   name: string | null;
   email: string;
-  // PII
+  // PII. Your own on your entry. For another member, non-null only while you owe them and they have acted
+  // in the group; always null for guests. Treat null as "pay manually".
   upiId: string | null;
   isPlaceholder: boolean;
 }
@@ -308,7 +338,7 @@ export interface GroupDetailSettlement {
 
 export interface GroupDebt {
   fromUserId: UUID;
-  // "Unknown User" fallback.
+  // "Someone" when the name is missing or blank.
   fromName: string;
   toUserId: UUID;
   toName: string;
@@ -330,20 +360,12 @@ export interface GroupDetail extends GroupRow {
   isSolo?: undefined;
 }
 
-export interface SoloParticipant {
-  id: UUID;
-  name: string | null;
-  email: string;
-  isPlaceholder: boolean;
-}
+export type SoloParticipant = ParticipantRef;
 
-export interface SoloSettlementParticipant {
-  id: UUID;
-  name: string | null;
-  isPlaceholder: boolean;
-}
+export type SoloSettlementParticipant = ParticipantRef;
 
-// Shape depends on where the member was last seen; your own fallback entry has only name ("You" if none) and email.
+// Usually a ParticipantRef. Your own fallback entry ({ name: tokenName || "You", email }) survives only while
+// you appear in no individual expense or settlement.
 export interface SoloMemberUser {
   id?: UUID;
   name: string | null;
@@ -367,6 +389,9 @@ export interface SoloDetailExpenseSplit {
 export interface SoloDetailExpense extends ExpenseRow {
   groupId: null;
   payer: SoloParticipant;
+  // True when you paid, or the payer is a guest you created. Only then may you edit it.
+  youActAsPayer: boolean;
+  // Only your own split when youActAsPayer is false; amount is still the full total.
   splits: SoloDetailExpenseSplit[];
 }
 
@@ -383,8 +408,8 @@ export interface SoloDetailSettlement {
 
 export interface SoloDebtSummary {
   userId: UUID;
-  // Omitted from the JSON when the counterparty has no name and was last seen in a settlement.
-  name?: string;
+  // "Someone" when the counterparty has no name.
+  name: string;
   // Raw float.
   amount: number;
 }
@@ -406,9 +431,9 @@ export type GroupDetailResponse = GroupDetail | SoloGroupDetail;
 
 // ---------- Groups: mutations ----------
 
-// All optional; a whitespace-only name is saved as "".
+// All optional; a blank or whitespace-only name is ignored (no rename).
 export interface UpdateGroupRequest {
-  name?: string;
+  name?: string | null;
   isArchived?: boolean;
   simplifyDebts?: boolean;
 }
@@ -416,7 +441,7 @@ export interface UpdateGroupRequest {
 export type UpdateGroupResponse = GroupRow;
 export type DeleteGroupResponse = MessageResponse;
 
-// Merged, trimmed, lower-cased and de-duplicated server-side. All or nothing.
+// Merged, trimmed, lower-cased and de-duplicated server-side; at most 25. All or nothing. Not on archived groups.
 export interface AddMembersRequest {
   emails?: string[];
   email?: string;
@@ -454,7 +479,7 @@ export interface UpdateMemberRoleRequest {
 }
 
 export interface GroupMemberWithUserRef extends GroupMemberRow {
-  user: UserRef;
+  user: ParticipantRef;
 }
 
 // The unchanged-role path returns the membership with `user`; a real change returns it without.
@@ -465,7 +490,7 @@ export type LeaveGroupResponse = MessageResponse;
 
 export interface MemberBalance {
   userId: UUID;
-  // name, else email, else "".
+  // name, else "Someone"; never the email.
   name: string;
   // From the member's point of view; raw float; pairwise; |amount| > 0.01.
   amount: number;
@@ -475,6 +500,7 @@ export interface MemberBalancesResponse {
   balances: MemberBalance[];
 }
 
+// Non-blank, at most 1000 characters after trimming. Shares 20/min and 300/day per user with personal parse.
 export interface GroupParseRequest {
   message: string;
 }
@@ -546,13 +572,13 @@ export interface GroupExpenseSplit {
   amount: number;
   expenseId: UUID;
   userId: UUID;
-  user: UserRef;
+  user: ParticipantRef;
 }
 
-// GET /api/groups/:groupId/expenses (createdAt desc). No isPlaceholder field.
+// GET /api/groups/:groupId/expenses (createdAt desc). No emails.
 export interface GroupExpenseListItem extends ExpenseRow {
   groupId: UUID;
-  payer: UserRef;
+  payer: ParticipantRef;
   splits: GroupExpenseSplit[];
 }
 
@@ -594,8 +620,9 @@ export interface GroupSettlement {
   groupId: UUID;
   payerId: UUID;
   receiverId: UUID;
-  payer: UserRef;
-  receiver: UserRef;
+  // No email.
+  payer: ParticipantRef;
+  receiver: ParticipantRef;
 }
 
 // No email on payer/receiver.
@@ -678,6 +705,7 @@ export interface DerivedGroupTransaction {
 export type PersonalTransactionListItem = PersonalTransaction | DerivedGroupTransaction;
 
 // Serialise includeGroup only when false (?includeGroup=false). Always send month and year.
+// month 1-12, year 2000..current UTC year + 1; anything else is 400 "Invalid month or year".
 export interface PersonalTransactionsQuery {
   month: number;
   year: number;
@@ -720,7 +748,7 @@ export interface DeletePersonalTransactionQuery {
 
 export type DeletePersonalTransactionResponse = MessageResponse;
 
-// Not atomic: a 400 can leave earlier items saved.
+// Every item is validated before any write (a 400 saves nothing), but a mid-batch DB failure can leave items saved.
 export interface BatchCreatePersonalTransactionsRequest {
   expenses: PersonalTransactionInput[];
 }
@@ -730,7 +758,7 @@ export interface BatchCreatePersonalTransactionsResponse {
   transactions: PersonalTransaction[];
 }
 
-// Never send month=0. Serialise includeGroup only when false.
+// month 1-12 (0 is a 400). Serialise includeGroup only when false.
 export interface PersonalSummaryQuery {
   month: number;
   year: number;
@@ -798,6 +826,7 @@ export interface PersonalInsights {
   empty: boolean;
 }
 
+// Non-blank, at most 3000 characters after trimming. Shares the AI parse rate limits with group parse.
 export interface PersonalParseRequest {
   text: string;
 }
@@ -837,7 +866,7 @@ export interface RecentGroupExpense {
   createdAt: ISODateString;
   paidById: UUID;
   group: GroupRef | null;
-  payer: UserNameRef;
+  payer: DisplayNameRef;
 }
 
 export interface ExpenseActivityItem {
@@ -848,17 +877,18 @@ export interface ExpenseActivityItem {
   category: string;
   createdAt: ISODateString;
   group: GroupRef | null;
-  payer: UserNameRef;
+  payer: DisplayNameRef;
 }
 
+// No email since Phase 3.
 export interface SettlementActivityItem {
   id: UUID;
   type: "SETTLEMENT";
   amount: number;
   createdAt: ISODateString;
   group: GroupRef | null;
-  payer: UserRef;
-  receiver: UserRef;
+  payer: DisplayNameRef;
+  receiver: DisplayNameRef;
 }
 
 // Sorted by createdAt desc.
@@ -936,6 +966,7 @@ export interface ExpenseAddedMetadata {
   amount: number;
   description: string;
   category?: string;
+  // Individual payments you didn't pay: cut to [you] ([] on a legacy row without you).
   splitUserIds?: UUID[];
   paidById?: UUID;
 }
@@ -957,11 +988,14 @@ export interface SettlementAddedMetadata {
   receiverId: UUID;
 }
 
-// Current: addedUserEmails (registered users) or placeholderNames (guests). Legacy: addedUserEmail, placeholderName + placeholderId.
+// Current: addedUserIds + addedUserNames (registered users) or placeholderNames (guests). Legacy: placeholderName + placeholderId.
+// Legacy email rows (addedUserEmails / addedUserEmail) are served as { addedCount } only: the server strips the emails.
 export interface MemberAddedMetadata {
-  addedUserEmails?: string[];
+  // Added on read to every row.
+  addedCount: number;
+  addedUserIds?: UUID[];
+  addedUserNames?: (string | null)[];
   placeholderNames?: string[];
-  addedUserEmail?: string;
   placeholderName?: string;
   placeholderId?: UUID;
 }
@@ -987,16 +1021,18 @@ export interface GroupSimplificationMetadata {
 
 export interface ActivityBase {
   id: UUID;
-  // Pre-built English text with names (or emails); localise from type + metadata where possible.
+  // Pre-built English text with names ("Someone" when missing; legacy emails redacted outside quotes);
+  // localise from type + metadata where possible.
   message: string;
   createdAt: ISODateString;
-  // The actor.
-  userId: UUID;
+  // The actor. null when anonymised: an individual EXPENSE_ADDED you didn't pay, recorded by someone
+  // who is neither you nor the payer (then user.name is null and message starts "Someone added").
+  userId: UUID | null;
   // null for individual payments.
   groupId: UUID | null;
+  // No email since Phase 3.
   user: {
     name: string | null;
-    email: string;
   };
   group: {
     name: string;
@@ -1030,7 +1066,9 @@ export type RealtimeEventType =
   | "MEMBER_ADDED"
   | "MEMBER_ROLE_UPDATED"
   | "MEMBER_REMOVED"
-  | "MEMBER_LEFT";
+  | "MEMBER_LEFT"
+  | "MEMBER_UPDATED"
+  | "PROFILE_UPDATED";
 
 // Channel group:<groupId>.
 export interface GroupChannelEvent {
@@ -1041,17 +1079,19 @@ export interface GroupChannelEvent {
 }
 
 // Channel user:<userId>. userId is the recipient, not the actor.
-// EXPENSE_* and SETTLEMENT_ADDED here are individual-payment events; MEMBER_ADDED carries no groupId (reconnect SSE).
+// EXPENSE_* and SETTLEMENT_ADDED here are individual-payment events. PROFILE_UPDATED goes to yourself after
+// PUT /api/me; MEMBER_UPDATED to individual-payment counterparts after a name change.
 export interface UserChannelEvent {
-  type: "EXPENSE_ADDED" | "EXPENSE_UPDATED" | "EXPENSE_DELETED" | "SETTLEMENT_ADDED" | "MEMBER_ADDED";
+  type: "EXPENSE_ADDED" | "EXPENSE_UPDATED" | "EXPENSE_DELETED" | "SETTLEMENT_ADDED" | "PROFILE_UPDATED" | "MEMBER_UPDATED";
   userId: UUID;
   timestamp: ISODateString;
   groupId?: undefined;
 }
 
-// Channel user:<userId>, membership changes that name the group.
+// Channel user:<userId>, membership changes that name the group. The stream subscribes on MEMBER_ADDED
+// and unsubscribes on MEMBER_REMOVED / MEMBER_LEFT by itself.
 export interface UserChannelMembershipEvent {
-  type: "MEMBER_ROLE_UPDATED" | "MEMBER_REMOVED" | "MEMBER_LEFT";
+  type: "MEMBER_ADDED" | "MEMBER_ROLE_UPDATED" | "MEMBER_REMOVED" | "MEMBER_LEFT";
   userId: UUID;
   groupId: UUID;
   timestamp: ISODateString;
@@ -1073,9 +1113,22 @@ export type SseMessage =
   | { event: "update"; data: RealtimeUpdatePayload }
   | { event: "ping"; data: SsePingPayload };
 
+// ---------- Bot linking (POST /api/telegram/link, POST /api/whatsapp/link) ----------
+
+// Bearer or cookie. Errors: 401, 400, 503, 410 (expired or used), 409 (linked to another account), 500.
+export interface LinkChatRequest {
+  // The ?token= value from the bot's link; matches ^[A-Za-z0-9_-]{1,128}$. Single use.
+  token: string;
+}
+
+export interface LinkChatResponse {
+  linked: true;
+}
+
 // ---------- Endpoint map ----------
 
 export interface ApiEndpoints {
+  "POST /api/mobile/auth/google/nonce": { body: never; response: GoogleSignInNonce };
   "POST /api/mobile/auth/google": { body: GoogleSignInRequest; response: AuthTokens };
   "POST /api/mobile/auth/dev": { body: DevSignInRequest; response: AuthTokens };
   "POST /api/mobile/auth/refresh": { body: RefreshRequest; response: AuthTokens };
@@ -1132,6 +1185,9 @@ export interface ApiEndpoints {
 
   // text/event-stream; parse into SseMessage.
   "GET /api/events": { stream: SseMessage };
+
+  "POST /api/telegram/link": { body: LinkChatRequest; response: LinkChatResponse };
+  "POST /api/whatsapp/link": { body: LinkChatRequest; response: LinkChatResponse };
 }
 
 export type ApiRoute = keyof ApiEndpoints;

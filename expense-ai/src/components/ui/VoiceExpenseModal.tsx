@@ -21,6 +21,8 @@ type ParsedExpense = {
   transactionDate: string
 }
 
+const MAX_TEXT_LENGTH = 3000
+
 interface VoiceExpenseModalProps {
   isOpen: boolean
   onClose: () => void
@@ -112,6 +114,13 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
       return
     }
 
+    // Truncating could drop an amount, so an over-long dictation is rejected instead.
+    if (text.length > MAX_TEXT_LENGTH) {
+      setError(t("aiParse.tooLong", { max: MAX_TEXT_LENGTH }))
+      setStage("idle")
+      return
+    }
+
     setStage("parsing")
 
     try {
@@ -121,14 +130,18 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
         body: JSON.stringify({ text }),
       })
 
-      const data = await res.json()
-
       if (!res.ok) {
-        setError(data.message || t("voiceModal.errors.parseFailed"))
+        const limitCode = res.status === 429 ? ((await res.json().catch(() => null)) as { code?: unknown } | null)?.code : undefined
+        setError(
+          res.status === 429 ? t(limitCode === "daily_limit" ? "aiParse.dailyLimit" : "aiParse.rateLimited")
+          : res.status === 400 || res.status === 422 ? t("voiceModal.errors.parseFailed")
+          : t("aiParse.unavailable")
+        )
         setStage("idle")
         return
       }
 
+      const data = await res.json()
       setExpenses(data.expenses)
       setStage("preview")
     } catch {

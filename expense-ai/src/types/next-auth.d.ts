@@ -6,6 +6,10 @@ declare module "next-auth" {
       id: string;
     };
   }
+
+  interface Profile {
+    email_verified?: unknown;
+  }
 }
 
 declare module "next-auth/jwt" {

@@ -1,14 +1,21 @@
 import prisma from "@/lib/prisma";
+import { RequestError } from "@/lib/http";
+import { displayName } from "@/lib/users";
 
 type CreateGroupSettlementInput = {
   groupId: string;
   requesterId: string;
-  actorName: string;
-  actorEmail: string;
-  amount: number | string;
-  payerId: string;
-  receiverId: string;
+  actorName: string | null;
+  amount: unknown;
+  payerId: unknown;
+  receiverId: unknown;
 };
+
+const participantSelect = {
+  id: true,
+  name: true,
+  isPlaceholder: true,
+} as const;
 
 export const groupSettlementService = {
   async assertGroupMember(groupId: string, userId: string) {
@@ -26,7 +33,7 @@ export const groupSettlementService = {
     });
 
     if (!membership) {
-      throw new Error("You are not a member of this group");
+      throw new RequestError("You are not a member of this group", 403);
     }
 
     return membership;
@@ -49,20 +56,8 @@ export const groupSettlementService = {
         groupId: true,
         payerId: true,
         receiverId: true,
-        payer: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-          },
-        },
-        receiver: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-          },
-        },
+        payer: { select: participantSelect },
+        receiver: { select: participantSelect },
       },
     });
   },
@@ -71,24 +66,25 @@ export const groupSettlementService = {
     await this.assertGroupMember(input.groupId, input.requesterId);
 
     const amount = Number(input.amount);
+    const { payerId, receiverId } = input;
 
     if (!Number.isFinite(amount) || amount <= 0) {
-      throw new Error("Amount must be greater than 0");
+      throw new RequestError("Amount must be greater than 0");
     }
 
-    if (!input.payerId || !input.receiverId) {
-      throw new Error("Payer and receiver are required");
+    if (typeof payerId !== "string" || !payerId || typeof receiverId !== "string" || !receiverId) {
+      throw new RequestError("Payer and receiver are required");
     }
 
-    if (input.payerId === input.receiverId) {
-      throw new Error("Payer and receiver must be different users");
+    if (payerId === receiverId) {
+      throw new RequestError("Payer and receiver must be different users");
     }
 
     const participants = await prisma.groupMember.findMany({
       where: {
         groupId: input.groupId,
         userId: {
-          in: [input.payerId, input.receiverId],
+          in: [payerId, receiverId],
         },
       },
       select: {
@@ -98,8 +94,8 @@ export const groupSettlementService = {
 
     const participantIds = new Set(participants.map((participant) => participant.userId));
 
-    if (!participantIds.has(input.payerId) || !participantIds.has(input.receiverId)) {
-      throw new Error("Payer and receiver must both be members of this group");
+    if (!participantIds.has(payerId) || !participantIds.has(receiverId)) {
+      throw new RequestError("Payer and receiver must both be members of this group");
     }
 
     return prisma.$transaction(async (tx) => {
@@ -107,8 +103,8 @@ export const groupSettlementService = {
         data: {
           amount,
           groupId: input.groupId,
-          payerId: input.payerId,
-          receiverId: input.receiverId,
+          payerId,
+          receiverId,
         },
         select: {
           id: true,
@@ -117,33 +113,21 @@ export const groupSettlementService = {
           groupId: true,
           payerId: true,
           receiverId: true,
-          payer: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-            },
-          },
-          receiver: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-            },
-          },
+          payer: { select: participantSelect },
+          receiver: { select: participantSelect },
         },
       });
 
       await tx.activity.create({
         data: {
           type: "SETTLEMENT_ADDED",
-          message: `${input.actorName || input.actorEmail} recorded a payment of Rs ${amount} from ${settlement.payer.name || settlement.payer.email} to ${settlement.receiver.name || settlement.receiver.email}`,
+          message: `${displayName({ name: input.actorName })} recorded a payment of Rs ${amount} from ${displayName(settlement.payer)} to ${displayName(settlement.receiver)}`,
           groupId: input.groupId,
           userId: input.requesterId,
           metadata: {
             amount,
-            payerId: input.payerId,
-            receiverId: input.receiverId,
+            payerId,
+            receiverId,
           },
         },
       });

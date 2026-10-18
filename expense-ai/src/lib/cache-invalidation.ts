@@ -16,17 +16,20 @@ async function deleteUserCacheKeys(userId: string): Promise<void> {
   ]);
 }
 
-export async function invalidateGroupCaches(groupId: string): Promise<void> {
+// Members are read at call time, so a caller that has just removed people (leave, remove,
+// group delete) must pass their ids, or their stale entries outlive the membership.
+export async function invalidateGroupCaches(groupId: string, departedUserIds: string[] = []): Promise<void> {
   try {
     const members = await prisma.groupMember.findMany({
       where: { groupId },
       select: { userId: true },
     });
+    const userIds = Array.from(new Set([...members.map((m) => m.userId), ...departedUserIds]));
 
     await Promise.all([
       // Delete per-user group-detail cache keys directly (avoids KEYS command)
-      ...members.map((m) => deleteCache(`group:${groupId}:${m.userId}`)),
-      ...members.map((m) => deleteUserCacheKeys(m.userId)),
+      ...userIds.map((userId) => deleteCache(`group:${groupId}:${userId}`)),
+      ...userIds.map((userId) => deleteUserCacheKeys(userId)),
     ]);
   } catch {
     // fail-open — cache invalidation failures don't break mutations

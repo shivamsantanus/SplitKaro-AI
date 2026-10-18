@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { createMobileSession, MobileAuthError, parseDeviceInfo, verifyGoogleIdToken } from "@/lib/mobile-auth-service";
 import { getClientIp, isRateLimited } from "@/lib/rate-limit";
 
@@ -11,24 +12,22 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Too many attempts, try again shortly" }, { status: 429 });
     }
 
-    const body: unknown = await req.json().catch(() => null);
-    if (!body || typeof body !== "object") {
-      return NextResponse.json({ message: "Invalid request body" }, { status: 400 });
-    }
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
 
-    const { idToken } = body as Record<string, unknown>;
+    const { idToken } = body;
     if (typeof idToken !== "string" || !idToken.trim()) {
       return NextResponse.json({ message: "idToken is required" }, { status: 400 });
     }
 
     const user = await verifyGoogleIdToken(idToken.trim());
-    const tokens = await createMobileSession(user, parseDeviceInfo(body as Record<string, unknown>), "google");
+    const tokens = await createMobileSession(user, parseDeviceInfo(body), "google");
 
     return NextResponse.json(tokens);
   } catch (error) {
     if (error instanceof MobileAuthError) {
       return NextResponse.json({ message: error.message }, { status: error.status });
     }
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("POST /api/mobile/auth/google", error);
   }
 }

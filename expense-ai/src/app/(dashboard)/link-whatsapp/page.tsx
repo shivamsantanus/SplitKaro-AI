@@ -1,99 +1,66 @@
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
 import { redirect } from "next/navigation";
-import { ensureRedis } from "@/lib/redis";
 import prisma from "@/lib/prisma";
-import { sendMessage } from "@/lib/whatsapp-bot";
+import { getAuthSession } from "@/lib/session";
+import { logRouteError } from "@/lib/http";
+import { isLinkToken, peekWhatsAppLinkToken } from "@/lib/whatsapp-bot";
+import { ChatLinkConfirm, type ChatLinkStatus } from "@/components/shared/ChatLinkConfirm";
 
 interface Props {
-  searchParams: Promise<{ token?: string }>;
+  searchParams: Promise<{ token?: string | string[] }>;
 }
 
+// Only shows what would be linked: the token is consumed and the account changed by
+// POST /api/whatsapp/link once the signed-in user confirms, never by opening this URL.
 export default async function LinkWhatsAppPage({ searchParams }: Props) {
-  const { token } = await searchParams;
-  const session = await getServerSession(authOptions);
+  const { token: tokenParam } = await searchParams;
+  const token = typeof tokenParam === "string" ? tokenParam : null;
+  const session = await getAuthSession();
 
   if (!session?.user?.id) {
-    const callbackUrl = token ? `/link-whatsapp?token=${token}` : "/link-whatsapp";
+    const callbackUrl = token ? `/link-whatsapp?token=${encodeURIComponent(token)}` : "/link-whatsapp";
     redirect(`/login?callbackUrl=${encodeURIComponent(callbackUrl)}`);
   }
 
-  if (!token) {
-    return (
-      <ResultPage
-        ok={false}
-        message="Invalid link. Send /start in the SplitKaro WhatsApp bot to get a new link."
-      />
-    );
+  const userId = session.user.id;
+  const view = {
+    status: "missing" as ChatLinkStatus,
+    name: null as string | null,
+    phoneLast4: null as string | null,
+    replacesExisting: false,
+  };
+
+  if (isLinkToken(token)) {
+    try {
+      const request = await peekWhatsAppLinkToken(token);
+      if (!request) {
+        view.status = "expired";
+      } else {
+        const [owner, user] = await Promise.all([
+          prisma.user.findUnique({ where: { whatsappPhone: request.phone }, select: { id: true } }),
+          prisma.user.findUnique({ where: { id: userId }, select: { whatsappPhone: true } }),
+        ]);
+        view.status = owner && owner.id !== userId ? "taken" : "confirm";
+        view.name = request.name;
+        // Enough for the user to recognise their own number without printing all of it.
+        view.phoneLast4 = request.phone.replace(/\D/g, "").slice(-4) || null;
+        view.replacesExisting = !!user?.whatsappPhone && user.whatsappPhone !== request.phone;
+      }
+    } catch (error) {
+      // Redis or the DB is down: fail closed and never offer a confirmation.
+      logRouteError("WhatsApp link page error", error);
+      view.status = "unavailable";
+    }
   }
 
-  const redis = await ensureRedis();
-  const raw = await redis.get(`wa:link:${token}`);
-
-  if (!raw) {
-    return (
-      <ResultPage
-        ok={false}
-        message="This link has expired or already been used. Send /start in the bot to get a new one."
-      />
-    );
-  }
-
-  const { phone } = JSON.parse(raw) as { phone: string };
-
-  // Prevent one WhatsApp number from linking to multiple SplitKaro accounts
-  const existing = await prisma.user.findUnique({
-    where: { whatsappPhone: phone },
-    select: { id: true },
-  });
-
-  if (existing && existing.id !== session.user.id) {
-    return (
-      <ResultPage
-        ok={false}
-        message="This WhatsApp number is already linked to another SplitKaro account."
-      />
-    );
-  }
-
-  await prisma.user.update({
-    where: { id: session.user.id },
-    data: { whatsappPhone: phone },
-  });
-
-  // Consume the token so it can't be reused
-  await redis.del(`wa:link:${token}`);
-
-  const name = session.user.name ?? "there";
-
-  await sendMessage(
-    phone,
-    `✅ *Account linked!*\n\nHello, ${name}! You can now add expenses directly from WhatsApp.\n\nTry it:\n• lunch 200\n• coffee 80, metro 30`
-  );
-
-  return <ResultPage ok name={name} />;
-}
-
-function ResultPage({
-  ok,
-  name,
-  message,
-}: {
-  ok: boolean;
-  name?: string;
-  message?: string;
-}) {
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen p-6 text-center gap-4">
-      <span className="text-6xl">{ok ? "✅" : "❌"}</span>
-      <h1 className="text-2xl font-bold">
-        {ok ? "WhatsApp Linked!" : "Link Failed"}
-      </h1>
-      <p className="text-muted-foreground max-w-sm">
-        {ok
-          ? `Hey ${name}! Your WhatsApp is now linked to SplitKaro. Go back to WhatsApp and start adding expenses!`
-          : message}
-      </p>
-    </div>
+    <ChatLinkConfirm
+      channel="whatsapp"
+      status={view.status}
+      token={view.status === "confirm" ? token : null}
+      name={view.name}
+      handle={null}
+      phoneLast4={view.phoneLast4}
+      replacesExisting={view.replacesExisting}
+    />
   );
 }

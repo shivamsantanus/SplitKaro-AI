@@ -1,25 +1,25 @@
 import prisma from "@/lib/prisma";
 import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-categories";
 import { inferIncomeCategory, normalizeIncomeCategory } from "@/lib/income-categories";
-import { TransactionType } from "@/generated/prisma";
+import { Prisma, TransactionType } from "@/generated/prisma";
+import { RequestError } from "@/lib/http";
 
-type CreatePersonalTransactionInput = {
-  ownerId: string;
-  amount: number | string;
-  description: string;
-  category?: string | null;
+// Fields are unknown because they come straight from request bodies and bot parsers.
+type PersonalTransactionFields = {
+  amount: unknown;
+  description: unknown;
+  category?: unknown;
   type?: TransactionType | null;
-  transactionDate?: string | Date | null;
+  transactionDate?: unknown;
 };
 
-type UpdatePersonalTransactionInput = {
+type CreatePersonalTransactionInput = PersonalTransactionFields & {
+  ownerId: string;
+};
+
+type UpdatePersonalTransactionInput = PersonalTransactionFields & {
   transactionId: string;
   ownerId: string;
-  amount: number | string;
-  description: string;
-  category?: string | null;
-  type?: TransactionType | null;
-  transactionDate?: string | Date | null;
 };
 
 type PersonalTransactionFilters = {
@@ -56,11 +56,64 @@ function normalizeType(type?: TransactionType | null): TransactionType {
   return type === TransactionType.INCOME ? TransactionType.INCOME : TransactionType.EXPENSE;
 }
 
-function resolveCategory(type: TransactionType, description: string, category?: string | null) {
+function resolveCategory(type: TransactionType, description: string, category: unknown) {
+  // A non-string category is treated as missing, so it is inferred instead of crashing.
+  const given = typeof category === "string" && category ? category : null;
   if (type === TransactionType.INCOME) {
-    return category ? normalizeIncomeCategory(category) : inferIncomeCategory(description);
+    return given ? normalizeIncomeCategory(given) : inferIncomeCategory(description);
   }
-  return category ? normalizeExpenseCategory(category) : inferExpenseCategory(description);
+  return given ? normalizeExpenseCategory(given) : inferExpenseCategory(description);
+}
+
+function validateFields(input: PersonalTransactionFields, fallbackDate: Date, fallbackType: TransactionType) {
+  const amount = Number(input.amount);
+  const description = typeof input.description === "string" ? input.description.trim() : "";
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new RequestError("Amount must be greater than 0");
+  }
+
+  if (!description) {
+    throw new RequestError("Description is required");
+  }
+
+  const type = normalizeType(input.type ?? fallbackType);
+  const category = resolveCategory(type, description, input.category);
+
+  const rawDate = input.transactionDate;
+  let transactionDate = fallbackDate;
+  if (rawDate) {
+    if (typeof rawDate !== "string" && typeof rawDate !== "number" && !(rawDate instanceof Date)) {
+      throw new RequestError("Transaction date is invalid");
+    }
+    transactionDate = new Date(rawDate);
+  }
+
+  if (Number.isNaN(transactionDate.getTime())) {
+    throw new RequestError("Transaction date is invalid");
+  }
+
+  return { amount, description, category, type, transactionDate };
+}
+
+const MIN_FILTER_YEAR = 2000;
+
+// Out-of-range values used to build Invalid Dates (500s) and unbounded cache keys, so a
+// present-but-invalid month or year is a 400. An empty value still means "no filter".
+export function parseMonthYearParams(searchParams: URLSearchParams) {
+  const parse = (raw: string | null, min: number, max: number) => {
+    if (!raw) return null;
+    const value = Number.parseInt(raw, 10);
+    if (!Number.isInteger(value) || value < min || value > max) {
+      throw new RequestError("Invalid month or year");
+    }
+    return value;
+  };
+
+  return {
+    month: parse(searchParams.get("month"), 1, 12),
+    year: parse(searchParams.get("year"), MIN_FILTER_YEAR, new Date().getUTCFullYear() + 1),
+  };
 }
 
 function buildMonthRange(filters: PersonalTransactionFilters) {
@@ -148,95 +201,59 @@ export const personalTransactionService = {
   },
 
   async create(input: CreatePersonalTransactionInput) {
-    const amount = Number(input.amount);
-    const description = input.description.trim();
-
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw new Error("Amount must be greater than 0");
-    }
-
-    if (!description) {
-      throw new Error("Description is required");
-    }
-
-    const type = normalizeType(input.type);
-    const category = resolveCategory(type, description, input.category);
-
-    const transactionDate = input.transactionDate
-      ? new Date(input.transactionDate)
-      : new Date();
-
-    if (Number.isNaN(transactionDate.getTime())) {
-      throw new Error("Transaction date is invalid");
-    }
-
+    const data = validateFields(input, new Date(), TransactionType.EXPENSE);
     return prisma.personalTransaction.create({
-      data: {
-        ownerId: input.ownerId,
-        amount,
-        description,
-        category,
-        type,
-        transactionDate,
-      },
+      data: { ownerId: input.ownerId, ...data },
     });
+  },
+
+  // Every item is validated before the first write, so a bad item never leaves the
+  // earlier items saved.
+  async createMany(ownerId: string, inputs: PersonalTransactionFields[]) {
+    const rows = inputs.map((input) => validateFields(input, new Date(), TransactionType.EXPENSE));
+    return Promise.all(
+      rows.map((data) => prisma.personalTransaction.create({ data: { ownerId, ...data } }))
+    );
   },
 
   async update(input: UpdatePersonalTransactionInput) {
     const existingTransaction = await this.getById(input.transactionId, input.ownerId);
 
     if (!existingTransaction) {
-      throw new Error("Transaction not found");
+      throw new RequestError("Transaction not found", 404);
     }
 
-    const amount = Number(input.amount);
-    const description = input.description.trim();
+    const data = validateFields(input, existingTransaction.transactionDate, existingTransaction.type);
 
-    if (!Number.isFinite(amount) || amount <= 0) {
-      throw new Error("Amount must be greater than 0");
+    try {
+      return await prisma.personalTransaction.update({
+        where: {
+          id: input.transactionId,
+          ownerId: input.ownerId,
+        },
+        data,
+      });
+    } catch (error) {
+      // The row was deleted between the ownership read and this write.
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+        throw new RequestError("Transaction not found", 404);
+      }
+      throw error;
     }
-
-    if (!description) {
-      throw new Error("Description is required");
-    }
-
-    const type = normalizeType(input.type ?? existingTransaction.type);
-    const category = resolveCategory(type, description, input.category);
-
-    const transactionDate = input.transactionDate
-      ? new Date(input.transactionDate)
-      : existingTransaction.transactionDate;
-
-    if (Number.isNaN(transactionDate.getTime())) {
-      throw new Error("Transaction date is invalid");
-    }
-
-    return prisma.personalTransaction.update({
-      where: {
-        id: input.transactionId,
-      },
-      data: {
-        amount,
-        description,
-        category,
-        type,
-        transactionDate,
-      },
-    });
   },
 
   async remove(transactionId: string, ownerId: string) {
-    const existingTransaction = await this.getById(transactionId, ownerId);
-
-    if (!existingTransaction) {
-      throw new Error("Transaction not found");
-    }
-
-    await prisma.personalTransaction.delete({
+    // One ownership-scoped statement, so two racing deletes give 200 and 404, never a P2025.
+    const { count } = await prisma.personalTransaction.deleteMany({
       where: {
         id: transactionId,
+        ownerId,
       },
     });
+
+    if (count === 0) {
+      throw new RequestError("Transaction not found", 404);
+    }
   },
 
   async list(ownerId: string, filters: PersonalTransactionFilters = {}) {

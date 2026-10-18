@@ -2,6 +2,12 @@ import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { callAI } from "@/lib/ai-client";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { isRateLimited, rateLimitRetryAfter } from "@/lib/rate-limit";
+import { findUserByEmailWithSelect } from "@/lib/users";
+
+// One expense per message; the cap also bounds the regex fallback, which backtracks quadratically.
+const MAX_MESSAGE_LENGTH = 1000;
 
 type GroupMemberRecord = {
   userId: string;
@@ -207,14 +213,17 @@ async function parseWithAI(
   sessionUserId: string
 ): Promise<ParsedSuggestion | null> {
   try {
-    const validIds = new Set(members.map((m) => m.userId));
-    const allIds = members.map((m) => m.userId);
+    // The AI only ever sees opaque per-request handles, never userIds or email local parts.
+    const handles = members.map((_, index) => `m${index + 1}`);
+    const userIdByHandle = new Map(members.map((m, index) => [handles[index], m.userId]));
+    const resolve = (handle: unknown) => (typeof handle === "string" ? userIdByHandle.get(handle) : undefined);
+    const callerHandle = handles[members.findIndex((m) => m.userId === sessionUserId)];
 
     const memberList = members
-      .map((m) => {
-        const name = m.user.name?.trim() || m.user.email.split("@")[0];
+      .map((m, index) => {
+        const name = m.user.name?.trim() || "Unnamed member";
         const tag = m.userId === sessionUserId ? " (you/me)" : "";
-        return `  "${name}"${tag} → id:${m.userId}`;
+        return `  ${JSON.stringify(name)}${tag} → id:${handles[index]}`;
       })
       .join("\n");
 
@@ -223,7 +232,7 @@ async function parseWithAI(
 Members:
 ${memberList}
 
-Message: "${message.replace(/"/g, "'")}"
+Message: ${JSON.stringify(message)}
 
 Return this exact JSON shape:
 {
@@ -235,8 +244,8 @@ Return this exact JSON shape:
   "customSplits": {"<id>": <amount>}
 }
 
-Current user id: "${sessionUserId}"
-If no split is specified, set activeSplitMembers to all ids: ${JSON.stringify(allIds)}
+Current user id: "${callerHandle}"
+If no split is specified, set activeSplitMembers to all ids: ${JSON.stringify(handles)}
 For equal split, set customSplits to {}.`;
 
     const raw = await callAI(prompt);
@@ -247,15 +256,19 @@ For equal split, set customSplits to {}.`;
     if (typeof parsed.description !== "string") return null;
     if (!Array.isArray(parsed.activeSplitMembers)) return null;
 
-    const paidByUserId = validIds.has(parsed.paidByUserId) ? parsed.paidByUserId : sessionUserId;
-    const activeSplitMembers = (parsed.activeSplitMembers as string[]).filter((id) => validIds.has(id));
+    const allIds = members.map((m) => m.userId);
+    const paidByUserId = resolve(parsed.paidByUserId) ?? sessionUserId;
+    const activeSplitMembers = (parsed.activeSplitMembers as unknown[])
+      .map(resolve)
+      .filter((id): id is string => id !== undefined);
     const splitMode: "equal" | "custom" = parsed.splitMode === "custom" ? "custom" : "equal";
     const customSplits: Record<string, number> = {};
 
     if (splitMode === "custom" && typeof parsed.customSplits === "object" && parsed.customSplits !== null) {
-      for (const [id, amt] of Object.entries(parsed.customSplits)) {
-        if (validIds.has(id) && typeof amt === "number") {
-          customSplits[id] = amt as number;
+      for (const [handle, amt] of Object.entries(parsed.customSplits)) {
+        const id = resolve(handle);
+        if (id && typeof amt === "number") {
+          customSplits[id] = amt;
         }
       }
     }
@@ -278,66 +291,88 @@ export async function POST(
   { params }: { params: Promise<{ groupId: string }> }
 ) {
   try {
-    const [session, body, { groupId }] = await Promise.all([
-      getAuthSession(),
-      req.json(),
-      params,
-    ]);
+    const session = await getAuthSession();
 
-    if (!session?.user?.email) {
-      return NextResponse.json(
-        { message: "Unauthorized" },
-        { status: 401 }
-      );
+    if (!session?.user?.email || !session.user.id) {
+      return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const { message } = body;
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
 
-    if (!message || message.trim() === "") {
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+
+    if (!message) {
       return NextResponse.json({ message: "Message is required" }, { status: 400 });
     }
 
-    const sessionUserId = (session.user as { id?: string }).id ?? "";
-
-    const group = await prisma.group.findUnique({
-      where: { id: groupId },
-      include: {
-        members: { include: { user: true } },
-      },
-    });
-
-    if (!group) {
-      return NextResponse.json({ message: "Group not found" }, { status: 404 });
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      return NextResponse.json(
+        { message: `Message is too long (max ${MAX_MESSAGE_LENGTH} characters)` },
+        { status: 400 }
+      );
     }
 
-    // Try AI first; fall back to regex if AI is unavailable or returns null
-    const aiSuggestion = await parseWithAI(message, group.members as GroupMemberRecord[], sessionUserId);
+    // Shared with /api/personal/parse and keyed by user id, so no email lands in a Redis key.
+    // Fails open when Redis is down; Gemini's own quota is the backstop.
+    if (await isRateLimited(`ai-parse:${session.user.id}`, 20, 60)) {
+      return NextResponse.json(
+        { message: "Too many requests. Please wait a minute and try again.", code: "rate_limited" },
+        { status: 429, headers: { "Retry-After": "60" } }
+      );
+    }
+
+    // Checked only after the minute bucket passes, so rejected retries never burn the daily budget.
+    const dayRetryAfter = await rateLimitRetryAfter(`ai-parse-day:${session.user.id}`, 300, 86400);
+    if (dayRetryAfter !== null) {
+      return NextResponse.json(
+        { message: "Daily limit reached. Please try again later.", code: "daily_limit" },
+        { status: 429, headers: { "Retry-After": String(dayRetryAfter) } }
+      );
+    }
+
+    const { groupId } = await params;
+
+    const user = await findUserByEmailWithSelect(session.user.email, { id: true });
+    if (!user) {
+      return NextResponse.json({ message: "User not found" }, { status: 404 });
+    }
+
+    // An unknown group and the virtual "solo-transactions" group have no rows, so both get this 403.
+    const members: GroupMemberRecord[] = await prisma.groupMember.findMany({
+      where: { groupId },
+      select: { userId: true, user: { select: { name: true, email: true } } },
+    });
+
+    if (!members.some((member) => member.userId === user.id)) {
+      return NextResponse.json({ message: "You are not a member of this group" }, { status: 403 });
+    }
+
+    const aiSuggestion = await parseWithAI(message, members, user.id);
     if (aiSuggestion) {
       return NextResponse.json({ suggestion: aiSuggestion });
     }
 
-    // Regex fallback
     const normalizedMessage = normalizeText(message);
     const amountMatch = extractAmount(normalizedMessage);
 
-    if (!amountMatch?.[1]) {
+    // "0 for dinner" matches the amount pattern, so the value itself must also be positive.
+    if (!amountMatch?.[1] || !(parseFloat(amountMatch[1]) > 0)) {
       return NextResponse.json(
-        {
-          error: "Could not detect an amount. Please include a number, like 'paid 500 for dinner'.",
-        },
+        { message: "Could not detect an amount. Please include a number, like 'paid 500 for dinner'." },
         { status: 400 }
       );
     }
 
     const amount = parseFloat(amountMatch[1]);
-    const memberAliases = buildMemberAliases(group.members as GroupMemberRecord[], sessionUserId);
-    const paidByUserId = extractPayer(normalizedMessage, memberAliases, sessionUserId);
+    const memberAliases = buildMemberAliases(members, user.id);
+    const paidByUserId = extractPayer(normalizedMessage, memberAliases, user.id);
     const customSplitMatches = extractCustomSplits(normalizedMessage, memberAliases);
     const equalSplitMembers = extractEqualSplitMembers(normalizedMessage, memberAliases);
     const description = extractDescription(normalizedMessage, amountMatch, memberAliases);
 
     let splitMode: "equal" | "custom" = "equal";
-    let activeSplitMembers = group.members.map((member) => member.userId);
+    let activeSplitMembers = members.map((member) => member.userId);
     let customSplits: Record<string, number> = {};
 
     if (customSplitMatches.size > 0) {
@@ -360,10 +395,6 @@ export async function POST(
       },
     });
   } catch (error) {
-    console.error("AI Parse error:", error);
-    return NextResponse.json(
-      { message: "Something went wrong parsing the message" },
-      { status: 500 }
-    );
+    return errorResponse("Group parse error:", error);
   }
 }

@@ -48,6 +48,7 @@ export const strings = {
     generic: 'Something went wrong. Try again.',
     googleRejected: "Google couldn't confirm this account. Make sure its email is verified, or try another account.",
     googleUnavailable: 'Google sign-in is temporarily unavailable. Try again in a few minutes.',
+    googleExpired: 'Sign-in took too long. Try again.',
     googleNetwork: "Couldn't reach Google. Check your connection and try again.",
     googlePlayServices: 'Google Play services is missing or out of date on this device. Update it and try again.',
     googleNoAccount:

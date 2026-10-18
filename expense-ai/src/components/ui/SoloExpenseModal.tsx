@@ -109,7 +109,9 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
       if (!friendId) {
         const userRes = await fetch(`/api/users/find?email=${encodeURIComponent(email.trim())}`)
         if (!userRes.ok) {
-            setError("User not found by that email. Ask them to join SplitKaro!")
+            // 400 (own email, bad address) and 429 carry their own reason.
+            const body = userRes.status === 404 ? null : await userRes.json().catch(() => null)
+            setError(body?.message ?? "User not found by that email. Ask them to join SplitKaro!")
             setIsSaving(false)
             return
         }

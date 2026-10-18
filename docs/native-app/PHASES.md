@@ -14,7 +14,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 2 | Google sign-in, Android (iOS + Sign in with Apple deferred) | ✅ Done (2026-10-17): code and backend tests; the real-account check moved to 2A |
 | 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ✅ Done (2026-10-18) |
 | 2B | Remaining accounts, guided: Google Cloud Owner check, Play Console, Apple Developer, Firebase (FCM), crash reporting. Checklist: `ACCOUNTS.md` | ✅ Done for now (2026-10-18): Owner check done; Play, Apple, Firebase, crash reporting deferred by choice (free tier). Apple at start of Phase 6, Firebase before Phase 9, Play and crash reporting before Phase 11 |
-| 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
+| 3 | Backend hardening I: security & privacy (also fixes the live web app) | ✅ Done (2026-10-18) on this branch only; the live site gets it when the branch ships. Live-data audit SQL is waiting for the user |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
 | 6 | Groups (read): dashboard, groups list, group detail | ⬜ |
@@ -52,6 +52,7 @@ export DIRECT_URL=$DATABASE_URL REDIS_URL=redis://127.0.0.1:6399 ALLOW_DEV_LOGIN
 npx prisma migrate deploy && node scripts/seed-test-users.mjs
 npx next dev -H 0.0.0.0 -p 3100                   # same shell, so the env overrides .env
 node scripts/e2e-mobile-auth.mjs                  # 45 checks, against http://localhost:3100
+node scripts/e2e-security.mjs                     # Phase 3 security suite (523 checks); set E2E_SERVER_LOG to next dev's stdout file
 ```
 
 Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` expands before `DATABASE_URL` is set, and `prisma migrate deploy` uses `DIRECT_URL`.
@@ -63,7 +64,7 @@ export MOCK_GOOGLE_JWKS_FILE=<scratch>/google-jwks.json          # in both shell
 NODE_OPTIONS="--import file:///D:/SplitKaro%20AI/expense-ai/scripts/mock-google-jwks.mjs" \
   npx next dev -H 0.0.0.0 -p 3100
 node scripts/e2e-mobile-auth.mjs                  # still 45 checks; the mock doesn't affect it
-node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MOBILE_CLIENT_IDS set in both shells
+node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (nonce); +1 with GOOGLE_MOBILE_CLIENT_IDS set in both shells
 ```
 
 - `--import` takes a `file:///` URL, which also encodes the space in `SplitKaro AI` (a quoted `--require` path breaks when Next re-serializes `NODE_OPTIONS`). Set `NODE_OPTIONS` on the `next dev` line only, not with `export`.
@@ -89,7 +90,7 @@ node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MO
   - Expo SDK **58**. Read the versioned docs (`https://docs.expo.dev/versions/v58.0.0/`) before touching any Expo API, rather than relying on memory.
   - Add packages with `npx expo install`.
   - Never hand-edit `ios/` or `android/`.
-- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, and both e2e auth scripts passing (45/45 and 46/46) if backend auth was touched.
+- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, both e2e auth scripts passing (45/45 and 72/72 since Phase 3) if backend auth was touched, and `node scripts/e2e-security.mjs` passing if any API route was touched.
 - **Accounts and consoles** (Google Cloud, Expo, Apple, Play Console): never assume they exist. Build everything that doesn't need them, then set each one up with the user in a guided phase, one account at a time (see Phase 2A).
 - **API reference:** `docs/native-app/API_CONTRACT.md` (endpoint shapes, realtime events, query keys, screens, i18n/theme notes) and `docs/native-app/api-types.ts` (draft TS types). Trust the code over these files if they disagree, and fix the doc.
 
@@ -409,6 +410,115 @@ node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MO
 
 **Acceptance:** every confirmed item has a before/after reproduction, the web app still works in the browser for those flows, typecheck and lint are clean, and both e2e auth scripts pass.
 
+
+**Decisions (user, 2026-10-18):**
+- **Fixes stay on `feature/native-app`.** Nothing went to `main`, so the live site keeps these gaps until the branch ships (Phase 11).
+- **Q9:** guests can't be admins, and adding by email is blocked on archived groups. Any member may still add by email, and archived groups still take expenses and settlements.
+- **Q16:** a sign-in (web or mobile) never overwrites a non-blank stored name.
+- **Q27:** web Google sign-in requires `email_verified === true`.
+- **Q26:** mobile Google sign-in needs a server-issued single-use nonce, and fails closed (503) when Redis is down.
+- **UPI IDs (found in the audit):** group detail shows another member's `upiId` only when the viewer currently owes them **and** they have acted in the group (created it, or have any Activity row in it). Guests are always `null`. Add-by-email takes at most 25 emails per request and is rate-limited.
+- **Individual payments (found in the audit):** someone who didn't pay sees only the payer and their own share. No emails, and no co-participants in friends or the activity feed.
+  - So only the payer edits an individual payment (403 for other participants). For a guest payer, the guest's owner acts as the payer.
+- **Bot linking (found in the audit):** the link page now asks for confirmation, and only `POST /api/{telegram,whatsapp}/link` links. Before, opening a link minted for an attacker's chat linked the victim's account to it.
+- **Live-data checks:** Claude wrote read-only SQL and the user runs it (below).
+
+**Handoff:**
+- **Method.** First a 7-agent read-only audit (about 60 findings). Then a repro suite was written and run against the **unfixed** code: 265 of its 462 checks failed, every one a genuine reproduction. Then 8 implementers with disjoint files, two adversarial review rounds (64 agents; 21 findings survived refutation, all fixed or listed below), and a docs pass.
+- **Test suite:** `expense-ai/scripts/e2e-security.mjs` with modules in `scripts/e2e-security/`: cache, parse, permissions, identity, errors, privacy, linking. Run `node scripts/e2e-security.mjs [areas…]` in the recipe's shell.
+  - Every run creates fresh users and groups tagged with a run id, and never touches the seeded fixtures. It aborts unless the server uses the local test DB, and refuses a non-local `REDIS_URL`.
+  - Some checks read the dev server's stdout for leaked canaries. Point `E2E_SERVER_LOG` at the file `next dev` writes to; if the file can't be read, those checks fail.
+- **Final results** (2026-10-18, fresh server):
+  - `e2e-security.mjs` 523/523
+  - `e2e-google-auth.mjs` 72/72 (the `GOOGLE_MOBILE_CLIENT_IDS` check is skipped unless that variable is set)
+  - `e2e-mobile-auth.mjs` 45/45
+  - `E2E_REDIS_DOWN=1 node scripts/e2e-google-auth.mjs` 2/2, with dev-redis stopped: the nonce is still issued, and sign-in returns 503 in about 2.5 s. With Redis down, `PUT /api/me` answered in 53 ms.
+  - Backend `tsc` is clean, and every touched file has no new lint problems. `groups/[groupId]/page.tsx`, `VoiceExpenseModal.tsx` and `SoloExpenseModal.tsx` keep their earlier `any` errors.
+  - In the app, `npm run typecheck` and `expo lint` are clean.
+- **Backend changes** (`expense-ai/`; no schema change, no migration):
+  - **New `src/lib/http.ts`:** `readJsonObject`/`invalidBody` (400 `Invalid request body`), `RequestError`, `errorResponse`, and `logRouteError`, which logs only an error's name and code.
+    - Every route checks auth first, then parses the body.
+    - Services throw `RequestError` for safe messages, and anything else becomes a logged 500 `Something went wrong`.
+    - No raw Prisma, JS or Redis text reaches a response. Prisma uses `errorFormat: "minimal"`.
+  - **Caches and membership (Q4):**
+    - Group detail checks membership before the cache.
+    - Leave, remove and group delete clear the departed users' keys (`invalidateGroupCaches(groupId, departedUserIds)`).
+    - The SSE stream unsubscribes from a group on the user's own MEMBER_LEFT or MEMBER_REMOVED, re-reads memberships once after subscribing, and ends the stream if its Redis connection drops.
+  - **Parse (Q3):**
+    - membership is required;
+    - 1000 / 3000 character caps;
+    - a shared per-user bucket of 20/min and 300/day; a 429 carries `code` and `Retry-After`;
+    - the AI gets opaque member handles, never emails or user ids;
+    - `{ message }` everywhere.
+    - Insights: 30 AI calls per hour per user. Month and year are validated (400).
+  - **Identity:**
+    - `upsertSignedInUser` keeps chosen names.
+    - The jwt `update` path reads the name from the DB.
+    - The web `signIn` callback refuses unverified Google emails (`/login?error=EmailNotVerified`).
+    - `PUT /api/me` validates types and caps at 100 characters, then clears the caches that show the user to others and publishes `PROFILE_UPDATED`/`MEMBER_UPDATED`. That fan-out is bounded to 2 s.
+    - `users/find` returns `{id, name}`, allows 20 lookups per minute per user, and refuses your own email.
+  - **Privacy:**
+    - `displayName()` replaces every `name || email` fallback in activity text and labels.
+    - New MEMBER_ADDED metadata stores ids and names.
+    - The activity feed drops user emails, strips legacy email metadata, and redacts emails outside quoted text in old messages.
+    - The legacy group expense and settlement routes return no emails.
+    - The solo detail, friends and the feed are trimmed for non-payers.
+  - **Nonce (Q26):**
+    - `POST /api/mobile/auth/google/nonce` returns a stateless HMAC-signed nonce (10 min; nothing stored on issue).
+    - Sign-in checks it after the signature and claims, then marks it used with `SET NX`. Redis failure gives 503.
+    - Mobile auth routes return `Invalid request body` for non-object bodies.
+  - **Linking:**
+    - `/start` stores the chat's display identity with the token.
+    - The pages render a confirmation (`ChatLinkConfirm`), and the POST consumes the token atomically.
+    - 409 if the chat belongs to another account; 410 if the token is used or expired.
+    - The WhatsApp webhook guards against unexpected payload shapes.
+    - Bot labels never fall back to email.
+  - **Live-data audit:** `scripts/live-audit-phase3.sql`, a `READ ONLY` transaction that outputs ids and counts only. It checks:
+    1. wildcard-email exposure;
+    2. takeover pairs;
+    3. overwritten rows;
+    4. case-duplicate emails;
+    5. guest admins and groups with no real admin.
+
+    It was verified on crafted rows in the test DB.
+- **App changes** (`mobile/`):
+  - The app fetches a fresh nonce for every Google attempt and passes it to Credential Manager.
+  - 429/503/expired map to the existing error strings.
+  - `README.md` is updated.
+  - **Old builds can't sign in with Google against this server** (401 `Invalid Google sign-in token`): the app must have the new JS. A dev client picks it up from Metro.
+- **Web changes:**
+  - The settle toast covers a hidden UPI ID.
+  - Add-member errors list the failing addresses.
+  - Parse modals show rate-limit and daily-limit messages.
+  - Edit is hidden on individual payments you didn't pay.
+  - A parsed suggestion always creates a new expense (it used to reuse a stale edit id and overwrite an old one).
+  - The realtime hook also refreshes friends and individual payments.
+  - New locale keys are in en, hi and or.
+- **Docs:** `API_CONTRACT.md` and `api-types.ts` were rewritten against the code. §8: Q3, Q4, Q9, Q16, Q26 and Q27 are resolved.
+- **Not verified:**
+  - **Web flows in a real browser.** Web Google sign-in (the unverified-email refusal and name keeping) can't be driven over HTTP. Settle-up with hidden UPI IDs, bot linking, and the parse modals were checked only through the API.
+  - **Google sign-in with the nonce on a phone.**
+  - **The Gemini path**, because tests use a dummy key. The prompt's member handles were checked by reading the code.
+  - **The WhatsApp webhook guard end to end**, because there is no `WHATSAPP_APP_SECRET` locally.
+- **Open for the user:**
+  - Run `scripts/live-audit-phase3.sql` in the Supabase SQL editor and decide on any follow-up:
+    - restoring taken-over accounts;
+    - merging duplicates;
+    - promoting a real admin in groups that have none.
+  - Web sessions created earlier for an unverified Google email stay valid until they expire. Only rotating `NEXTAUTH_SECRET` ends them, and that signs everyone out.
+  - Names that Google sign-ins already overwrote can't be restored.
+- **Left for Phase 4** (correctness, not security), plus notes:
+  - Q9-3: the last-admin and last-member guards are check-then-act, so concurrent requests can race past them.
+  - Group PUT/DELETE tell an existing group (403) from a missing one (404).
+  - Batch isn't atomic on a DB failure, and has no size cap.
+  - `transactionDate` has no range bound (an out-of-range date is a clean 500).
+  - Solo DELETE stays open to any participant.
+  - The solo POST fan-out misses a payer who isn't in the split (Q11).
+  - The SSE stream checks auth only at connect.
+  - `deleteUserCacheKeys` uses `KEYS`.
+  - The bot parsers have no rate limit.
+  - The email redaction in old activity messages is a quote heuristic: an email-shaped guest name shows as "Someone".
+
 ---
 
 ## Phase 4 — Backend hardening II: correctness & validation
@@ -429,6 +539,7 @@ node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MO
 - **Q8:** the group delete guard. This is already queued (see memory: unsettled-balance guard). Also a possible FK failure when guests have splits, and no event is published.
 - **Q12:** the activities query only scans the 50 most recent platform-wide solo rows.
 - **Q13:** the personal-finance gaps (cache clears, batch not atomic).
+- **From Phase 3:** the items under "Left for Phase 4" in the Phase 3 handoff (admin-guard races, the group existence oracle, batch size cap, `transactionDate` range, solo DELETE rules, the Q11 payer fan-out, and the rest).
 
 **Acceptance:** same as Phase 3, plus the web's add/edit/settle flows were checked in the browser against the local DB.
 

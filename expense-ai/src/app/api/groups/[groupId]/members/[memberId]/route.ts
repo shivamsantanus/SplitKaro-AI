@@ -3,8 +3,9 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { ensureUserCanExitGroup } from "@/lib/group-membership";
 import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
-import { invalidateGroupCaches, invalidateUserCaches } from "@/lib/cache-invalidation";
-import { emailMatches } from "@/lib/users";
+import { invalidateGroupCaches } from "@/lib/cache-invalidation";
+import { displayName, emailMatches } from "@/lib/users";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
 async function getRequestContext(groupId: string, memberId: string, email: string) {
   const requester = await prisma.user.findFirst({
@@ -12,7 +13,6 @@ async function getRequestContext(groupId: string, memberId: string, email: strin
     select: {
       id: true,
       name: true,
-      email: true,
       memberships: {
         where: { groupId },
         select: {
@@ -35,12 +35,13 @@ async function getRequestContext(groupId: string, memberId: string, email: strin
           select: {
             id: true,
             name: true,
-            email: true,
+            isPlaceholder: true,
           },
         },
       },
     }),
-    prisma.groupMember.count({ where: { groupId, role: "ADMIN" } }),
+    // Guests can't sign in, so only real users count toward "at least one admin".
+    prisma.groupMember.count({ where: { groupId, role: "ADMIN", user: { isPlaceholder: false } } }),
     prisma.groupMember.count({ where: { groupId } }),
   ]);
 
@@ -64,8 +65,13 @@ export async function PATCH(
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
+    const body = await readJsonObject(req);
+    if (!body) {
+      return invalidBody();
+    }
+
     const { groupId, memberId } = await params;
-    const { role } = await req.json();
+    const { role } = body;
 
     if (role !== "ADMIN" && role !== "MEMBER") {
       return NextResponse.json({ message: "Invalid role" }, { status: 400 });
@@ -89,11 +95,21 @@ export async function PATCH(
       return NextResponse.json({ message: "Member not found" }, { status: 404 });
     }
 
+    // Checked before the no-op so a legacy guest admin isn't confirmed as ADMIN either.
+    if (role === "ADMIN" && targetMembership.user.isPlaceholder) {
+      return NextResponse.json({ message: "Guests can't be made admins" }, { status: 400 });
+    }
+
     if (targetMembership.role === role) {
       return NextResponse.json(targetMembership);
     }
 
-    if (targetMembership.role === "ADMIN" && role === "MEMBER" && adminCount <= 1) {
+    if (
+      targetMembership.role === "ADMIN" &&
+      role === "MEMBER" &&
+      !targetMembership.user.isPlaceholder &&
+      adminCount <= 1
+    ) {
       return NextResponse.json(
         { message: "The group must have at least one admin." },
         { status: 400 }
@@ -116,7 +132,7 @@ export async function PATCH(
       await tx.activity.create({
         data: {
           type: "MEMBER_ROLE_UPDATED",
-          message: `${requester.name || requester.email} made ${targetMembership.user.name || targetMembership.user.email} ${role.toLowerCase()}`,
+          message: `${displayName(requester)} made ${displayName(targetMembership.user)} ${role.toLowerCase()}`,
           groupId,
           userId: requester.id,
           metadata: { memberId, role },
@@ -126,16 +142,15 @@ export async function PATCH(
       return updated;
     });
 
+    await invalidateGroupCaches(groupId);
     await Promise.all([
       publishUserEvent(memberId, "MEMBER_ROLE_UPDATED", { groupId }),
       publishGroupEvent(groupId, "MEMBER_ROLE_UPDATED"),
-      invalidateGroupCaches(groupId),
     ]);
 
     return NextResponse.json(updatedMembership);
   } catch (error) {
-    console.error("Update member role error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Update member role error:", error);
   }
 }
 
@@ -188,7 +203,7 @@ export async function DELETE(
       );
     }
 
-    if (targetMembership.role === "ADMIN" && adminCount <= 1) {
+    if (targetMembership.role === "ADMIN" && !targetMembership.user.isPlaceholder && adminCount <= 1) {
       return NextResponse.json(
         { message: "Promote another member to admin before removing this admin." },
         { status: 400 }
@@ -208,7 +223,7 @@ export async function DELETE(
       await tx.activity.create({
         data: {
           type: "MEMBER_REMOVED",
-          message: `${requester.name || requester.email} removed ${targetMembership.user.name || targetMembership.user.email} from the group`,
+          message: `${displayName(requester)} removed ${displayName(targetMembership.user)} from the group`,
           groupId,
           userId: requester.id,
           metadata: { memberId },
@@ -216,16 +231,15 @@ export async function DELETE(
       });
     });
 
+    // The removed member is no longer read as a member, so their keys are cleared by id.
+    await invalidateGroupCaches(groupId, [memberId]);
     await Promise.all([
       publishUserEvent(memberId, "MEMBER_REMOVED", { groupId }),
       publishGroupEvent(groupId, "MEMBER_REMOVED"),
-      invalidateGroupCaches(groupId),
-      invalidateUserCaches(memberId),
     ]);
 
     return NextResponse.json({ message: "Member removed successfully" });
   } catch (error) {
-    console.error("Remove member error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Remove member error:", error);
   }
 }

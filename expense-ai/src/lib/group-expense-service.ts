@@ -1,18 +1,32 @@
 import prisma from "@/lib/prisma";
 import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-categories";
+import { RequestError } from "@/lib/http";
+import { displayName } from "@/lib/users";
 
 type CreateGroupExpenseInput = {
   groupId: string;
   requesterId: string;
-  actorName: string;
-  actorEmail: string;
-  amount: number | string;
-  description: string;
-  paidById?: string | null;
-  splits?: Array<{ userId: string; amount: number }>;
-  category?: string | null;
-  transactionDate?: string | null;
+  actorName: string | null;
+  amount: unknown;
+  description: unknown;
+  paidById?: unknown;
+  splits?: unknown;
+  category?: unknown;
+  transactionDate?: unknown;
 };
+
+// Absent or empty means "now". Epoch numbers stay accepted (date format policy is Phase 4).
+export function parseTransactionDate(value: unknown): Date | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+
+  const date = typeof value === "string" || typeof value === "number" ? new Date(value) : null;
+
+  if (!date || Number.isNaN(date.getTime())) {
+    throw new RequestError("Transaction date is invalid");
+  }
+
+  return date;
+}
 
 export const groupExpenseService = {
   async assertGroupMember(groupId: string, userId: string) {
@@ -30,7 +44,7 @@ export const groupExpenseService = {
     });
 
     if (!membership) {
-      throw new Error("You are not a member of this group");
+      throw new RequestError("You are not a member of this group", 403);
     }
 
     return membership;
@@ -60,7 +74,7 @@ export const groupExpenseService = {
           select: {
             id: true,
             name: true,
-            email: true,
+            isPlaceholder: true,
           },
         },
         splits: {
@@ -73,7 +87,7 @@ export const groupExpenseService = {
               select: {
                 id: true,
                 name: true,
-                email: true,
+                isPlaceholder: true,
               },
             },
           },
@@ -86,15 +100,22 @@ export const groupExpenseService = {
     await this.assertGroupMember(input.groupId, input.requesterId);
 
     const amount = Number(input.amount);
-    const description = input.description.trim();
 
     if (!Number.isFinite(amount) || amount <= 0) {
-      throw new Error("Amount must be greater than 0");
+      throw new RequestError("Amount must be greater than 0");
     }
 
-    if (!description) {
-      throw new Error("Description is required");
+    if (typeof input.description !== "string" || !input.description.trim()) {
+      throw new RequestError("Description is required");
     }
+
+    const description = input.description.trim();
+
+    if (input.paidById !== undefined && input.paidById !== null && typeof input.paidById !== "string") {
+      throw new RequestError("Payer must be a member of this group");
+    }
+
+    const transactionDate = parseTransactionDate(input.transactionDate);
 
     const members = await prisma.groupMember.findMany({
       where: { groupId: input.groupId },
@@ -105,29 +126,29 @@ export const groupExpenseService = {
     const payerUserId = input.paidById || input.requesterId;
 
     if (!memberIds.has(payerUserId)) {
-      throw new Error("Payer must be a member of this group");
+      throw new RequestError("Payer must be a member of this group");
     }
 
     let expenseSplitData: Array<{ userId: string; amount: number }> = [];
 
-    if (input.splits && Array.isArray(input.splits) && input.splits.length > 0) {
-      const totalSplitAmount = input.splits.reduce((sum, split) => sum + Number(split.amount), 0);
-      const hasInvalidSplitUser = input.splits.some(
-        (split) => !split?.userId || !memberIds.has(split.userId)
-      );
+    if (Array.isArray(input.splits) && input.splits.length > 0) {
+      const splits: unknown[] = input.splits;
+      expenseSplitData = splits.map((split) => {
+        const fields = typeof split === "object" && split !== null ? (split as Record<string, unknown>) : null;
+        const userId = fields?.userId;
 
-      if (hasInvalidSplitUser) {
-        throw new Error("All split users must be members of this group");
-      }
+        if (typeof userId !== "string" || !memberIds.has(userId)) {
+          throw new RequestError("All split users must be members of this group");
+        }
+
+        return { userId, amount: Number(fields?.amount) };
+      });
+
+      const totalSplitAmount = expenseSplitData.reduce((sum, split) => sum + split.amount, 0);
 
       if (Math.abs(totalSplitAmount - amount) > 0.1) {
-        throw new Error("Split amounts must equal the total expense amount");
+        throw new RequestError("Split amounts must equal the total expense amount");
       }
-
-      expenseSplitData = input.splits.map((split) => ({
-        userId: split.userId,
-        amount: Number(split.amount),
-      }));
     } else {
       const splitAmount = amount / members.length;
       expenseSplitData = members.map((member) => ({
@@ -136,9 +157,11 @@ export const groupExpenseService = {
       }));
     }
 
-    const expenseCategory = input.category
-      ? normalizeExpenseCategory(input.category)
-      : inferExpenseCategory(description);
+    // A non-string category is treated as missing rather than crashing the normalizer.
+    const expenseCategory =
+      typeof input.category === "string" && input.category
+        ? normalizeExpenseCategory(input.category)
+        : inferExpenseCategory(description);
 
     return prisma.$transaction(async (tx) => {
       const newExpense = await tx.expense.create({
@@ -148,7 +171,7 @@ export const groupExpenseService = {
           category: expenseCategory,
           groupId: input.groupId,
           paidById: payerUserId,
-          transactionDate: input.transactionDate ? new Date(input.transactionDate) : new Date(),
+          transactionDate: transactionDate ?? new Date(),
         },
         select: {
           id: true,
@@ -174,7 +197,7 @@ export const groupExpenseService = {
       await tx.activity.create({
         data: {
           type: "EXPENSE_ADDED",
-          message: `${input.actorName || input.actorEmail} added "${description}"`,
+          message: `${displayName({ name: input.actorName })} added "${description}"`,
           groupId: input.groupId,
           userId: input.requesterId,
           metadata: {

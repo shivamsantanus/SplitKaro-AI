@@ -126,7 +126,7 @@ and `.expo/types` are generated and gitignored. Plain `tsc` fails on a fresh clo
 | API client: bearer header, errors, token refresh, sign-in/out | `src/api/client.ts` |
 | Token storage (one SecureStore key, JSON) | `src/auth/token-storage.ts` |
 | Auth state (`loading` / `signedOut` / `signedIn`) | `src/auth/auth-context.tsx` |
-| Google sign-in, JS side: availability, error mapping | `src/auth/google-sign-in.ts` |
+| Google sign-in, JS side: availability, nonce hand-off, error mapping | `src/auth/google-sign-in.ts` |
 | Google sign-in, native side (Android Credential Manager) | `modules/google-credential/` |
 | Route guards and splash handling | `src/app/_layout.tsx` (`Stack.Protected`) |
 | TanStack Query client, focus and online wiring | `src/query/query-client.ts` |
@@ -150,8 +150,15 @@ The rules follow the Phase 0 token contract:
 **Google sign-in (Android).** The button runs Credential Manager's "Sign in with Google"
 flow (`GetSignInWithGoogleOption`), which always shows Google's account chooser and lets
 the user add an account. It returns a Google ID token whose audience is the web client ID.
-The app sends it straight to `POST /api/mobile/auth/google` and gets our own tokens back.
-The ID token is never stored.
+
+Each tap first POSTs `/api/mobile/auth/google/nonce` for a single-use nonce (valid 10
+minutes) and passes it to `signInAsync(webClientId, nonce)`, which hands it to
+`GetSignInWithGoogleOption.Builder.setNonce`. Google copies it unchanged into the token's
+`nonce` claim. The app then sends the token once to `POST /api/mobile/auth/google` and gets
+our own tokens back. The server accepts a token only if its nonce was issued and not yet
+used, so a token can be exchanged exactly once: neither the nonce nor the token is stored,
+and a failed exchange is never retried with the same token (the user taps again, which
+fetches a new nonce). Builds made before Phase 3 pass a null nonce and are rejected.
 
 We wrap Credential Manager in our own small Expo module rather than use a library:
 
@@ -179,8 +186,10 @@ Native errors reach JS as `error.code`:
 
 The app checks connectivity first, so offline it says so without opening Google's UI.
 Dev builds append the code to the message, e.g. `[ERR_DEVELOPER_CONFIG]`. Server errors map
-by status: 401 is a rejected account (bad token or unverified email), 503 means the server
-couldn't reach Google's keys.
+by status: 401 is a rejected account (bad token or unverified email), except 401 "Sign-in
+expired, please try again" (the nonce expired or was already used), which says "Sign-in
+took too long. Try again." 503 means the server couldn't reach Google's keys or its Redis
+for the nonce. A 429 from the nonce or sign-in endpoint says "Too many attempts".
 
 ## 6. Google sign-in setup (Android)
 

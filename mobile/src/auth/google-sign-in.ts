@@ -49,15 +49,19 @@ const REASON_BY_CODE: Record<string, GoogleSignInFailure> = {
   ERR_UNSUPPORTED: 'playServices',
 };
 
-// Resolves null when the user closes Google's account chooser.
-export async function getGoogleIdToken(): Promise<string | null> {
+// Resolves null when the user closes Google's account chooser. The server's nonce goes into
+// the signed token unchanged (setNonce), which is what lets the server accept it only once.
+export async function getGoogleIdToken(fetchNonce: () => Promise<string>): Promise<string | null> {
   if (!nativeModule || !GOOGLE_WEB_CLIENT_ID) throw new GoogleSignInError('failed', 'ERR_NOT_AVAILABLE');
   // Offline, Play services fails with an ambiguous "[16] Account reauth failed" after the
   // user has already picked an account, so say it up front instead.
   if (!onlineManager.isOnline()) throw new GoogleSignInError('network');
 
+  // Outside the try, so a server or network failure keeps its own ApiError or NetworkError.
+  const nonce = await fetchNonce();
+
   try {
-    const { idToken } = await nativeModule.signInAsync(GOOGLE_WEB_CLIENT_ID, null);
+    const { idToken } = await nativeModule.signInAsync(GOOGLE_WEB_CLIENT_ID, nonce);
     return idToken;
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';

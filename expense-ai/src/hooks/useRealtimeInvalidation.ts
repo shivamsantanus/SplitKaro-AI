@@ -18,10 +18,14 @@ export function useRealtimeInvalidation() {
           queryClient.invalidateQueries({ queryKey: ["groups"] })
           queryClient.invalidateQueries({ queryKey: ["analytics"] })
           queryClient.invalidateQueries({ queryKey: ["activities"] })
+          queryClient.invalidateQueries({ queryKey: ["friends"] })
         } else if (payload.userId) {
           queryClient.invalidateQueries({ queryKey: ["groups"] })
           queryClient.invalidateQueries({ queryKey: ["analytics"] })
           queryClient.invalidateQueries({ queryKey: ["activities"] })
+          queryClient.invalidateQueries({ queryKey: ["friends"] })
+          // A counterpart's profile change only reaches their individual payments this way.
+          queryClient.invalidateQueries({ queryKey: ["group", "solo-transactions"] })
         }
       } catch {
         // ignore malformed events

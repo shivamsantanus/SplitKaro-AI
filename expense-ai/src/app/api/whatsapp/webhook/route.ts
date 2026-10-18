@@ -5,6 +5,7 @@ import {
   sendButtons,
   sendList,
   markAsRead,
+  createWhatsAppLinkToken,
 } from "@/lib/whatsapp-bot";
 import {
   parseExpensesFromText,
@@ -22,6 +23,8 @@ import {
 import { INCOME_CATEGORIES, getIncomeCategoryLabel } from "@/lib/income-categories";
 import { groupExpenseService } from "@/lib/group-expense-service";
 import { invalidateGroupCaches } from "@/lib/cache-invalidation";
+import { RequestError } from "@/lib/http";
+import { displayName } from "@/lib/users";
 
 // A group bill is always a shared expense; coerce direction (and category) back.
 function toGroupExpense(e: ParsedExpense): ParsedExpense {
@@ -89,25 +92,23 @@ interface WhatsAppMessage {
   };
 }
 
-interface WhatsAppContact {
-  profile: { name: string };
-  wa_id: string;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-interface WhatsAppWebhookPayload {
-  object: string;
-  entry: Array<{
-    id: string;
-    changes: Array<{
-      value: {
-        messaging_product: string;
-        contacts?: WhatsAppContact[];
-        messages?: WhatsAppMessage[];
-        statuses?: unknown[];
-      };
-      field: string;
-    }>;
-  }>;
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function isMessage(value: unknown): value is WhatsAppMessage {
+  return isRecord(value) && typeof value.from === "string" && typeof value.id === "string";
+}
+
+function profileNameFor(contacts: unknown[], waId: string): string | null {
+  const contact = contacts.find((c) => isRecord(c) && c.wa_id === waId);
+  const profile = isRecord(contact) ? contact.profile : undefined;
+  const name = isRecord(profile) ? profile.name : undefined;
+  return typeof name === "string" && name.trim() ? name.trim() : null;
 }
 
 interface GroupMember {
@@ -192,20 +193,19 @@ function buildGroupConfirmText(pending: GroupExpensePending): string {
 
 // ── Command handlers ──────────────────────────────────────────────────────
 
-async function handleStart(phone: string, firstName: string): Promise<void> {
+async function handleStart(phone: string, profileName: string | null): Promise<void> {
   const user = await getUserByPhone(phone);
 
   if (user) {
     await sendMessage(
       phone,
-      `Welcome back, ${user.name ?? firstName}! 👋\n\nYou're all set. Just send your expenses and I'll handle the rest.\n\n*Quick examples:*\n• lunch 200\n• coffee 80, metro 30\n• paid 500 for groceries\n\nFor group expenses send: /group dinner 800\nTo see recent expenses send: /recent`
+      `Welcome back, ${user.name ?? profileName ?? "there"}! 👋\n\nYou're all set. Just send your expenses and I'll handle the rest.\n\n*Quick examples:*\n• lunch 200\n• coffee 80, metro 30\n• paid 500 for groceries\n\nFor group expenses send: /group dinner 800\nTo see recent expenses send: /recent`
     );
     return;
   }
 
-  const redis = await ensureRedis();
-  const token = crypto.randomBytes(16).toString("hex");
-  await redis.setEx(`wa:link:${token}`, 900, JSON.stringify({ phone }));
+  // The profile name lets the web confirmation page show which number is being linked.
+  const token = await createWhatsAppLinkToken({ phone, name: profileName });
 
   const appUrl =
     process.env.NEXT_PUBLIC_APP_URL ?? "https://splitkaro.tristech.in";
@@ -216,7 +216,7 @@ async function handleStart(phone: string, firstName: string): Promise<void> {
   );
 }
 
-async function sendWelcomePrompt(phone: string): Promise<void> {
+async function sendWelcomePrompt(phone: string, profileName: string | null): Promise<void> {
   const appUrl =
     process.env.NEXT_PUBLIC_APP_URL ?? "https://splitkaro.tristech.in";
 
@@ -227,8 +227,7 @@ async function sendWelcomePrompt(phone: string): Promise<void> {
   );
 
   const redis = await ensureRedis();
-  const token = crypto.randomBytes(16).toString("hex");
-  await redis.setEx(`wa:link:${token}`, 900, JSON.stringify({ phone }));
+  const token = await createWhatsAppLinkToken({ phone, name: profileName });
   await redis.setEx(`wa:welcome_token:${phone}`, 900, token);
 
   await sendMessage(
@@ -754,7 +753,7 @@ async function handleGroupSave(phone: string, userId: string): Promise<void> {
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { name: true, email: true },
+    select: { name: true },
   });
 
   if (!user) {
@@ -775,18 +774,26 @@ async function handleGroupSave(phone: string, userId: string): Promise<void> {
     }));
   }
 
-  await groupExpenseService.create({
-    groupId: pending.groupId,
-    requesterId: userId,
-    actorName: user.name ?? user.email,
-    actorEmail: user.email,
-    amount: pending.expense.amount,
-    description: pending.expense.description,
-    category: pending.expense.category,
-    transactionDate: pending.expense.transactionDate,
-    paidById: userId,
-    splits,
-  });
+  try {
+    await groupExpenseService.create({
+      groupId: pending.groupId,
+      requesterId: userId,
+      actorName: user.name,
+      amount: pending.expense.amount,
+      description: pending.expense.description,
+      category: pending.expense.category,
+      transactionDate: pending.expense.transactionDate,
+      paidById: userId,
+      splits,
+    });
+  } catch (error) {
+    // e.g. the user or a selected member left the group after the draft was made.
+    if (error instanceof RequestError) {
+      await sendMessage(phone, `⚠️ ${error.message}`);
+      return;
+    }
+    throw error;
+  }
 
   await invalidateGroupCaches(pending.groupId);
   await redis.del(GPENDING_KEY(phone));
@@ -811,14 +818,30 @@ async function handleChangeSplit(
 
   const pending = JSON.parse(raw) as GroupExpensePending;
 
+  // The draft can outlive the user's membership; never list a group they have left.
+  const membership = await prisma.groupMember.findUnique({
+    where: { groupId_userId: { groupId: pending.groupId, userId } },
+    select: { id: true },
+  });
+
+  if (!membership) {
+    await Promise.all([
+      redis.del(GPENDING_KEY(phone)),
+      redis.del(GSEL_KEY(phone)),
+      redis.del(GSELAWAIT_KEY(phone)),
+    ]);
+    await sendMessage(phone, "Group not found.");
+    return;
+  }
+
   const memberships = await prisma.groupMember.findMany({
     where: { groupId: pending.groupId },
-    select: { user: { select: { id: true, name: true, email: true } } },
+    select: { user: { select: { id: true, name: true } } },
   });
 
   const members: GroupMember[] = memberships.map((m) => ({
     id: m.user.id,
-    name: m.user.name ?? m.user.email,
+    name: displayName(m.user),
   }));
 
   const selected = pending.selectedMemberIds ?? members.map((m) => m.id);
@@ -944,8 +967,9 @@ async function handleAbout(phone: string): Promise<void> {
 
 async function processMessage(
   message: WhatsAppMessage,
-  contactName: string
+  profileName: string | null
 ): Promise<void> {
+  const contactName = profileName ?? "there";
   const phone = message.from;
 
   await markAsRead(message.id).catch(() => {});
@@ -965,11 +989,11 @@ async function processMessage(
 
     if (data === "cancel") { await handleCancel(phone); return; }
     if (data === "gcancel") { await handleGroupCancel(phone); return; }
-    if (data === "get_started") { await handleStart(phone, "there"); return; }
+    if (data === "get_started") { await handleStart(phone, profileName); return; }
 
     const user = await getUserByPhone(phone);
     if (!user) {
-      await sendWelcomePrompt(phone);
+      await sendWelcomePrompt(phone, profileName);
       return;
     }
 
@@ -1006,13 +1030,13 @@ async function processMessage(
   if (text.startsWith("/")) {
     const command = text.split(" ")[0].toLowerCase();
 
-    if (command === "/start") { await handleStart(phone, contactName); return; }
+    if (command === "/start") { await handleStart(phone, profileName); return; }
     if (command === "/help") { await handleHelp(phone); return; }
     if (command === "/cancel") { await handleCancel(phone); return; }
 
     const user = await getUserByPhone(phone);
     if (!user) {
-      await sendWelcomePrompt(phone);
+      await sendWelcomePrompt(phone, profileName);
       return;
     }
 
@@ -1037,7 +1061,7 @@ async function processMessage(
     if (GREETING_PATTERNS.test(text) || ABOUT_PATTERNS.test(text)) {
       await handleGreeting(phone, contactName);
     } else {
-      await sendWelcomePrompt(phone);
+      await sendWelcomePrompt(phone, profileName);
     }
     return;
   }
@@ -1131,10 +1155,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  let payload: WhatsAppWebhookPayload;
+  let payload: unknown;
   try {
-    payload = JSON.parse(rawBody) as WhatsAppWebhookPayload;
+    payload = JSON.parse(rawBody);
   } catch {
+    return NextResponse.json({ error: "Bad request" }, { status: 400 });
+  }
+
+  if (!isRecord(payload)) {
     return NextResponse.json({ error: "Bad request" }, { status: 400 });
   }
 
@@ -1142,18 +1170,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: "Unknown object" }, { status: 400 });
   }
 
-  for (const entry of payload.entry ?? []) {
-    for (const change of entry.changes ?? []) {
-      if (change.field !== "messages") continue;
+  // Signed but oddly shaped parts are skipped rather than thrown on, so Meta gets a 200
+  // and stops retrying them.
+  for (const entry of asArray(payload.entry)) {
+    if (!isRecord(entry)) continue;
+    for (const change of asArray(entry.changes)) {
+      if (!isRecord(change) || change.field !== "messages") continue;
 
-      const { messages = [], contacts = [] } = change.value;
+      const value = isRecord(change.value) ? change.value : {};
+      const contacts = asArray(value.contacts);
 
-      for (const message of messages) {
-        const contact = contacts.find((c) => c.wa_id === message.from);
-        const contactName = contact?.profile.name ?? "there";
+      for (const message of asArray(value.messages)) {
+        if (!isMessage(message)) continue;
 
         try {
-          await processMessage(message, contactName);
+          await processMessage(message, profileNameFor(contacts, message.from));
         } catch {
           // Swallow errors so Meta doesn't retry endlessly
         }

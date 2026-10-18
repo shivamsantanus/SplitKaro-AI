@@ -1,7 +1,9 @@
 import { PrismaClient } from "@/generated/prisma";
 
 const prismaClientSingleton = () => {
-  return new PrismaClient();
+  // The default format renders query arguments (user-entered text, emails) into error
+  // messages; minimal keeps them out of anything that gets logged or echoed.
+  return new PrismaClient({ errorFormat: "minimal" });
 };
 
 declare global {

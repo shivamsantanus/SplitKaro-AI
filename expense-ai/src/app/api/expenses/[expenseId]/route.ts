@@ -4,8 +4,10 @@ import prisma from "@/lib/prisma";
 import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
 import { invalidateGroupCaches, invalidateUserCaches } from "@/lib/cache-invalidation";
 import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-categories";
-import { findUserByEmailWithSelect } from "@/lib/users";
-import { NOT_A_PARTICIPANT, validateSoloParticipants } from "@/lib/solo-participants";
+import { displayName, findUserByEmailWithSelect } from "@/lib/users";
+import { validateSoloParticipants } from "@/lib/solo-participants";
+import { parseTransactionDate } from "@/lib/group-expense-service";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
 export async function DELETE(
   req: Request,
@@ -38,7 +40,6 @@ export async function DELETE(
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
       name: true,
-      email: true,
     });
 
     if (!user) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
@@ -69,7 +70,7 @@ export async function DELETE(
       await prisma.activity.create({
         data: {
           type: "EXPENSE_DELETED",
-          message: `${user.name || user.email} deleted "${expense.description}"`,
+          message: `${displayName(user)} deleted "${expense.description}"`,
           groupId: expense.groupId,
           userId: user.id,
           metadata: { description: expense.description, amount: expense.amount }
@@ -95,8 +96,7 @@ export async function DELETE(
 
     return NextResponse.json({ message: "Expense deleted successfully" }, { status: 200 });
   } catch (error) {
-    console.error("Delete expense error:", error);
-    return NextResponse.json({ message: "Server error" }, { status: 500 });
+    return errorResponse("Delete expense error", error);
   }
 }
 
@@ -109,11 +109,6 @@ export async function PUT(
     if (!session?.user?.email) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
 
     const { expenseId } = await params;
-    const { amount, description, paidById, splits, category, transactionDate } = await req.json();
-
-    if (!amount || !description) {
-      return NextResponse.json({ message: "Missing required fields" }, { status: 400 });
-    }
 
     const expense = await prisma.expense.findUnique({
       where: { id: expenseId },
@@ -121,6 +116,7 @@ export async function PUT(
         id: true,
         groupId: true,
         paidById: true,
+        payer: { select: { isPlaceholder: true, placeholderOwnerId: true } },
         group: {
           select: {
             members: {
@@ -143,7 +139,6 @@ export async function PUT(
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
       name: true,
-      email: true,
     });
 
     if (!user) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
@@ -174,18 +169,54 @@ export async function PUT(
         ...expense.splits.map((split) => split.userId),
       ]);
 
-      if (!participantIds.has(user.id)) {
+      // A guest cannot sign in, so its owner acts as the payer of what the guest paid.
+      const actsAsPayer =
+        expense.paidById === user.id ||
+        (expense.payer.isPlaceholder && expense.payer.placeholderOwnerId === user.id);
+
+      if (!actsAsPayer && !participantIds.has(user.id)) {
         return NextResponse.json({ message: "Forbidden" }, { status: 403 });
+      }
+
+      // Non-payers only see their own split, so a replace-all edit from them would erase the hidden shares.
+      if (!actsAsPayer) {
+        return NextResponse.json({ message: "Only the payer can edit this payment" }, { status: 403 });
       }
 
       memberIds = participantIds;
     }
+
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
+
+    const { amount, description, paidById, splits, category, transactionDate } = body;
+
+    if (!amount || !description) {
+      return NextResponse.json({ message: "Missing required fields" }, { status: 400 });
+    }
+
+    if (typeof description !== "string") {
+      return NextResponse.json({ message: "Description is required" }, { status: 400 });
+    }
+
+    const expenseAmount = parseFloat(String(amount));
+
+    if (!Number.isFinite(expenseAmount) || expenseAmount <= 0) {
+      return NextResponse.json({ message: "Amount must be greater than 0" }, { status: 400 });
+    }
+
+    const expenseDate = parseTransactionDate(transactionDate);
     
-    let expenseSplitData: { userId: string, amount: number, expenseId?: string }[] = [];
+    let expenseSplitData: { userId: string, amount: number }[] = [];
     const payerUserId = paidById || expense.paidById;
-    const expenseCategory = category
+    // A non-string category is treated as missing rather than crashing the normalizer.
+    const expenseCategory = typeof category === "string" && category
       ? normalizeExpenseCategory(category)
       : inferExpenseCategory(description);
+
+    if (typeof payerUserId !== "string") {
+      return NextResponse.json({ message: "Payer is required" }, { status: 400 });
+    }
 
     if (expense.groupId && !memberIds.has(payerUserId)) {
       return NextResponse.json(
@@ -197,31 +228,26 @@ export async function PUT(
     if (!expense.groupId) {
       // Re-validate against the incoming payer/splits, not the stored ones: an
       // edit can otherwise rewrite the caller out of their own payment.
-      try {
-        expenseSplitData = await validateSoloParticipants({
-          callerId: user.id,
-          payerId: payerUserId,
-          splits,
-        });
-      } catch (error) {
-        if (error instanceof Error) {
-          const status = error.message === NOT_A_PARTICIPANT ? 403 : 400;
-          return NextResponse.json({ message: error.message }, { status });
-        }
-        throw error;
-      }
+      expenseSplitData = await validateSoloParticipants({
+        callerId: user.id,
+        payerId: payerUserId,
+        splits,
+      });
 
       const totalSplitAmount = expenseSplitData.reduce((sum, split) => sum + split.amount, 0);
 
-      if (Math.abs(totalSplitAmount - parseFloat(amount)) > 0.1) {
+      if (Math.abs(totalSplitAmount - expenseAmount) > 0.1) {
         return NextResponse.json({ message: "Split amounts must equal the total expense amount" }, { status: 400 });
       }
-    } else if (splits && Array.isArray(splits) && splits.length > 0) {
+    } else if (Array.isArray(splits) && splits.length > 0) {
       // Validate Custom Splits
-      const totalSplitAmount = splits.reduce((sum, split) => sum + split.amount, 0);
+      const customSplits: unknown[] = splits;
+      const fields = customSplits.map((split) =>
+        typeof split === "object" && split !== null ? (split as Record<string, unknown>) : {}
+      );
 
-      const hasInvalidSplitUser = splits.some(
-        (split) => !split?.userId || !memberIds.has(split.userId)
+      const hasInvalidSplitUser = fields.some(
+        (split) => typeof split.userId !== "string" || !memberIds.has(split.userId)
       );
       if (hasInvalidSplitUser) {
         return NextResponse.json(
@@ -230,14 +256,19 @@ export async function PUT(
         );
       }
 
+      expenseSplitData = fields.map((split) => ({
+        userId: String(split.userId),
+        amount: Number(split.amount),
+      }));
+      const totalSplitAmount = expenseSplitData.reduce((sum, split) => sum + split.amount, 0);
+
       // Allow a small margin of error for floating point calculations
-      if (Math.abs(totalSplitAmount - parseFloat(amount)) > 0.1) {
+      if (Math.abs(totalSplitAmount - expenseAmount) > 0.1) {
          return NextResponse.json({ message: "Split amounts must equal the total expense amount" }, { status: 400 });
       }
-      expenseSplitData = splits;
     } else {
       // Group expense with no custom splits: fall back to an equal split.
-      const splitAmount = parseFloat(amount) / members.length;
+      const splitAmount = expenseAmount / members.length;
       expenseSplitData = members.map((member) => ({
           userId: member.userId,
           amount: splitAmount,
@@ -250,11 +281,11 @@ export async function PUT(
       const updated = await tx.expense.update({
         where: { id: expenseId },
         data: {
-          amount: parseFloat(amount),
+          amount: expenseAmount,
           description,
           category: expenseCategory,
           paidById: payerUserId,
-          ...(transactionDate && { transactionDate: new Date(transactionDate) }),
+          ...(expenseDate && { transactionDate: expenseDate }),
         },
       });
 
@@ -276,10 +307,10 @@ export async function PUT(
       await tx.activity.create({
         data: {
           type: "EXPENSE_EDITED",
-          message: `${user.name || user.email} updated "${description}"`,
+          message: `${displayName(user)} updated "${description}"`,
           groupId: expense.groupId,
           userId: user.id,
-          metadata: { description, amount: parseFloat(amount), category: expenseCategory }
+          metadata: { description, amount: expenseAmount, category: expenseCategory }
         }
       });
 
@@ -290,7 +321,13 @@ export async function PUT(
       await invalidateGroupCaches(expense.groupId);
       await publishGroupEvent(expense.groupId, "EXPENSE_UPDATED");
     } else {
-      const participantIds = [...new Set([payerUserId, ...expenseSplitData.map(s => s.userId)])];
+      // Participants the edit removed still hold this payment in their cached ledger.
+      const participantIds = [...new Set([
+        expense.paidById,
+        ...expense.splits.map((s) => s.userId),
+        payerUserId,
+        ...expenseSplitData.map((s) => s.userId),
+      ])];
       await Promise.all([
         ...participantIds.map(id => publishUserEvent(id, "EXPENSE_UPDATED")),
         ...participantIds.map(id => invalidateUserCaches(id)),
@@ -299,7 +336,6 @@ export async function PUT(
 
     return NextResponse.json(updatedExpense, { status: 200 });
   } catch (error) {
-    console.error("Update expense error:", error);
-    return NextResponse.json({ message: "Server error" }, { status: 500 });
+    return errorResponse("Update expense error", error);
   }
 }

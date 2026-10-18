@@ -3,7 +3,9 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { ensureUserCanExitGroup } from "@/lib/group-membership";
 import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
-import { findUserByEmailWithSelect } from "@/lib/users";
+import { invalidateGroupCaches } from "@/lib/cache-invalidation";
+import { displayName, findUserByEmailWithSelect } from "@/lib/users";
+import { errorResponse } from "@/lib/http";
 
 export async function POST(
   req: Request,
@@ -21,7 +23,6 @@ export async function POST(
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
       name: true,
-      email: true,
     });
 
     if (!user) {
@@ -41,9 +42,10 @@ export async function POST(
       return NextResponse.json({ message: "You are not a member of this group" }, { status: 404 });
     }
 
+    // Guests can't sign in or administer, so a group must keep a real member and a real admin.
     const [memberCount, adminCount, canExit] = await Promise.all([
-      prisma.groupMember.count({ where: { groupId } }),
-      prisma.groupMember.count({ where: { groupId, role: "ADMIN" } }),
+      prisma.groupMember.count({ where: { groupId, user: { isPlaceholder: false } } }),
+      prisma.groupMember.count({ where: { groupId, role: "ADMIN", user: { isPlaceholder: false } } }),
       ensureUserCanExitGroup(groupId, user.id),
     ]);
 
@@ -81,19 +83,21 @@ export async function POST(
       await tx.activity.create({
         data: {
           type: "MEMBER_LEFT",
-          message: `${user.name || user.email} left the group`,
+          message: `${displayName(user)} left the group`,
           groupId,
           userId: user.id,
         },
       });
     });
 
+    // Before publishing, so clients refetching on the event get fresh data; the leaver is
+    // no longer read as a member, so their keys are cleared by id.
+    await invalidateGroupCaches(groupId, [user.id]);
     await publishUserEvent(user.id, "MEMBER_LEFT", { groupId });
     await publishGroupEvent(groupId, "MEMBER_LEFT");
 
     return NextResponse.json({ message: "You left the group successfully" });
   } catch (error) {
-    console.error("Leave group error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Leave group error:", error);
   }
 }

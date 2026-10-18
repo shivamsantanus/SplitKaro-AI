@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { MobileAuthError, rotateMobileSession } from "@/lib/mobile-auth-service";
 
 export const runtime = "nodejs";
@@ -8,8 +9,10 @@ export const runtime = "nodejs";
 // out legitimate users who share a carrier NAT IP.
 export async function POST(req: Request) {
   try {
-    const body: unknown = await req.json().catch(() => null);
-    const refreshToken = body && typeof body === "object" ? (body as Record<string, unknown>).refreshToken : undefined;
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
+
+    const { refreshToken } = body;
     if (typeof refreshToken !== "string" || !refreshToken) {
       return NextResponse.json({ message: "refreshToken is required" }, { status: 400 });
     }
@@ -19,6 +22,6 @@ export async function POST(req: Request) {
     if (error instanceof MobileAuthError) {
       return NextResponse.json({ message: error.message }, { status: error.status });
     }
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("POST /api/mobile/auth/refresh", error);
   }
 }

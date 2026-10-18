@@ -1,5 +1,6 @@
 import prisma from "@/lib/prisma";
 import { normalizeExpenseCategory, getExpenseCategoryLabel } from "@/lib/expense-categories";
+import { displayName } from "@/lib/users";
 
 export const groupAnalyticsService = {
   async getSummary(userId: string) {
@@ -75,8 +76,8 @@ export const groupAnalyticsService = {
           amount: true,
           createdAt: true,
           group: { select: { id: true, name: true } },
-          payer: { select: { id: true, name: true, email: true } },
-          receiver: { select: { id: true, name: true, email: true } },
+          payer: { select: { id: true, name: true } },
+          receiver: { select: { id: true, name: true } },
         },
       }),
     ]);
@@ -95,6 +96,14 @@ export const groupAnalyticsService = {
         : [];
 
     const groupNameMap = new Map(groups.map((g) => [g.id, g.name]));
+
+    const named = (user: { id: string; name: string | null }) => ({ id: user.id, name: displayName(user) });
+    const namedExpenses = recentExpenses.map((entry) => ({ ...entry, payer: named(entry.payer) }));
+    const namedSettlements = recentSettlements.map((entry) => ({
+      ...entry,
+      payer: named(entry.payer),
+      receiver: named(entry.receiver),
+    }));
 
     const totalPaid = paidAggregate._sum.amount ?? 0;
     const totalOwed = splitAggregate._sum.amount ?? 0;
@@ -124,8 +133,8 @@ export const groupAnalyticsService = {
         totalPaid: entry._sum.amount ?? 0,
         expenseCount: entry._count._all,
       })),
-      recentExpenses,
-      recentActivity: [...recentExpenses, ...recentSettlements]
+      recentExpenses: namedExpenses,
+      recentActivity: [...namedExpenses, ...namedSettlements]
         .map((entry) => {
           if ("description" in entry) {
             return {

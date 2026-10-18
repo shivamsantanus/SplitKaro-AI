@@ -3,6 +3,7 @@ import { getAuthSession } from "@/lib/session";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { groupAnalyticsService } from "@/lib/group-analytics-service";
 import { getCache, setCache } from "@/lib/cache";
+import { logRouteError } from "@/lib/http";
 
 export async function GET() {
   try {
@@ -26,7 +27,7 @@ export async function GET() {
     await setCache(cacheKey, summary, 180);
     return NextResponse.json(summary);
   } catch (error) {
-    console.error("Group analytics error:", error);
+    logRouteError("Group analytics error", error);
     return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
   }
 }

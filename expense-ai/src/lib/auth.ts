@@ -3,6 +3,7 @@ import GoogleProvider from "next-auth/providers/google";
 import CredentialsProvider from "next-auth/providers/credentials";
 import prisma from "@/lib/prisma";
 import { findUserByEmail, normalizeEmail, upsertSignedInUser } from "@/lib/users";
+import { logRouteError } from "@/lib/http";
 
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60; // 30 days
 
@@ -107,6 +108,15 @@ export const authOptions: NextAuthOptions = {
     ...(isDevCredentialsEnabled ? [devCredentialsProvider] : []),
   ],
   callbacks: {
+    async signIn({ account, profile }) {
+      if (account?.provider !== "google") return true;
+      // Google sends email_verified as a boolean; a missing or string value is refused too,
+      // or an unverified address could sign in to the account that owns it.
+      if (typeof profile?.email !== "string" || !profile.email.trim() || profile.email_verified !== true) {
+        return "/login?error=EmailNotVerified";
+      }
+      return true;
+    },
     async session({ session, token }) {
       if (session.user) {
         session.user.name = token.name as string | null | undefined;
@@ -115,20 +125,20 @@ export const authOptions: NextAuthOptions = {
       }
       return session;
     },
-    async jwt({ token, user, account, profile, trigger, session }) {
+    async jwt({ token, user, account, profile, trigger }) {
       if (account) token.provider = account.provider;
       // Routes resolve users by email, so a dev cookie must die with the gate (e.g. once
       // DATABASE_URL points at live data, or on a server that shares this secret).
       if (token.provider === "dev-credentials" && !isDevCredentialsEnabled) {
         throw new Error("Dev login session rejected: dev login is disabled");
       }
-      if (account?.provider === "google" && profile?.email) {
-        const email = normalizeEmail(String(profile.email));
-        const name =
-          typeof profile.name === "string" && profile.name
-            ? profile.name
-            : email.split("@")[0];
-        const dbUser = await upsertSignedInUser(email, name);
+      if (account?.provider === "google") {
+        // Defence in depth behind signIn: a Google sign-in must never reach the generic
+        // branch below, which would store Google's sub as the user id.
+        if (typeof profile?.email !== "string" || !profile.email.trim() || profile.email_verified !== true) {
+          throw new Error("Google sign-in refused");
+        }
+        const dbUser = await upsertSignedInUser(profile.email, profile.name);
         token.sub = dbUser.id;
         token.id = dbUser.id;
         token.email = dbUser.email;
@@ -142,8 +152,15 @@ export const authOptions: NextAuthOptions = {
         token.name = user.name;
       }
 
-      if (trigger === "update" && session?.name) {
-        token.name = session.name;
+      // The client's update() payload is ignored: the name is re-read from the DB.
+      if (trigger === "update" && token.sub) {
+        try {
+          const row = await prisma.user.findUnique({ where: { id: token.sub }, select: { name: true } });
+          if (row) token.name = row.name;
+        } catch (error) {
+          // A throw here would clear the session cookie and sign the user out.
+          logRouteError("Session name refresh error", error);
+        }
       }
 
       return token;

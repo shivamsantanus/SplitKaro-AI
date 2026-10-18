@@ -1,4 +1,5 @@
 import prisma from "@/lib/prisma";
+import { RequestError } from "@/lib/http";
 
 export type SplitInput = { userId: string; amount: number };
 
@@ -7,7 +8,7 @@ export const NOT_A_PARTICIPANT =
 
 type ValidateInput = {
   callerId: string;
-  payerId: string;
+  payerId: unknown;
   splits: unknown;
 };
 
@@ -21,8 +22,12 @@ export async function validateSoloParticipants({
   payerId,
   splits,
 }: ValidateInput): Promise<SplitInput[]> {
+  if (typeof payerId !== "string" || !payerId) {
+    throw new RequestError("Payer is required");
+  }
+
   if (!Array.isArray(splits) || splits.length === 0) {
-    throw new Error("Splits are required for individual payments");
+    throw new RequestError("Splits are required for individual payments");
   }
 
   const normalized: SplitInput[] = [];
@@ -32,13 +37,13 @@ export async function validateSoloParticipants({
     const amount = Number((split as SplitInput | null)?.amount);
 
     if (typeof userId !== "string" || !userId.trim()) {
-      throw new Error("Every split must name a participant");
+      throw new RequestError("Every split must name a participant");
     }
 
     // Reject NaN/Infinity here: parseFloat downstream would persist them as a
     // corrupt Float and silently break every balance that sums this expense.
     if (!Number.isFinite(amount) || amount < 0) {
-      throw new Error("Split amounts must be valid, non-negative numbers");
+      throw new RequestError("Split amounts must be valid, non-negative numbers");
     }
 
     normalized.push({ userId, amount });
@@ -47,13 +52,13 @@ export async function validateSoloParticipants({
   const splitUserIds = normalized.map((split) => split.userId);
 
   if (new Set(splitUserIds).size !== splitUserIds.length) {
-    throw new Error("A participant can only appear once per payment");
+    throw new RequestError("A participant can only appear once per payment");
   }
 
   const participantIds = [...new Set([payerId, ...splitUserIds])];
 
   if (!participantIds.includes(callerId)) {
-    throw new Error(NOT_A_PARTICIPANT);
+    throw new RequestError(NOT_A_PARTICIPANT, 403);
   }
 
   await assertParticipantsUsable(callerId, participantIds);
@@ -68,7 +73,7 @@ async function assertParticipantsUsable(callerId: string, participantIds: string
   });
 
   if (participants.length !== participantIds.length) {
-    throw new Error("One or more participants no longer exist");
+    throw new RequestError("One or more participants no longer exist");
   }
 
   // A guest belongs to exactly one owner. Group-scoped guests have a null
@@ -79,7 +84,7 @@ async function assertParticipantsUsable(callerId: string, participantIds: string
   );
 
   if (foreignGuest) {
-    throw new Error("You can only include guests you created");
+    throw new RequestError("You can only include guests you created");
   }
 }
 
@@ -100,19 +105,19 @@ export async function validateSoloSettlement({
   const value = Number(amount);
 
   if (!Number.isFinite(value) || value <= 0) {
-    throw new Error("Amount must be greater than 0");
+    throw new RequestError("Amount must be greater than 0");
   }
 
   if (typeof payerId !== "string" || !payerId.trim() || typeof receiverId !== "string" || !receiverId.trim()) {
-    throw new Error("Payer and receiver are required");
+    throw new RequestError("Payer and receiver are required");
   }
 
   if (payerId === receiverId) {
-    throw new Error("Payer and receiver must be different users");
+    throw new RequestError("Payer and receiver must be different users");
   }
 
   if (callerId !== payerId && callerId !== receiverId) {
-    throw new Error(NOT_A_PARTICIPANT);
+    throw new RequestError(NOT_A_PARTICIPANT, 403);
   }
 
   await assertParticipantsUsable(callerId, [payerId, receiverId]);

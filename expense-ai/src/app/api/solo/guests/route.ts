@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { findUserByEmailWithSelect } from "@/lib/users";
+import { invalidBody, logRouteError, readJsonObject } from "@/lib/http";
 
 const MAX_NAME_LENGTH = 60;
 
@@ -28,7 +29,7 @@ export async function GET() {
 
     return NextResponse.json({ guests });
   } catch (error) {
-    console.error("List solo guests error:", error);
+    logRouteError("List solo guests error", error);
     return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
   }
 }
@@ -41,14 +42,16 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
+
     const user = await findUserByEmailWithSelect(session.user.email, { id: true });
 
     if (!user) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    const body = await req.json().catch(() => null);
-    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
 
     if (!name) {
       return NextResponse.json({ message: "A name is required" }, { status: 400 });
@@ -73,7 +76,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ guest }, { status: 201 });
   } catch (error) {
-    console.error("Create solo guest error:", error);
+    logRouteError("Create solo guest error", error);
     return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
   }
 }

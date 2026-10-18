@@ -5,6 +5,7 @@ import { personalTransactionService } from "@/lib/personal-transaction-service";
 import { groupAnalyticsService } from "@/lib/group-analytics-service";
 import { getExpenseCategoryLabel } from "@/lib/expense-categories";
 import { getCache, setCache } from "@/lib/cache";
+import { logRouteError } from "@/lib/http";
 
 export async function GET() {
   try {
@@ -63,7 +64,7 @@ export async function GET() {
     await setCache(cacheKey, result, 180);
     return NextResponse.json(result);
   } catch (error) {
-    console.error("Overview analytics error:", error);
+    logRouteError("Overview analytics error", error);
     return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
   }
 }

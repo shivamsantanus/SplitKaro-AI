@@ -3,6 +3,7 @@ import { getAuthSession } from "@/lib/session";
 import { groupExpenseService } from "@/lib/group-expense-service";
 import { publishGroupEvent } from "@/lib/realtime";
 import { findUserByEmailWithSelect } from "@/lib/users";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
 export async function GET(
   req: Request,
@@ -28,12 +29,7 @@ export async function GET(
 
     return NextResponse.json(expenses);
   } catch (error) {
-    if (error instanceof Error && error.message === "You are not a member of this group") {
-      return NextResponse.json({ message: error.message }, { status: 403 });
-    }
-
-    console.error("Group expenses fetch error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Group expenses fetch error", error);
   }
 }
 
@@ -48,10 +44,12 @@ export async function POST(
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
+
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
       name: true,
-      email: true,
     });
 
     if (!user) {
@@ -59,13 +57,12 @@ export async function POST(
     }
 
     const { groupId } = await params;
-    const { amount, description, paidById, splits, category } = await req.json();
+    const { amount, description, paidById, splits, category } = body;
 
     const expense = await groupExpenseService.create({
       groupId,
       requesterId: user.id,
-      actorName: user.name || "",
-      actorEmail: user.email,
+      actorName: user.name,
       amount,
       description,
       paidById,
@@ -77,15 +74,6 @@ export async function POST(
 
     return NextResponse.json(expense, { status: 201 });
   } catch (error) {
-    if (error instanceof Error) {
-      const status =
-        error.message === "You are not a member of this group"
-          ? 403
-          : 400;
-      return NextResponse.json({ message: error.message }, { status });
-    }
-
-    console.error("Group expense create error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Group expense create error", error);
   }
 }

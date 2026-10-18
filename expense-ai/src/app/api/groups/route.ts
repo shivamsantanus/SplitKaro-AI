@@ -2,16 +2,16 @@ import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { buildNetBalances, getUserDebtSummaries, simplifyGroupDebts } from "@/lib/debts";
-import { findUserByEmailWithSelect } from "@/lib/users";
+import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
 import { invalidateUserCaches } from "@/lib/cache-invalidation";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
 type GroupMemberSummary = {
   groupId: string;
   userId: string;
   user: {
     name: string | null;
-    email: string;
   };
 };
 
@@ -64,9 +64,12 @@ export async function POST(req: Request) {
       );
     }
 
-    const { name } = await req.json();
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
 
-    if (!name || name.trim().length === 0) {
+    const { name } = body;
+
+    if (typeof name !== "string" || name.trim().length === 0) {
       return NextResponse.json(
         { message: "Group name is required" },
         { status: 400 }
@@ -76,8 +79,6 @@ export async function POST(req: Request) {
     // Find the user by email
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
-      name: true,
-      email: true,
     });
 
     if (!user) {
@@ -110,11 +111,7 @@ export async function POST(req: Request) {
     await invalidateUserCaches(user.id);
     return NextResponse.json(group, { status: 201 });
   } catch (error) {
-    console.error("Group creation error:", error);
-    return NextResponse.json(
-      { message: "Something went wrong" },
-      { status: 500 }
-    );
+    return errorResponse("Group creation error", error);
   }
 }
 
@@ -180,7 +177,6 @@ export async function GET(req: Request) {
           user: {
             select: {
               name: true,
-              email: true,
               isPlaceholder: true,
             },
           },
@@ -392,7 +388,7 @@ export async function GET(req: Request) {
         .filter((member) => activeMemberIds.has(member.userId))
         .map((member) => ({
           userId: member.userId,
-          name: member.user.name || member.user.email,
+          name: displayName(member.user),
         }));
 
       const relevantExpenses = groupExpenses
@@ -428,7 +424,7 @@ export async function GET(req: Request) {
           if (member.userId !== user.id) {
             pairwiseDebts[member.userId] = {
               userId: member.userId,
-              name: member.user.name || member.user.email,
+              name: displayName(member.user),
               amount: 0
             };
           }
@@ -530,11 +526,11 @@ export async function GET(req: Request) {
     const [soloExpensesPaid, soloExpensesOwed, soloSettlements] = await Promise.all([
       prisma.expense.findMany({
         where: { groupId: null, paidById: user.id },
-        include: { splits: { include: { user: { select: { id: true, name: true, email: true } } } } }
+        include: { splits: { include: { user: { select: { id: true, name: true } } } } }
       }),
       prisma.expenseSplit.findMany({
         where: { userId: user.id, expense: { groupId: null, paidById: { not: user.id } } },
-        include: { expense: { include: { payer: { select: { id: true, name: true, email: true } } } } }
+        include: { expense: { include: { payer: { select: { id: true, name: true } } } } }
       }),
       prisma.settlement.findMany({
         where: { groupId: null, OR: [{ payerId: user.id }, { receiverId: user.id }] },
@@ -552,7 +548,7 @@ export async function GET(req: Request) {
           if (!soloPairwise[split.userId]) {
             soloPairwise[split.userId] = {
               userId: split.userId,
-              name: split.user.name || split.user.email,
+              name: displayName(split.user),
               amount: 0,
             };
           }
@@ -564,7 +560,7 @@ export async function GET(req: Request) {
     // 2. Solo Expenses Owed by Me
     soloExpensesOwed.forEach(split => {
       const payerId = split.expense.paidById;
-      const payerName = split.expense.payer.name || split.expense.payer.email;
+      const payerName = displayName(split.expense.payer);
       if (!soloPairwise[payerId]) soloPairwise[payerId] = { userId: payerId, name: payerName, amount: 0 };
       soloPairwise[payerId].amount -= split.amount;
     });
@@ -575,7 +571,7 @@ export async function GET(req: Request) {
         if (!soloPairwise[sett.receiverId]) {
           soloPairwise[sett.receiverId] = {
             userId: sett.receiverId,
-            name: sett.receiver.name || "Unknown",
+            name: displayName(sett.receiver),
             amount: 0,
           };
         }
@@ -584,7 +580,7 @@ export async function GET(req: Request) {
         if (!soloPairwise[sett.payerId]) {
           soloPairwise[sett.payerId] = {
             userId: sett.payerId,
-            name: sett.payer.name || "Unknown",
+            name: displayName(sett.payer),
             amount: 0,
           };
         }
@@ -612,10 +608,6 @@ export async function GET(req: Request) {
     await setCache(cacheKey, groupList, 120);
     return NextResponse.json(groupList);
   } catch (error) {
-    console.error("Failed to fetch groups:", error);
-    return NextResponse.json(
-      { message: "Failed to fetch groups" },
-      { status: 500 }
-    );
+    return errorResponse("Failed to fetch groups", error);
   }
 }

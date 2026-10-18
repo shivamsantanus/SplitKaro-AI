@@ -3,6 +3,7 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
+import { errorResponse } from "@/lib/http";
 
 export async function GET() {
   try {
@@ -50,7 +51,7 @@ export async function GET() {
         ]
       },
       include: {
-        payer: { select: { id: true, name: true, email: true, isPlaceholder: true } },
+        payer: { select: { id: true, name: true, email: true, isPlaceholder: true, placeholderOwnerId: true } },
         splits: { include: { user: { select: { id: true, name: true, email: true, isPlaceholder: true } } } }
       }
     });
@@ -69,26 +70,33 @@ export async function GET() {
       }
     });
 
-    const friendsMap = new Map();
+    type Person = { id: string; name: string | null; email: string; isPlaceholder?: boolean };
+    const friendsMap = new Map<string, Person>();
 
     // Guests (placeholders) are excluded — they are not real, reusable friends
     // and must never surface in group add-member suggestions.
-    const addFriend = (person: any) => {
-      if (person && !person.isPlaceholder) friendsMap.set(person.id, person);
+    const addFriend = (person: Person) => {
+      if (!person.isPlaceholder) friendsMap.set(person.id, person);
     };
 
     groupMembers.forEach(m => {
       friendsMap.set(m.user.id, m.user);
     });
 
-    soloExpenses.forEach((exp: any) => {
-      if (exp.paidById !== user.id) addFriend(exp.payer);
-      exp.splits.forEach((s: any) => {
+    // A non-payer only knows the payer; the other participants of that payment are strangers to them.
+    // A guest cannot sign in, so its owner acts as the payer of what the guest paid.
+    soloExpenses.forEach((exp) => {
+      const { placeholderOwnerId, ...payer } = exp.payer;
+      if (exp.paidById !== user.id && !(payer.isPlaceholder && placeholderOwnerId === user.id)) {
+        addFriend(payer);
+        return;
+      }
+      exp.splits.forEach((s) => {
         if (s.userId !== user.id) addFriend(s.user);
       });
     });
 
-    soloSettlements.forEach((s: any) => {
+    soloSettlements.forEach((s) => {
       if (s.payerId !== user.id) addFriend(s.payer);
       if (s.receiverId !== user.id) addFriend(s.receiver);
     });
@@ -97,7 +105,6 @@ export async function GET() {
     await setCache(cacheKey, friends, 300);
     return NextResponse.json(friends);
   } catch (error) {
-    console.error("Friends fetch error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Friends fetch error", error);
   }
 }

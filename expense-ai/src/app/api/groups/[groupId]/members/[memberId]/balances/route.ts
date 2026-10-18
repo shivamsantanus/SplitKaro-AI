@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { getOutstandingDebtsForUserInGroup } from "@/lib/group-membership";
-import { findUserByEmailWithSelect } from "@/lib/users";
+import { displayName, findUserByEmailWithSelect } from "@/lib/users";
+import { errorResponse } from "@/lib/http";
 
 export async function GET(
   req: Request,
@@ -53,21 +54,20 @@ export async function GET(
 
     const counterparties = await prisma.user.findMany({
       where: { id: { in: debts.map((debt) => debt.userId) } },
-      select: { id: true, name: true, email: true },
+      select: { id: true, name: true },
     });
-    const nameById = new Map(counterparties.map((user) => [user.id, user]));
+    const nameById = new Map(counterparties.map((user) => [user.id, displayName(user)]));
 
     // Positive amount => the member is owed by the counterparty; negative => the
     // member owes the counterparty. The UI maps this to payer/receiver.
     const balances = debts.map((debt) => ({
       userId: debt.userId,
-      name: nameById.get(debt.userId)?.name ?? nameById.get(debt.userId)?.email ?? "",
+      name: nameById.get(debt.userId) ?? "Someone",
       amount: debt.amount,
     }));
 
     return NextResponse.json({ balances });
   } catch (error) {
-    console.error("Member balances error:", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Member balances error:", error);
   }
 }

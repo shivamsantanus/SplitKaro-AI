@@ -4,8 +4,9 @@ import prisma from "@/lib/prisma";
 import { groupSettlementService } from "@/lib/group-settlement-service";
 import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
 import { invalidateGroupCaches, invalidateUserCaches } from "@/lib/cache-invalidation";
-import { findUserByEmailWithSelect } from "@/lib/users";
-import { NOT_A_PARTICIPANT, validateSoloSettlement } from "@/lib/solo-participants";
+import { displayName, findUserByEmailWithSelect } from "@/lib/users";
+import { validateSoloSettlement } from "@/lib/solo-participants";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
 export async function POST(req: Request) {
   try {
@@ -15,7 +16,10 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const { amount, groupId, payerId, receiverId } = await req.json();
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
+
+    const { amount, groupId, payerId, receiverId } = body;
 
     if (!amount || !payerId || !receiverId) {
       return NextResponse.json(
@@ -24,10 +28,17 @@ export async function POST(req: Request) {
       );
     }
 
+    if (typeof payerId !== "string" || typeof receiverId !== "string") {
+      return NextResponse.json({ message: "Payer and receiver are required" }, { status: 400 });
+    }
+
+    if (groupId !== undefined && groupId !== null && typeof groupId !== "string") {
+      return invalidBody();
+    }
+
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
       name: true,
-      email: true,
     });
 
     if (!user) {
@@ -43,53 +54,33 @@ export async function POST(req: Request) {
       : payerId
 
     if (groupId) {
-      try {
-        const settlement = await groupSettlementService.create({
-          groupId,
-          requesterId: user.id,
-          actorName: user.name || "",
-          actorEmail: user.email,
-          amount,
-          payerId: resolvedPayerId,
-          receiverId,
-        });
-
-        await invalidateGroupCaches(groupId);
-        await publishGroupEvent(groupId, "SETTLEMENT_ADDED");
-        return NextResponse.json(settlement, { status: 201 });
-      } catch (error) {
-        if (error instanceof Error) {
-          const status = error.message === "You are not a member of this group" ? 403 : 400;
-          return NextResponse.json({ message: error.message }, { status });
-        }
-
-        throw error;
-      }
-    }
-
-    let settlementAmount: number;
-
-    try {
-      settlementAmount = await validateSoloSettlement({
-        callerId: user.id,
+      const settlement = await groupSettlementService.create({
+        groupId,
+        requesterId: user.id,
+        actorName: user.name,
+        amount,
         payerId: resolvedPayerId,
         receiverId,
-        amount,
       });
-    } catch (error) {
-      if (error instanceof Error) {
-        const status = error.message === NOT_A_PARTICIPANT ? 403 : 400;
-        return NextResponse.json({ message: error.message }, { status });
-      }
-      throw error;
+
+      await invalidateGroupCaches(groupId);
+      await publishGroupEvent(groupId, "SETTLEMENT_ADDED");
+      return NextResponse.json(settlement, { status: 201 });
     }
+
+    const settlementAmount = await validateSoloSettlement({
+      callerId: user.id,
+      payerId: resolvedPayerId,
+      receiverId,
+      amount,
+    });
 
     // Create settlement and log activity
     const settlement = await prisma.$transaction(async (tx) => {
       const newSettlement = await tx.settlement.create({
         data: {
           amount: settlementAmount,
-          groupId: groupId || null,
+          groupId: null,
           payerId: resolvedPayerId,
           receiverId,
         },
@@ -102,8 +93,8 @@ export async function POST(req: Request) {
       await tx.activity.create({
         data: {
           type: "SETTLEMENT_ADDED",
-          message: `${newSettlement.payer.name} paid ₹${settlementAmount} to ${newSettlement.receiver.name}`,
-          groupId: groupId || null,
+          message: `${displayName(newSettlement.payer)} paid ₹${settlementAmount} to ${displayName(newSettlement.receiver)}`,
+          groupId: null,
           userId: user.id,
           metadata: { amount: settlementAmount, payerId: resolvedPayerId, receiverId }
         }
@@ -112,24 +103,15 @@ export async function POST(req: Request) {
       return newSettlement;
     });
 
-    if (groupId) {
-        await invalidateGroupCaches(groupId);
-        await publishGroupEvent(groupId, "SETTLEMENT_ADDED");
-    } else {
-        await Promise.all([
-          publishUserEvent(resolvedPayerId, "SETTLEMENT_ADDED"),
-          publishUserEvent(receiverId, "SETTLEMENT_ADDED"),
-          invalidateUserCaches(resolvedPayerId),
-          invalidateUserCaches(receiverId),
-        ]);
-    }
+    await Promise.all([
+      publishUserEvent(resolvedPayerId, "SETTLEMENT_ADDED"),
+      publishUserEvent(receiverId, "SETTLEMENT_ADDED"),
+      invalidateUserCaches(resolvedPayerId),
+      invalidateUserCaches(receiverId),
+    ]);
 
     return NextResponse.json(settlement, { status: 201 });
   } catch (error) {
-    console.error("Settlement error:", error);
-    return NextResponse.json(
-      { message: "Something went wrong" },
-      { status: 500 }
-    );
+    return errorResponse("Settlement error", error);
   }
 }

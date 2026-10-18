@@ -67,14 +67,18 @@ export function MessageExpenseModal({ isOpen, onClose, onSuccess, initialText }:
         body: JSON.stringify({ text: trimmed }),
       })
 
-      const data = await res.json()
-
       if (!res.ok) {
-        setError(data.message || t("messageModal.errors.parseFailed"))
+        const limitCode = res.status === 429 ? ((await res.json().catch(() => null)) as { code?: unknown } | null)?.code : undefined
+        setError(
+          res.status === 429 ? t(limitCode === "daily_limit" ? "aiParse.dailyLimit" : "aiParse.rateLimited")
+          : res.status === 400 || res.status === 422 ? t("messageModal.errors.parseFailed")
+          : t("aiParse.unavailable")
+        )
         setStage("idle")
         return
       }
 
+      const data = await res.json()
       setExpenses(data.expenses)
       setStage("preview")
     } catch {
@@ -87,8 +91,10 @@ export function MessageExpenseModal({ isOpen, onClose, onSuccess, initialText }:
   // if the caller passes a new initialText, not on every internal stage change.
   useEffect(() => {
     if (isOpen && initialText && initialText.trim()) {
-      setText(initialText)
-      void parseText(initialText)
+      // A shared text can exceed the server's cap; clip it so the user sees exactly what was parsed.
+      const clipped = initialText.slice(0, MAX_TEXT_LENGTH)
+      setText(clipped)
+      void parseText(clipped)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialText])

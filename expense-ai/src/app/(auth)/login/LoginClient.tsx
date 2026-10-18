@@ -6,18 +6,19 @@ import { useSession, signIn } from "next-auth/react"
 import { ArrowLeft } from "lucide-react"
 import { Suspense } from "react"
 import { GoogleSignInButton } from "@/components/auth/GoogleSignInButton"
+import { useLanguage } from "@/contexts/LanguageContext"
 
-const oauthErrorMessages: Record<string, string> = {
-  OAuthSignin: "Could not start sign-in. Please try again.",
-  OAuthCallback: "Something went wrong after signing in with Google.",
-  OAuthCreateAccount: "Could not create your account. Please try again.",
-  EmailCreateAccount: "Could not create your account. Please try again.",
-  Callback: "Sign-in callback failed. Please try again.",
-  OAuthAccountNotLinked:
-    "This email is already linked to another sign-in method. Use Google for this account.",
-  SessionRequired: "You need to sign in to continue.",
-  Default: "Sign-in failed. Please try again.",
-}
+// A Map, so an ?error= value like "constructor" can't resolve to an Object.prototype member.
+const oauthErrorKeys = new Map<string, string>([
+  ["OAuthSignin", "auth.errors.startFailed"],
+  ["OAuthCallback", "auth.errors.postSignIn"],
+  ["OAuthCreateAccount", "auth.errors.createAccount"],
+  ["EmailCreateAccount", "auth.errors.createAccount"],
+  ["Callback", "auth.errors.callbackFailed"],
+  ["OAuthAccountNotLinked", "auth.errors.emailConflict"],
+  ["SessionRequired", "auth.errors.requiresSignIn"],
+  ["EmailNotVerified", "auth.errors.emailNotVerified"],
+])
 
 function LoginForm({ devLoginEnabled }: { devLoginEnabled: boolean }) {
   const router = useRouter()
@@ -25,6 +26,7 @@ function LoginForm({ devLoginEnabled }: { devLoginEnabled: boolean }) {
   const urlError = searchParams.get("error")
   const callbackUrl = searchParams.get("callbackUrl") ?? "/dashboard"
   const { status } = useSession()
+  const { t } = useLanguage()
 
   const [error, setError] = useState("")
   const [devEmail, setDevEmail] = useState("")
@@ -55,8 +57,7 @@ function LoginForm({ devLoginEnabled }: { devLoginEnabled: boolean }) {
     }
   }, [status, router, callbackUrl])
 
-  const oauthUrlMessage =
-    urlError && (oauthErrorMessages[urlError] ?? oauthErrorMessages.Default)
+  const oauthUrlMessage = urlError && t(oauthErrorKeys.get(urlError) ?? "auth.errors.generic")
 
   return (
     <div className="min-h-[calc(100vh-80px)] bg-background flex flex-col">

@@ -283,8 +283,17 @@ export async function signInWithDevLogin(email: string, password: string): Promi
   return completeSignIn(res);
 }
 
-// The ID token is exchanged once, straight away, and never stored: it lives about an
-// hour, and our own refresh token keeps the session alive after that.
+// Single use and valid for 10 minutes: fetched right before each account chooser, never stored.
+export async function fetchGoogleSignInNonce(): Promise<string> {
+  const res = await send('/api/mobile/auth/google/nonce', { method: 'POST' });
+  if (!res.ok) throw await readError(res);
+  const body = await readJson<{ nonce?: unknown } | null>(res);
+  if (typeof body?.nonce !== 'string' || !body.nonce) throw new ApiError(502, 'Unexpected response from server');
+  return body.nonce;
+}
+
+// The ID token is exchanged once, straight away, and never stored or retried: the server
+// consumes its nonce, so a second attempt with the same token is always rejected.
 export async function signInWithGoogleIdToken(idToken: string): Promise<AuthUser> {
   const res = await send('/api/mobile/auth/google', {
     method: 'POST',

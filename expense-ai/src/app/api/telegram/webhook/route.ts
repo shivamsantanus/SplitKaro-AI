@@ -4,6 +4,8 @@ import {
   sendMessage,
   editMessageText,
   answerCallbackQuery,
+  createTelegramLinkToken,
+  escapeHtml,
 } from "@/lib/telegram-bot";
 import {
   parseExpensesFromText,
@@ -21,6 +23,8 @@ import {
 import { INCOME_CATEGORIES, getIncomeCategoryLabel } from "@/lib/income-categories";
 import { groupExpenseService } from "@/lib/group-expense-service";
 import { invalidateGroupCaches } from "@/lib/cache-invalidation";
+import { RequestError } from "@/lib/http";
+import { displayName } from "@/lib/users";
 
 // A group bill is always a shared expense; the parser may have tagged the text
 // as income, so coerce direction (and category) back to expense here.
@@ -52,12 +56,13 @@ const WEBHOOK_SECRET = crypto
 
 interface TelegramUser {
   id: number;
-  first_name: string;
+  first_name?: string;
+  username?: string;
 }
 
 interface TelegramMessage {
   message_id: number;
-  from: TelegramUser;
+  from?: TelegramUser;
   chat: { id: number };
   text?: string;
 }
@@ -167,24 +172,23 @@ async function getUserByChat(chatId: number) {
 
 // ── Command handlers ──────────────────────────────────────────────────────
 
-async function handleStart(chatId: number, firstName: string): Promise<void> {
+async function handleStart(chatId: number, from: TelegramUser | undefined): Promise<void> {
   const user = await getUserByChat(chatId);
 
   if (user) {
     await sendMessage(
       chatId,
-      `👋 Welcome back, <b>${user.name ?? firstName}</b>!\n\nYour account is linked and ready. Just send me an expense to get started.\n\n<b>Personal expense:</b>\n<code>lunch 200</code>\n<code>coffee 80, metro 30, groceries 500</code>\n\n<b>Group expense:</b>\n<code>/group dinner 500</code>\n\nType /help to see everything I can do.`
+      `👋 Welcome back, <b>${escapeHtml(user.name ?? from?.first_name ?? "there")}</b>!\n\nYour account is linked and ready. Just send me an expense to get started.\n\n<b>Personal expense:</b>\n<code>lunch 200</code>\n<code>coffee 80, metro 30, groceries 500</code>\n\n<b>Group expense:</b>\n<code>/group dinner 500</code>\n\nType /help to see everything I can do.`
     );
     return;
   }
 
-  const redis = await ensureRedis();
-  const token = crypto.randomBytes(16).toString("hex");
-  await redis.setEx(
-    `tg:link:${token}`,
-    900,
-    JSON.stringify({ chatId: String(chatId) })
-  );
+  // The name and username let the web confirmation page show which chat is being linked.
+  const token = await createTelegramLinkToken({
+    chatId: String(chatId),
+    firstName: from?.first_name ?? null,
+    username: from?.username ?? null,
+  });
 
   const appUrl =
     process.env.NEXT_PUBLIC_APP_URL ?? "https://splitkaro.tristech.in";
@@ -860,7 +864,7 @@ async function handleGroupSave(
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { name: true, email: true },
+    select: { name: true },
   });
 
   if (!user) {
@@ -882,18 +886,26 @@ async function handleGroupSave(
     }));
   }
 
-  await groupExpenseService.create({
-    groupId: pending.groupId,
-    requesterId: userId,
-    actorName: user.name ?? user.email,
-    actorEmail: user.email,
-    amount: pending.expense.amount,
-    description: pending.expense.description,
-    category: pending.expense.category,
-    transactionDate: pending.expense.transactionDate,
-    paidById: userId,
-    splits,
-  });
+  try {
+    await groupExpenseService.create({
+      groupId: pending.groupId,
+      requesterId: userId,
+      actorName: user.name,
+      amount: pending.expense.amount,
+      description: pending.expense.description,
+      category: pending.expense.category,
+      transactionDate: pending.expense.transactionDate,
+      paidById: userId,
+      splits,
+    });
+  } catch (error) {
+    // e.g. the user or a selected member left the group after the draft was made.
+    if (error instanceof RequestError) {
+      await answerCallbackQuery(cbqId, error.message);
+      return;
+    }
+    throw error;
+  }
 
   await invalidateGroupCaches(pending.groupId);
   await redis.del(GPENDING_KEY(chatId));
@@ -922,14 +934,26 @@ async function handleChangeSplit(
 
   const pending = JSON.parse(raw) as GroupExpensePending;
 
+  // The draft can outlive the user's membership; never list a group they have left.
+  const membership = await prisma.groupMember.findUnique({
+    where: { groupId_userId: { groupId: pending.groupId, userId } },
+    select: { id: true },
+  });
+
+  if (!membership) {
+    await Promise.all([redis.del(GPENDING_KEY(chatId)), redis.del(GSEL_KEY(chatId))]);
+    await answerCallbackQuery(cbqId, "Group not found.");
+    return;
+  }
+
   const memberships = await prisma.groupMember.findMany({
     where: { groupId: pending.groupId },
-    select: { user: { select: { id: true, name: true, email: true } } },
+    select: { user: { select: { id: true, name: true } } },
   });
 
   const members: GroupMember[] = memberships.map((m) => ({
     id: m.user.id,
-    name: m.user.name ?? m.user.email,
+    name: displayName(m.user),
   }));
 
   // Use existing selection or default to all members
@@ -1039,14 +1063,13 @@ async function handleGroupCancel(
 async function processMessage(message: TelegramMessage): Promise<void> {
   const chatId = message.chat.id;
   const text = message.text ?? "";
-  const firstName = message.from.first_name;
 
   if (text.startsWith("/")) {
     // Strip bot username suffix (e.g. /start@SplitKaroBot → /start)
     const command = text.split(" ")[0].toLowerCase().replace(/@\w+$/, "");
 
     if (command === "/start") {
-      await handleStart(chatId, firstName);
+      await handleStart(chatId, message.from);
       return;
     }
 

@@ -1,4 +1,5 @@
 import { createClient } from "redis";
+import { logRouteError } from "@/lib/http";
 
 type AppRedisClient = ReturnType<typeof createClient>;
 
@@ -22,7 +23,7 @@ function createRedisClient() {
   });
 
   client.on("error", (error) => {
-    console.error("Redis client error:", error);
+    logRouteError("Redis client error", error);
   });
 
   return client;
@@ -51,7 +52,7 @@ export async function createRedisSubscriber() {
   const subscriber = client.duplicate();
 
   subscriber.on("error", (error) => {
-    console.error("Redis subscriber error:", error);
+    logRouteError("Redis subscriber error", error);
   });
 
   if (!subscriber.isOpen) {

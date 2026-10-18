@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { createContext, use, useEffect, useState, type ReactNode } from 'react';
 
 import {
+  fetchGoogleSignInNonce,
   restoreSession,
   signInWithDevLogin,
   signInWithGoogleIdToken,
@@ -27,7 +28,7 @@ async function signInWithDev(email: string, password: string) {
 }
 
 async function signInWithGoogle(): Promise<'signedIn' | 'cancelled'> {
-  const idToken = await getGoogleIdToken();
+  const idToken = await getGoogleIdToken(fetchGoogleSignInNonce);
   if (idToken === null) return 'cancelled';
   await signInWithGoogleIdToken(idToken);
   return 'signedIn';

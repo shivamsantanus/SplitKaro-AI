@@ -2,6 +2,10 @@ import { callAI } from "@/lib/ai-client";
 import { personalTransactionService } from "@/lib/personal-transaction-service";
 import { getExpenseCategoryLabel } from "@/lib/expense-categories";
 import { getIncomeCategoryLabel } from "@/lib/income-categories";
+import { isRateLimited } from "@/lib/rate-limit";
+import { RequestError } from "@/lib/http";
+
+const INSIGHTS_LIMIT_PER_HOUR = 30;
 
 export type InsightTone = "positive" | "neutral" | "watch";
 
@@ -80,6 +84,12 @@ Net this month: ₹${net} (${savingsRate}% of income saved)
 Top expense categories: ${topExpenses}
 Income sources: ${incomeSources}
 Last 6 months (income/expense/net): ${trend}`;
+
+    // Its own bucket, so browsing months never blocks expense parsing. Counted only when
+    // the AI would be called; cache hits and empty months are free.
+    if (await isRateLimited(`ai-insights:${ownerId}`, INSIGHTS_LIMIT_PER_HOUR, 3600)) {
+      throw new RequestError("Too many requests. Please try again later.", 429);
+    }
 
     try {
       const raw = await callAI(prompt);

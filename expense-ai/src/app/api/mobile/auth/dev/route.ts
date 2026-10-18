@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { authorizeDevLogin, isDevCredentialsEnabled } from "@/lib/auth";
+import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { createMobileSession, parseDeviceInfo } from "@/lib/mobile-auth-service";
 import { getClientIp, isRateLimited } from "@/lib/rate-limit";
 
@@ -18,12 +19,10 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Too many attempts, try again shortly" }, { status: 429 });
     }
 
-    const body: unknown = await req.json().catch(() => null);
-    if (!body || typeof body !== "object") {
-      return NextResponse.json({ message: "Invalid request body" }, { status: 400 });
-    }
+    const body = await readJsonObject(req);
+    if (!body) return invalidBody();
 
-    const { email, password } = body as Record<string, unknown>;
+    const { email, password } = body;
     if (typeof email !== "string" || typeof password !== "string") {
       return NextResponse.json({ message: "email and password are required" }, { status: 400 });
     }
@@ -33,9 +32,9 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Invalid email or password" }, { status: 401 });
     }
 
-    const tokens = await createMobileSession(user, parseDeviceInfo(body as Record<string, unknown>), "dev");
+    const tokens = await createMobileSession(user, parseDeviceInfo(body), "dev");
     return NextResponse.json(tokens);
-  } catch {
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+  } catch (error) {
+    return errorResponse("POST /api/mobile/auth/dev", error);
   }
 }

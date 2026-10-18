@@ -1,3 +1,8 @@
+import crypto from "crypto";
+import prisma from "@/lib/prisma";
+import { ensureRedis } from "@/lib/redis";
+import { RequestError, logRouteError } from "@/lib/http";
+
 const BASE = `https://graph.facebook.com/v20.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}`;
 
 async function call(body: object): Promise<void> {
@@ -11,9 +16,103 @@ async function call(body: object): Promise<void> {
   });
 
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    console.error("[WhatsApp API Error]", res.status, JSON.stringify(err));
+    // Meta's error text can quote the recipient number, so only the numeric code is logged.
+    const err: unknown = await res.json().catch(() => null);
+    const code = (err as { error?: { code?: unknown } } | null)?.error?.code;
+    console.error("[WhatsApp API Error]", res.status, typeof code === "number" ? code : "");
   }
+}
+
+const LINK_TTL_SECONDS = 900;
+const LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_IDENTITY_LENGTH = 64;
+const linkKey = (token: string) => `wa:link:${token}`;
+
+const WHATSAPP_LINK_EXPIRED =
+  "This link has expired or was already used. Send /start to the bot to get a new one.";
+const WHATSAPP_LINK_TAKEN =
+  "This WhatsApp number is already linked to another SplitKaro account.";
+const WHATSAPP_LINK_UNAVAILABLE =
+  "Linking is unavailable right now. Please try again in a few minutes.";
+
+export interface WhatsAppLinkRequest {
+  phone: string;
+  name: string | null;
+}
+
+export function isLinkToken(token: unknown): token is string {
+  return typeof token === "string" && LINK_TOKEN_PATTERN.test(token);
+}
+
+// Tokens minted before the confirmation step hold only { phone }; they stay valid and
+// the confirmation page just shows no name. Anything else unexpected fails closed.
+function parseLinkRequest(raw: string | null): WhatsAppLinkRequest | null {
+  if (!raw) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object") return null;
+  const fields = value as Record<string, unknown>;
+  if (typeof fields.phone !== "string" || !fields.phone) return null;
+  const name = typeof fields.name === "string" ? fields.name.trim().slice(0, MAX_IDENTITY_LENGTH) : "";
+  return { phone: fields.phone, name: name || null };
+}
+
+export async function createWhatsAppLinkToken(request: WhatsAppLinkRequest): Promise<string> {
+  const redis = await ensureRedis();
+  const token = crypto.randomBytes(16).toString("hex");
+  await redis.setEx(linkKey(token), LINK_TTL_SECONDS, JSON.stringify(request));
+  return token;
+}
+
+export async function peekWhatsAppLinkToken(token: string): Promise<WhatsAppLinkRequest | null> {
+  const redis = await ensureRedis();
+  return parseLinkRequest(await redis.get(linkKey(token)));
+}
+
+// GET and DEL in one MULTI, so a double click or two accounts racing on one token
+// can never both receive the phone number.
+async function consumeWhatsAppLinkToken(token: string): Promise<WhatsAppLinkRequest | null> {
+  let raw: unknown;
+  try {
+    const redis = await ensureRedis();
+    [raw] = await redis.multi().get(linkKey(token)).del(linkKey(token)).exec();
+  } catch (error) {
+    logRouteError("WhatsApp link token error", error);
+    throw new RequestError(WHATSAPP_LINK_UNAVAILABLE, 503);
+  }
+  return parseLinkRequest(typeof raw === "string" ? raw : null);
+}
+
+export async function linkWhatsAppPhone(userId: string, token: string) {
+  const request = await consumeWhatsAppLinkToken(token);
+  if (!request) throw new RequestError(WHATSAPP_LINK_EXPIRED, 410);
+
+  const [user, owner] = await Promise.all([
+    prisma.user.findUnique({ where: { id: userId }, select: { name: true, whatsappPhone: true } }),
+    prisma.user.findUnique({ where: { whatsappPhone: request.phone }, select: { id: true } }),
+  ]);
+  if (!user) throw new RequestError("Unauthorized", 401);
+  if (owner && owner.id !== userId) throw new RequestError(WHATSAPP_LINK_TAKEN, 409);
+
+  try {
+    await prisma.user.update({ where: { id: userId }, data: { whatsappPhone: request.phone } });
+  } catch (error) {
+    // Another account linked this number between the owner check and the write.
+    if ((error as { code?: unknown } | null)?.code === "P2002") {
+      throw new RequestError(WHATSAPP_LINK_TAKEN, 409);
+    }
+    throw error;
+  }
+
+  return {
+    name: user.name,
+    phone: request.phone,
+    previousPhone: user.whatsappPhone !== request.phone ? user.whatsappPhone : null,
+  };
 }
 
 export async function sendMessage(to: string, text: string): Promise<void> {

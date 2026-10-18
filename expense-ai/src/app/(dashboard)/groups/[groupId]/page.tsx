@@ -18,6 +18,7 @@ import { EXPENSE_CATEGORIES, getExpenseCategoryIconName, getExpenseCategoryLabel
 import { formatCurrency } from "@/lib/currency"
 import { UpiPickerSheet } from "@/components/ui/UpiPickerSheet"
 import { useToast } from "@/hooks/useToast"
+import { useLanguage } from "@/contexts/LanguageContext"
 import { usePaymentReturn, savePendingPayment } from "@/hooks/usePaymentReturn"
 import type { PendingPayment } from "@/hooks/usePaymentReturn"
 import {
@@ -74,6 +75,8 @@ type BrowserSpeechRecognition = {
 };
 
 type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
+
+const MAX_PARSE_MESSAGE_LENGTH = 1000;
 
 type FriendOption = {
   id: string;
@@ -198,6 +201,7 @@ export default function GroupDetailPage() {
 
   // UPI / payment-return
   const { toast, showToast, dismissToast } = useToast()
+  const { t } = useLanguage()
   const [pendingPayment, setPendingPayment] = useState<PendingPayment | null>(null)
   usePaymentReturn((payment) => setPendingPayment(payment))
   const [upiPickerOpen, setUpiPickerOpen] = useState(false)
@@ -233,6 +237,10 @@ export default function GroupDetailPage() {
       )
     )
     setMessage("")
+    // A parsed message is always a new expense; a leftover edit id would make Save overwrite it.
+    setEditingExpenseId(null)
+    const d = new Date()
+    setExpenseDate(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`)
     setShowExpenseModal(true)
   }, [group?.members])
 
@@ -497,7 +505,7 @@ export default function GroupDetailPage() {
     // Guests have no account and can never receive via UPI — always settle manually.
     if (receiverIsPlaceholder || !receiverUpiId) {
       if (!receiverIsPlaceholder) {
-        showToast("This user hasn't set up their UPI ID yet.", "info")
+        showToast(t("groupDetail.upiUnavailable"), "info")
       }
       // Fall back to manual settle
       setSettlePayerId(currentUserId)
@@ -546,6 +554,11 @@ export default function GroupDetailPage() {
   const handleSendMessage = useCallback(async (rawMessage?: string) => {
     const input = (rawMessage ?? message).trim()
     if (!input) return;
+    // Voice transcripts skip the input's maxLength, so the server's cap is checked here too.
+    if (input.length > MAX_PARSE_MESSAGE_LENGTH) {
+      setNotice({ title: t("aiParse.title"), message: t("aiParse.tooLong", { max: MAX_PARSE_MESSAGE_LENGTH }) })
+      return
+    }
     setIsParsing(true);
 
     try {
@@ -555,26 +568,30 @@ export default function GroupDetailPage() {
         body: JSON.stringify({ message: input }),
       });
 
-      const data = await response.json();
+      const data = response.ok ? await response.json() : null;
 
-      if (response.ok && data.suggestion) {
+      if (data?.suggestion) {
         applyParsedSuggestion(data.suggestion);
       } else {
-        setNotice({
-          title: "Couldn’t Understand That",
-          message: data.error || data.message || "Try saying the amount, a description, and who should pay what.",
-        })
+        let limitCode: unknown = null
+        if (response.status === 429) {
+          try {
+            limitCode = (await response.json())?.code
+          } catch {}
+        }
+        const reason =
+          response.status === 403 ? "aiParse.notMember"
+          : response.status === 429 ? (limitCode === "daily_limit" ? "aiParse.dailyLimit" : "aiParse.rateLimited")
+          : response.status === 400 ? "aiParse.noAmount"
+          : "aiParse.unavailable"
+        setNotice({ title: t("aiParse.title"), message: t(reason) })
       }
-    } catch (error) {
-      console.error("Failed to parse message:", error);
-      setNotice({
-        title: "Voice Parse Failed",
-        message: "We couldn’t turn that into an expense suggestion right now. You can try again or type it manually.",
-      })
+    } catch {
+      setNotice({ title: t("aiParse.networkTitle"), message: t("aiParse.network") })
     } finally {
       setIsParsing(false);
     }
-  }, [applyParsedSuggestion, groupId, message])
+  }, [applyParsedSuggestion, groupId, message, t])
 
   useEffect(() => {
     return () => {
@@ -833,7 +850,9 @@ export default function GroupDetailPage() {
         setShowMemberModal(false)
         invalidateGroup()
       } else {
-        setMemberError(data.message || "Failed to add member")
+        // The server only words the error in the plural when several addresses were sent, so name the failing ones then.
+        const failedEmails = emails.length > 1 && Array.isArray(data.emails) && data.emails.length > 0 ?`: ${data.emails.join(", ")}` : ""
+        setMemberError((data.message || "Failed to add member") + failedEmails)
       }
     } catch (err) {
       setMemberError("An error occurred")
@@ -960,6 +979,9 @@ export default function GroupDetailPage() {
   }
 
   const openExpenseModal = (expense?: any) => {
+    // A non-payer's solo view holds only their own split, so editing it would rebuild the payment without the others.
+    // youActAsPayer also covers a guest you created; cached entries from before it existed lack it.
+    if (expense && isSoloGroup && !(expense.youActAsPayer ?? expense.paidById === (session?.user as { id?: string } | undefined)?.id)) return
     if (expense) {
       setAmount(expense.amount.toString())
       setDescription(expense.description)
@@ -1476,13 +1498,15 @@ export default function GroupDetailPage() {
                     {/* Actions + date */}
                     <div className="flex flex-col items-end gap-1 shrink-0">
                       <div className="flex items-center gap-0.5">
-                        <button
-                          aria-label="Edit expense"
-                          onClick={(e) => { e.stopPropagation(); openExpenseModal(item) }}
-                          className="w-7 h-7 rounded-lg text-slate-400 hover:text-primary hover:bg-primary/10 flex items-center justify-center transition-colors"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
+                        {(!isSoloGroup || (item.youActAsPayer ?? userPaid)) && (
+                          <button
+                            aria-label="Edit expense"
+                            onClick={(e) => { e.stopPropagation(); openExpenseModal(item) }}
+                            className="w-7 h-7 rounded-lg text-slate-400 hover:text-primary hover:bg-primary/10 flex items-center justify-center transition-colors"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           aria-label="Delete expense"
                           onClick={(e) => { e.stopPropagation(); handleDeleteExpense(item.id) }}
@@ -1552,6 +1576,7 @@ export default function GroupDetailPage() {
             <Input
               value={message}
               onChange={(e) => setMessage(e.target.value)}
+              maxLength={MAX_PARSE_MESSAGE_LENGTH}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleSendMessage();
               }}
@@ -1817,7 +1842,7 @@ export default function GroupDetailPage() {
       </Modal>
 
       {/* Add Expense Modal */}
-      <Modal isOpen={showExpenseModal} onClose={() => setShowExpenseModal(false)} title="Add Expense">
+      <Modal isOpen={showExpenseModal} onClose={() => { setShowExpenseModal(false); setEditingExpenseId(null) }} title="Add Expense">
          <div className="space-y-8">
             <div className="text-center py-4 bg-slate-50 rounded-3xl border border-slate-100">
                <p className="text-slate-400 text-[10px] font-black uppercase tracking-widest mb-1.5 opacity-60">Total Amount</p>
