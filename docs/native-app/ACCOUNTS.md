@@ -16,7 +16,7 @@ Start a chat with: *"Read `docs/native-app/ACCOUNTS.md` and set up the remaining
 
 | Account | Details | Used for |
 |---|---|---|
-| **Google Cloud project "Split-Karo"** | Number `701058166095`, ID `split-karo-491319`. You can open it with your Google account. The git history suggests Anurag set up Google login (`441d9db`); **check who the Owner is** (step 2.1). | Google sign-in, web and app |
+| **Google Cloud project "Split-Karo"** | Number `701058166095`, ID `split-karo-491319`. You can open it with your Google account. The git history suggests Anurag set up Google login (`441d9db`); Owner access confirmed 2026-10-18 (step 2.1 done; the project's owner is the user). | Google sign-in, web and app |
 | OAuth web client "Split-Karo" | `701058166095-pv52…` = `GOOGLE_CLIENT_ID` | Website login, and the audience of every app token |
 | OAuth Android client "SplitKaro Android" | package `com.splitkaro.app`, SHA-1 `9D:05:27:7C:08:F4:AD:3E:89:EA:2F:EA:92:DB:53:26:6A:30:FB:23` (the private debug key on this PC, `%USERPROFILE%\.android\splitkaro-debug.keystore`) | Local `npx expo run:android` builds |
 | OAuth Android client "SplitKaro Android (EAS)" | package `com.splitkaro.app`, SHA-1 `DE:0E:AA:84:21:BB:7D:28:62:29:C6:2C:96:5F:18:D9:2C:E6:2A:54` | EAS cloud builds |
@@ -53,7 +53,7 @@ later phases use them.
   Brand verification is only needed for the app name and logo to show on Google's sign-in
   sheet; it can wait for the privacy policy (Phase 11).
 
-### 2.2 Google Play Console (USD 25 one-time; verification takes days) — start early
+### 2.2 Google Play Console (USD 25 one-time) — DEFERRED (2026-10-18: staying on free tier for now; revisit before Phase 11)
 
 - https://play.google.com/console/signup. First choose **Personal or Organization**: an
   Organization needs a **D-U-N-S number** (free, can take 1–2 weeks). Identity verification
@@ -65,7 +65,7 @@ later phases use them.
   SHA-1**. Register it as a 3rd Android OAuth client in Split-Karo. Then create a **service
   account** with Play API access, so `eas submit` can upload builds.
 
-### 2.3 Apple Developer Program (USD 99 per year; approval 1–2 days, longer for organizations)
+### 2.3 Apple Developer Program (USD 99 per year) — DEFERRED (2026-10-18: free tier; see section 4 for free testing)
 
 Needed for any iOS build, TestFlight, the App Store and **Sign in with Apple**.
 - https://developer.apple.com/programs/enroll. Again **Individual or Organization**; an
@@ -107,3 +107,19 @@ Needed for any iOS build, TestFlight, the App Store and **Sign in with Apple**.
 5. 2.5 Crash reporting: decide during Phase 11 prep.
 
 After each account, update section 1 of this file, with IDs and fingerprints only, never secrets.
+
+---
+
+## 4. Free-tier testing (decided 2026-10-18: no paid store accounts yet)
+
+- **Android:** `eas build --profile preview --platform android` makes an APK. Install it directly on a phone from the EAS link. No Play Console needed. Google sign-in works because the EAS SHA-1 is already registered.
+- **iOS, free options:** (a) the web app as a PWA via Safari > Share > Add to Home Screen; (b) an iOS Simulator build (`ios.simulator: true` in eas.json) which needs no Apple account but a Mac to run it; (c) a Mac with Xcode and a free Apple ID can sideload to your own iPhone (certificate expires every 7 days).
+- **Not possible for free:** installing a build on a real iPhone via EAS, TestFlight, Sign in with Apple, iOS push. All need the $99 Apple Developer Program.
+- Expo Go will not work: the app uses a custom dev client and native Google sign-in.
+
+## 5. Decisions (2026-10-18)
+
+- Publisher: **Individual** for both Apple and Play (no D-U-N-S needed). Play personal accounts need a closed test with 12+ testers for 14 days before production.
+- The user has a **Mac**, so the free iOS routes in section 4 (Simulator build, Xcode with a free Apple ID) work now.
+- Enroll in Apple Developer at the start of Phase 6, or a week before iPhone/TestFlight/push testing. Play Console before Phase 11, and start the 14-day tester window early.
+- Other accounts still needed: Firebase (2.4, free, before Phase 9), crash reporting (2.5, free), support email and privacy policy URL (2.6, before store submission). Grok (xAI) is optional for the web AI fallback.
