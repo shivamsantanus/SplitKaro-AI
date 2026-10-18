@@ -12,7 +12,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 0 | Backend token auth for mobile | ✅ Done (2026-10-16) |
 | 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
 | 2 | Google sign-in, Android (iOS + Sign in with Apple deferred) | ✅ Done (2026-10-17): code and backend tests; the real-account check moved to 2A |
-| 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | 🟡 In progress: Google client + real sign-in done; error states, Playground token, EAS left |
+| 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ✅ Done (2026-10-18) |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ⬜ |
 | 4 | Backend hardening II: correctness & validation | ⬜ |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
@@ -324,10 +324,20 @@ node scripts/e2e-google-auth.mjs                  # 46 checks; 47 with GOOGLE_MO
   - Sign out: `/logout` 204 and the credential state cleared. Signing in again gave 200, with one session row left.
 - ⚠️ **Opening the dev build from the launcher icon crashes on this phone.** The crash is `IllegalArgumentException: Activity client record must not be null`, in framework code only. Cause: expo-dev-launcher's `DevLauncherController` (in `src/debug`, so dev builds only) restarts MainActivity with `CLEAR_TASK` right after launch, and Android 12/MIUI trips over it. The Android 16 emulator didn't crash. Workarounds while testing: reopen from Recents, or `adb shell am start -a android.intent.action.VIEW -d "exp+splitkaro-ai://?__expo_url=http%3A%2F%2Flocalhost%3A8081"`. **Phase 11:** confirm a release build opens from the icon on this phone.
 - Note: `expo run:android --device <serial>` builds only that device's ABI. The emulator APK (x86_64) won't install on the phone (`INSTALL_FAILED_NO_MATCHING_ABIS`), so rebuild per device type. On MIUI the install can drop the USB connection mid-way; `adb install -r` the APK again.
-- **Remaining for 2A:**
-  - Step 2's error states with a real account: server stopped, the mock in outage mode (503), and an unregistered key.
-  - Step 3: a wrong-audience token from the Playground.
-  - Step 4: Expo/EAS.
+- ✅ **Step 2 error states with the real account** (2026-10-17):
+  - Server stopped: "Can't reach the server at http://localhost:3100…".
+  - JWKS mock serving `{"outage":true}`: server 503, then "Google sign-in is temporarily unavailable…".
+  - **Unregistered signing key** (the same APK re-signed with a throwaway key via `apksigner`): on Android 12 this is **`ERR_ACCOUNT_REAUTH_FAILED`** ("16: Account reauth failed", not `ERR_DEVELOPER_CONFIG`). The dev hint pointed at the SHA-1, and no request reached the server.
+- ✅ **Step 3, wrong-audience real token.** An OAuth Playground `id_token` for the same verified email (aud `407408718192.apps.googleusercontent.com`) got 401 `Invalid Google sign-in token`, and no user row was created or changed. Uninstalling the app leaves its server session until it expires (expected; noted in Phase 1).
+- ✅ **Step 4, Expo/EAS** (2026-10-18):
+  - The Expo CLI is logged in as `luckythesinner`. The project **`splitkaro-ai`** is owned by **`luckythesinners-team`** (the user's choice) with projectId `ef9d6f71-9fcb-4d0f-a50f-2dadeeb35551`; `app.json` has `owner` and `extra.eas.projectId`.
+  - `mobile/package-lock.json` is now tracked (a `!mobile/package-lock.json` exception in the root `.gitignore`; `expense-ai/package-lock.json` was already tracked).
+  - **eas-cli on Windows ignores nested `.gitignore` files**: it compares backslash paths against forward-slash prefixes. A build from this PC would have uploaded `mobile/.env.local`, `expense-ai/certificates/localhost-key.pem`, generated `android/` and the web app. A root **`.easignore`** (which replaces all `.gitignore`s for EAS) now uploads only `mobile/` sources: 1.5 MB, checked with `eas build:inspect --stage archive` and against eas-cli's own `Ignore` class with Windows paths. Re-check after editing it.
+  - The first `eas build -p android --profile development` created the EAS keystore, then hit a transient 503; the retry built in about 20 min. The APK is universal (arm64, armv7, x86, x86_64). **EAS keystore SHA-1 `DE:0E:AA:84:21:BB:7D:28:62:29:C6:2C:96:5F:18:D9:2C:E6:2A:54`**, registered as "SplitKaro Android (EAS)" in Split-Karo. `eas credentials` is interactive-only, so the SHA-1 was read from the APK with `apksigner verify --print-certs`.
+  - MIUI kept cancelling `adb install` for the 270 MB APK (`INSTALL_FAILED_USER_RESTRICTED`), so it was `adb push`ed to `/sdcard/Download` and installed from File Manager.
+  - Real Google sign-in from the EAS build returned 200 and landed on the same user id; `/api/me` 200; no crashes.
+- Split-Karo now has three OAuth clients: the web client `701058166095-pv52…`, "SplitKaro Android" (this PC's debug key) and "SplitKaro Android (EAS)".
+- **Phase 2A is done.** Still open for later: the Apple Developer account (with the iOS decision), the Play Console and the Play App Signing SHA-1 (Phase 11), and a release build opened from the icon on MIUI (Phase 11).
 
 **How to run it:** take one account at a time.
 - First ask whether the account exists.

@@ -218,10 +218,17 @@ the SHA-1 from step 1. Don't add Android client IDs to the server's
 **3.** Set `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` (section 2), add a Google account to the
 emulator (Settings > Passwords & accounts), and run the server without the key-set mock.
 
-**EAS builds** (Phase 2A): `eas.json` has a `development` profile. An EAS build is signed with
-the EAS keystore (`npx eas-cli@latest credentials -p android` shows its SHA-1), and
-gitignored `.env.local` is not uploaded, so values needed at build time go in EAS
-environment variables.
+**EAS builds.** The project is `splitkaro-ai`, owned by the Expo team `luckythesinners-team`.
+`eas.json` has a `development` profile:
+
+```bash
+npx eas-cli@latest build -p android --profile development
+```
+
+- EAS builds are signed with the EAS keystore (SHA-1 `DE:0E:AA:84:…:2A:54`), registered as a second Android client.
+- EAS uploads from the repository root, filtered **only** by the root `.easignore`, which uploads just `mobile/` sources. eas-cli on Windows ignores nested `.gitignore` files, so never delete `.easignore`. After editing it, check the upload with `npx eas-cli@latest build:inspect -p android --profile development --stage archive --output <empty dir>`.
+- `.env.local` is never uploaded. A development build loads its JS from Metro on your PC, so it needs no EAS environment variables. Preview and production builds will need `EXPO_PUBLIC_*` values as EAS environment variables.
+- MIUI may cancel `adb install` of the large APK. Instead, `adb push` it to `/sdcard/Download` and install it from File Manager.
 
 ## 7. Dev diagnostics
 
