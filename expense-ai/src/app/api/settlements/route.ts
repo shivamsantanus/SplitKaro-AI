@@ -2,11 +2,13 @@ import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { groupSettlementService } from "@/lib/group-settlement-service";
-import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
-import { invalidateGroupCaches, invalidateUserCaches } from "@/lib/cache-invalidation";
+import { publishUserEvent } from "@/lib/realtime";
+import { invalidateUserCaches, notifyGroupChanged } from "@/lib/cache-invalidation";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { validateSoloSettlement } from "@/lib/solo-participants";
-import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { beginIdempotent } from "@/lib/idempotency";
+import { parseMoney } from "@/lib/validation";
 
 export async function POST(req: Request) {
   try {
@@ -21,17 +23,6 @@ export async function POST(req: Request) {
 
     const { amount, groupId, payerId, receiverId } = body;
 
-    if (!amount || !payerId || !receiverId) {
-      return NextResponse.json(
-        { message: "Missing required fields" },
-        { status: 400 }
-      );
-    }
-
-    if (typeof payerId !== "string" || typeof receiverId !== "string") {
-      return NextResponse.json({ message: "Payer and receiver are required" }, { status: 400 });
-    }
-
     if (groupId !== undefined && groupId !== null && typeof groupId !== "string") {
       return invalidBody();
     }
@@ -45,69 +36,88 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    // If the client sent its own session ID as payerId, replace it with the
-    // server-verified user.id (found by email). This prevents JWT-token vs
-    // database-ID mismatches from breaking the group membership check.
-    const sessionUserId = session.user.id
-    const resolvedPayerId = (payerId === sessionUserId || payerId === user.id)
-      ? user.id
-      : payerId
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
 
     if (groupId) {
-      const settlement = await groupSettlementService.create({
-        groupId,
-        requesterId: user.id,
-        actorName: user.name,
-        amount,
-        payerId: resolvedPayerId,
-        receiverId,
-      });
+      let settlement;
+      try {
+        settlement = await groupSettlementService.create({
+          groupId,
+          requesterId: user.id,
+          actorName: user.name,
+          amount,
+          payerId,
+          receiverId,
+          sessionUserId: session.user.id,
+        });
+      } catch (error) {
+        if (idem.kind === "claimed") await idem.release();
+        throw error;
+      }
 
-      await invalidateGroupCaches(groupId);
-      await publishGroupEvent(groupId, "SETTLEMENT_ADDED");
+      if (idem.kind === "claimed") await idem.complete(201, settlement);
+      // A former member on either side has no member row, so their caches are cleared explicitly.
+      await notifyGroupChanged(groupId, "SETTLEMENT_ADDED", {
+        departedUserIds: [settlement.payerId, settlement.receiverId],
+      });
       return NextResponse.json(settlement, { status: 201 });
     }
 
-    const settlementAmount = await validateSoloSettlement({
-      callerId: user.id,
-      payerId: resolvedPayerId,
-      receiverId,
-      amount,
-    });
+    // The JWT's user id and the DB id can differ for the same person; "I paid" maps to the DB id.
+    const resolvedPayerId = payerId === session.user.id || payerId === user.id ? user.id : payerId;
 
-    // Create settlement and log activity
-    const settlement = await prisma.$transaction(async (tx) => {
-      const newSettlement = await tx.settlement.create({
-        data: {
-          amount: settlementAmount,
-          groupId: null,
-          payerId: resolvedPayerId,
-          receiverId,
-        },
-        include: {
-          payer: { select: { id: true, name: true } },
-          receiver: { select: { id: true, name: true } },
-        }
+    let settlement;
+    try {
+      const soloAmount = parseMoney(amount);
+      if (typeof resolvedPayerId !== "string" || typeof receiverId !== "string") {
+        throw new RequestError("Payer and receiver are required");
+      }
+      const soloPayerId = resolvedPayerId;
+      const soloReceiverId = receiverId;
+      const settlementAmount = await validateSoloSettlement({
+        callerId: user.id,
+        payerId: soloPayerId,
+        receiverId: soloReceiverId,
+        amount: soloAmount,
       });
 
-      await tx.activity.create({
-        data: {
-          type: "SETTLEMENT_ADDED",
-          message: `${displayName(newSettlement.payer)} paid ₹${settlementAmount} to ${displayName(newSettlement.receiver)}`,
-          groupId: null,
-          userId: user.id,
-          metadata: { amount: settlementAmount, payerId: resolvedPayerId, receiverId }
-        }
+      settlement = await prisma.$transaction(async (tx) => {
+        const newSettlement = await tx.settlement.create({
+          data: {
+            amount: settlementAmount,
+            groupId: null,
+            payerId: soloPayerId,
+            receiverId: soloReceiverId,
+          },
+          include: {
+            payer: { select: { id: true, name: true } },
+            receiver: { select: { id: true, name: true } },
+          }
+        });
+
+        await tx.activity.create({
+          data: {
+            type: "SETTLEMENT_ADDED",
+            message: `${displayName(newSettlement.payer)} paid ₹${settlementAmount} to ${displayName(newSettlement.receiver)}`,
+            groupId: null,
+            userId: user.id,
+            metadata: { amount: settlementAmount, payerId: soloPayerId, receiverId: soloReceiverId }
+          }
+        });
+
+        return newSettlement;
       });
+    } catch (error) {
+      if (idem.kind === "claimed") await idem.release();
+      throw error;
+    }
 
-      return newSettlement;
-    });
-
+    if (idem.kind === "claimed") await idem.complete(201, settlement);
+    await Promise.all([invalidateUserCaches(settlement.payerId), invalidateUserCaches(settlement.receiverId)]);
     await Promise.all([
-      publishUserEvent(resolvedPayerId, "SETTLEMENT_ADDED"),
-      publishUserEvent(receiverId, "SETTLEMENT_ADDED"),
-      invalidateUserCaches(resolvedPayerId),
-      invalidateUserCaches(receiverId),
+      publishUserEvent(settlement.payerId, "SETTLEMENT_ADDED"),
+      publishUserEvent(settlement.receiverId, "SETTLEMENT_ADDED"),
     ]);
 
     return NextResponse.json(settlement, { status: 201 });

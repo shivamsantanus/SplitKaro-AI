@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import { groupSettlementService } from "@/lib/group-settlement-service";
-import { publishGroupEvent } from "@/lib/realtime";
+import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { beginIdempotent } from "@/lib/idempotency";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
@@ -59,16 +60,30 @@ export async function POST(
     const { groupId } = await params;
     const { amount, payerId, receiverId } = body;
 
-    const settlement = await groupSettlementService.create({
-      groupId,
-      requesterId: user.id,
-      actorName: user.name,
-      amount,
-      payerId,
-      receiverId,
-    });
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
 
-    await publishGroupEvent(groupId, "SETTLEMENT_ADDED");
+    let settlement;
+    try {
+      settlement = await groupSettlementService.create({
+        groupId,
+        requesterId: user.id,
+        actorName: user.name,
+        amount,
+        payerId,
+        receiverId,
+        sessionUserId: session.user.id,
+      });
+    } catch (error) {
+      if (idem.kind === "claimed") await idem.release();
+      throw error;
+    }
+
+    if (idem.kind === "claimed") await idem.complete(201, settlement);
+    // A former member on either side has no member row, so their caches are cleared explicitly.
+    await notifyGroupChanged(groupId, "SETTLEMENT_ADDED", {
+      departedUserIds: [settlement.payerId, settlement.receiverId],
+    });
 
     return NextResponse.json(settlement, { status: 201 });
   } catch (error) {

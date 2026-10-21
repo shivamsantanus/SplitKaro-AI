@@ -4,6 +4,7 @@ import { parseMonthYearParams, personalTransactionService } from "@/lib/personal
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { invalidatePersonalCaches } from "@/lib/cache-invalidation";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { beginIdempotent } from "@/lib/idempotency";
 import { TransactionType } from "@/generated/prisma";
 
 function parseType(value: unknown): TransactionType | null {
@@ -64,17 +65,26 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    const transaction = await personalTransactionService.create({
-      ownerId: user.id,
-      amount: body.amount,
-      description: body.description,
-      category: body.category,
-      type: parseType(body.type),
-      transactionDate: body.transactionDate,
-    });
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
 
-    const d = transaction.transactionDate;
-    await invalidatePersonalCaches(user.id, d.getFullYear(), d.getMonth() + 1);
+    let transaction;
+    try {
+      transaction = await personalTransactionService.create({
+        ownerId: user.id,
+        amount: body.amount,
+        description: body.description,
+        category: body.category,
+        type: body.type,
+        transactionDate: body.transactionDate,
+      });
+    } catch (error) {
+      if (idem.kind === "claimed") await idem.release();
+      throw error;
+    }
+
+    if (idem.kind === "claimed") await idem.complete(201, transaction);
+    await invalidatePersonalCaches(user.id);
 
     return NextResponse.json(transaction, { status: 201 });
   } catch (error) {

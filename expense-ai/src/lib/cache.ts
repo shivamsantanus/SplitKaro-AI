@@ -1,46 +1,51 @@
-import { ensureRedis } from "./redis";
+import { redisFailOpen } from "@/lib/redis";
+
+// Longer than any cache TTL (insights: 3 h), so an expired counter can never revive a live entry.
+const GENERATION_TTL_SECONDS = 30 * 86400;
 
 export async function getCache<T>(key: string): Promise<T | null> {
+  const value = await redisFailOpen((redis) => redis.get(key), null);
+  if (!value) return null;
   try {
-    const redis = await ensureRedis();
-    const value = await redis.get(key);
-    if (!value) return null;
     return JSON.parse(value) as T;
   } catch {
     return null;
   }
 }
 
-export async function setCache(
-  key: string,
-  value: unknown,
-  ttlSeconds: number
-): Promise<void> {
+export async function setCache(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+  let payload: string;
   try {
-    const redis = await ensureRedis();
-    await redis.set(key, JSON.stringify(value), { EX: ttlSeconds });
+    payload = JSON.stringify(value);
   } catch {
-    // fail-open — cache write failures don't break the request
+    return;
   }
+  await redisFailOpen(async (redis) => {
+    await redis.set(key, payload, { expiration: { type: "EX", value: ttlSeconds } });
+  }, undefined);
 }
 
-export async function deleteCache(key: string): Promise<void> {
-  try {
-    const redis = await ensureRedis();
-    await redis.del(key);
-  } catch {
-    // ignore
-  }
+export async function deleteCache(keys: string | string[]): Promise<void> {
+  const list = typeof keys === "string" ? [keys] : keys;
+  if (list.length === 0) return;
+  await redisFailOpen(async (redis) => {
+    await redis.del(list);
+  }, undefined);
 }
 
-export async function deleteCachePattern(pattern: string): Promise<void> {
-  try {
-    const redis = await ensureRedis();
-    const keys = await redis.keys(pattern);
-    if (keys.length > 0) {
-      await redis.del(keys);
+export async function bumpCacheGeneration(keys: string | string[]): Promise<void> {
+  const list = typeof keys === "string" ? [keys] : keys;
+  if (list.length === 0) return;
+  await redisFailOpen(async (redis) => {
+    const multi = redis.multi();
+    for (const key of list) {
+      multi.incr(key).expire(key, GENERATION_TTL_SECONDS);
     }
-  } catch {
-    // ignore
-  }
+    await multi.exec();
+  }, undefined);
+}
+
+// "0" when the counter was never bumped; null when Redis can't be read, meaning "skip the cache".
+export async function getCacheGeneration(key: string): Promise<string | null> {
+  return redisFailOpen(async (redis) => (await redis.get(key)) ?? "0", null);
 }

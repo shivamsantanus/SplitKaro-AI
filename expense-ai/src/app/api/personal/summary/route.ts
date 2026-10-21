@@ -2,9 +2,14 @@ import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import { getExpenseCategoryLabel } from "@/lib/expense-categories";
 import { getIncomeCategoryLabel } from "@/lib/income-categories";
-import { parseMonthYearParams, personalTransactionService } from "@/lib/personal-transaction-service";
+import {
+  parseMonthYearParams,
+  personalTransactionService,
+  resolveSummaryPeriod,
+} from "@/lib/personal-transaction-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
-import { getCache, setCache } from "@/lib/cache";
+import { getCache, getCacheGeneration, setCache } from "@/lib/cache";
+import { personalCacheGenerationKey } from "@/lib/cache-invalidation";
 import { errorResponse } from "@/lib/http";
 
 export async function GET(req: Request) {
@@ -24,15 +29,21 @@ export async function GET(req: Request) {
     }
 
     const { searchParams } = new URL(req.url);
-    const { month, year } = parseMonthYearParams(searchParams);
+    const { month, year } = resolveSummaryPeriod(parseMonthYearParams(searchParams));
     // Default on: a group expense you're part of is money you spent.
     const includeGroupExpenses = searchParams.get("includeGroup") !== "false";
 
-    const cacheKey = `personal:summary:${user.id}:${year ?? "all"}:${month ?? "all"}:${
-      includeGroupExpenses ? "g1" : "g0"
-    }`;
-    const cached = await getCache(cacheKey);
-    if (cached) return NextResponse.json(cached);
+    // Read before the DB query, so a mutation that lands meanwhile leaves this result on a dead key.
+    const generation = await getCacheGeneration(personalCacheGenerationKey(user.id));
+    // A failed generation read means Redis is unreliable right now: compute without caching.
+    const cacheKey =
+      generation === null
+        ? null
+        : `personal:summary:${user.id}:${generation}:${year}:${month}:${includeGroupExpenses ? "g1" : "g0"}`;
+    if (cacheKey) {
+      const cached = await getCache(cacheKey);
+      if (cached) return NextResponse.json(cached);
+    }
 
     const summary = await personalTransactionService.getSummary(user.id, {
       month,
@@ -51,7 +62,7 @@ export async function GET(req: Request) {
       expenseByCategory: summary.expenseByCategory.map(withLabel(getExpenseCategoryLabel)),
       incomeByCategory: summary.incomeByCategory.map(withLabel(getIncomeCategoryLabel)),
     };
-    await setCache(cacheKey, result, 120);
+    if (cacheKey) await setCache(cacheKey, result, 120);
     return NextResponse.json(result);
   } catch (error) {
     return errorResponse("Personal summary fetch error", error);

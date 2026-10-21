@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import { personalInsightsService } from "@/lib/personal-insights-service";
-import { parseMonthYearParams } from "@/lib/personal-transaction-service";
+import { parseMonthYearParams, resolveSummaryPeriod } from "@/lib/personal-transaction-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
-import { getCache, setCache } from "@/lib/cache";
+import { getCache, getCacheGeneration, setCache } from "@/lib/cache";
+import { personalCacheGenerationKey } from "@/lib/cache-invalidation";
 import { errorResponse } from "@/lib/http";
 
 export async function GET(req: Request) {
@@ -21,16 +22,21 @@ export async function GET(req: Request) {
     }
 
     const { searchParams } = new URL(req.url);
-    const { month, year } = parseMonthYearParams(searchParams);
+    // No params resolves to the current month, so it shares the explicit current month's entry.
+    const { month, year } = resolveSummaryPeriod(parseMonthYearParams(searchParams));
 
-    const cacheKey = `personal:insights:${user.id}:${year ?? "all"}:${month ?? "all"}`;
-    const cached = await getCache(cacheKey);
-    if (cached) return NextResponse.json(cached);
+    const generation = await getCacheGeneration(personalCacheGenerationKey(user.id));
+    // A failed generation read means Redis is unreliable right now: compute without caching.
+    const cacheKey = generation === null ? null : `personal:insights:${user.id}:${generation}:${year}:${month}`;
+    if (cacheKey) {
+      const cached = await getCache(cacheKey);
+      if (cached) return NextResponse.json(cached);
+    }
 
     const insights = await personalInsightsService.generate(user.id, { month, year });
 
     // Only cache real results — an empty/failed run should retry next load.
-    if (insights.insights.length > 0) {
+    if (cacheKey && insights.insights.length > 0) {
       await setCache(cacheKey, insights, 10800); // 3h — AI output changes slowly
     }
 

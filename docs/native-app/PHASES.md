@@ -15,7 +15,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ✅ Done (2026-10-18) |
 | 2B | Remaining accounts, guided: Google Cloud Owner check, Play Console, Apple Developer, Firebase (FCM), crash reporting. Checklist: `ACCOUNTS.md` | ✅ Done for now (2026-10-18): Owner check done; Play, Apple, Firebase, crash reporting deferred by choice (free tier). Apple at start of Phase 6, Firebase before Phase 9, Play and crash reporting before Phase 11 |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ✅ Done (2026-10-18) on this branch only; the live site gets it when the branch ships. Live-data audit SQL is waiting for the user |
-| 4 | Backend hardening II: correctness & validation | ⬜ |
+| 4 | Backend hardening II: correctness & validation | ✅ Done (2026-10-21) on this branch only, like Phase 3. Live-data audit SQL is waiting for the user |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
 | 6 | Groups (read): dashboard, groups list, group detail | ⬜ |
 | 7 | Money (write): expenses, splits, settle up, individual payments | ⬜ |
@@ -45,15 +45,20 @@ initdb -D <scratch>/pgdata -U postgres --auth=trust -E UTF8
 pg_ctl -D <scratch>/pgdata -o "-p 55432" -l <scratch>/pg.log -w start
 psql -h localhost -p 55432 -U postgres -c "create database splitkaro_test"
 cd expense-ai
-node scripts/dev-redis.mjs                        # separate terminal: in-memory Redis on 127.0.0.1:6399
+node scripts/dev-redis.mjs --chaos                # separate terminal: in-memory Redis on 127.0.0.1:6399 (--chaos enables DEVCTL fault injection)
 export DATABASE_URL=postgresql://postgres@localhost:55432/splitkaro_test
 export DIRECT_URL=$DATABASE_URL REDIS_URL=redis://127.0.0.1:6399 ALLOW_DEV_LOGIN=1 \
-  WHATSAPP_ACCESS_TOKEN=dummy TELEGRAM_BOT_TOKEN=dummy GEMINI_API_KEY=dummy
+  WHATSAPP_ACCESS_TOKEN=dummy TELEGRAM_BOT_TOKEN=dummy GEMINI_API_KEY=dummy \
+  REALTIME_REVALIDATE_MS=3000 WHATSAPP_APP_SECRET=e2e-wa-app-secret E2E_SERVER_LOG=<file next dev writes to>
 npx prisma migrate deploy && node scripts/seed-test-users.mjs
 npx next dev -H 0.0.0.0 -p 3100                   # same shell, so the env overrides .env
 node scripts/e2e-mobile-auth.mjs                  # 45 checks, against http://localhost:3100
-node scripts/e2e-security.mjs                     # Phase 3 security suite (523 checks); set E2E_SERVER_LOG to next dev's stdout file
+node scripts/e2e-security.mjs                     # Phase 3 security suite (532 checks since Phase 4); set E2E_SERVER_LOG to next dev's stdout file
+node scripts/e2e-correctness.mjs                  # Phase 4 correctness suite (every area except resilience)
+node scripts/e2e-correctness.mjs resilience       # Redis chaos checks; needs dev-redis --chaos, disrupts Redis, run alone
 ```
+
+`REALTIME_REVALIDATE_MS` shortens the SSE re-check interval for the realtime checks; the server honours it only outside production with a local DB. `WHATSAPP_APP_SECRET` lets the bots checks sign webhook payloads. Both must be set in the server's shell and the test shell.
 
 Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` expands before `DATABASE_URL` is set, and `prisma migrate deploy` uses `DIRECT_URL`.
 
@@ -90,7 +95,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
   - Expo SDK **58**. Read the versioned docs (`https://docs.expo.dev/versions/v58.0.0/`) before touching any Expo API, rather than relying on memory.
   - Add packages with `npx expo install`.
   - Never hand-edit `ios/` or `android/`.
-- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, both e2e auth scripts passing (45/45 and 72/72 since Phase 3) if backend auth was touched, and `node scripts/e2e-security.mjs` passing if any API route was touched.
+- **Done means:** typecheck + lint clean in every touched project, the phase's acceptance checks run and reported honestly, both e2e auth scripts passing (45/45 and 72/72 since Phase 3) if backend auth was touched, and `node scripts/e2e-security.mjs` plus `node scripts/e2e-correctness.mjs` passing if any API route was touched (`resilience` too if Redis access was touched).
 - **Accounts and consoles** (Google Cloud, Expo, Apple, Play Console): never assume they exist. Build everything that doesn't need them, then set each one up with the user in a guided phase, one account at a time (see Phase 2A).
 - **API reference:** `docs/native-app/API_CONTRACT.md` (endpoint shapes, realtime events, query keys, screens, i18n/theme notes) and `docs/native-app/api-types.ts` (draft TS types). Trust the code over these files if they disagree, and fix the doc.
 
@@ -542,6 +547,130 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - **From Phase 3:** the items under "Left for Phase 4" in the Phase 3 handoff (admin-guard races, the group existence oracle, batch size cap, `transactionDate` range, solo DELETE rules, the Q11 payer fan-out, and the rest).
 
 **Acceptance:** same as Phase 3, plus the web's add/edit/settle flows were checked in the browser against the local DB.
+
+**Decisions (user, 2026-10-18):**
+- **Group delete:** blocked with 409 `GROUP_UNSETTLED` while anyone in the ledger has a balance (members, guests and people who left).
+- **Old routes** `POST /api/groups/:id/expenses` and `/settlements`: fixed in place. They share the main routes' services, validation, locks, cache clears, events and idempotency.
+- **Individual payment DELETE:** payer only, the same rule as edit (a guest payer's owner acts as the payer).
+- **Idempotency keys** on every create POST. If Redis is down, the write is saved without dedup (fail open).
+- **Balances use the whole ledger**, including people who left. An expense that involves someone who left can't be edited or deleted (409 `EXPENSE_HAS_FORMER_MEMBER`).
+- **Turning simplify off** is blocked (409 `FORMER_MEMBER_BALANCES`) while someone who left still has pairwise amounts.
+- **Limits:** amount ≤ ₹10 crore, rounded to paise; descriptions ≤ 200; group and guest names ≤ 100; dates from 2000-01-01 to a year ahead; batch ≤ 100; splits ≤ 500; body ≤ 256 KB. Unknown categories still become OTHER.
+- **Settling with people who left** (2026-10-21): any current member may record a payment to or from someone who left, up to that person's shown balance.
+- **The configurable who-can-edit setting** stays a separate feature (it needs a schema change): any member still edits group expenses among current members.
+
+**Handoff:**
+- **Method:**
+  - A 6-agent read-only audit, with live probes.
+  - A tests-first suite written and run against the **unfixed** code: about 690 of its checks failed, each one a genuine reproduction.
+  - 3 foundation agents, then 5 builders with disjoint files, then an integrator.
+  - A browser check in headless Chrome.
+  - Two adversarial review rounds (150 agents). 22 findings and then 9 survived refutation; all are fixed.
+  - A docs pass.
+- **Test suite:** `expense-ai/scripts/e2e-correctness.mjs` with modules in `scripts/e2e-correctness/`: validation, lifecycle, solo, personal, concurrency, realtime, bots, and resilience.
+  - It reuses `scripts/e2e-security/lib.mjs`, so it has the same safety guards (local DB and local Redis only, fresh tagged data per run).
+  - `resilience` runs only when named, against `dev-redis.mjs --chaos`.
+  - The recipe above has the env vars it needs.
+- **Final results (2026-10-21, fresh DB):** `e2e-correctness.mjs` 1481/1481; `resilience` 140/140; `e2e-security.mjs` 532/532; `e2e-mobile-auth.mjs` 45/45; `e2e-google-auth.mjs` 72/72; browser checks in headless Chrome 36/36 (add, edit, invalid input, settle, delete refused then allowed, payer-only Delete, double submit), 14/14 (settling with someone who left) and 19/19 (payment retry after a lost response or a reload, realtime reconnect). The browser scripts live in the session scratchpad, not the repo. Backend `tsc` is clean; eslint reports no new problems in any changed file versus HEAD.
+- **Backend changes** (`expense-ai/`; no schema change, no migration):
+  - **New `src/lib/validation.ts`:** `parseMoney`, `parseSplits`, `equalSplits`, `cleanText`, `parseTransactionDate`, `parseCategory`, `parseTransactionType`, `parseOptionalBoolean`, `readBoundedArray` and `LIMITS`. Every create and update route uses it.
+    - Splits are reconciled so they sum exactly to the amount.
+    - Leftover paise go to the payer.
+    - A PUT keeps the stored category when `category` is omitted.
+    - Unchanged legacy values (an old long description, a double-spaced group name, an old date) pass through untouched on PUT.
+  - **New `src/lib/group-ledger.ts`:**
+    - Row locks `lockGroupForUpdate`/`lockGroupForShare`, using parameterized `FOR UPDATE`/`FOR SHARE` with `SET LOCAL lock_timeout = '5s'`; a timeout gives 503 busy with `Retry-After`. Membership and settings changes take the exclusive lock; ledger writes take the shared one.
+    - The full-ledger loader and the exit, delete and simplify-off guards.
+  - **`debts.ts` works in integer paise**, so nets always sum to zero. A balance counts if it is at least ₹0.01: every blocking balance is shown and can be settled, and "settled" means exactly zero. Legacy half-paisa rows (12.125) round the same way on both sides.
+  - **Group detail and list** now show rows for people who left, with `isFormerMember: true`.
+  - **Exit rule:** with simplify on, the leaver's net must be zero; with it off, every pairwise amount must be zero. A refusal is still 400 with the same message, now with `code: "MEMBER_UNSETTLED"`.
+  - **Group delete:**
+    - runs in one locked transaction;
+    - detaches guests that rows outside the group still reference;
+    - deletes the group's expenses and settlements explicitly (the RESTRICT foreign keys made the cascade order fragile);
+    - publishes the new `GROUP_DELETED` event.
+  - **Non-members get 404 `Group not found`** on group PUT/DELETE, expense and settlement create, add member and add guest, whether or not the group exists. Group GET detail and parse stay 403.
+  - **Race-proof guards:** the last-admin and last-member guards, role change, leave and remove re-read state under the lock and use `deleteMany`/`updateMany` counts. Concurrent requests give one 200 and one 404, never a 500.
+  - **Expense PUT/DELETE** lock the expense row before reading it. The `EXPENSE_DELETED` activity is written in the same transaction (exactly one row on a race), and a PUT racing a DELETE gives 404.
+  - **Settlements:** both routes share one service. Settling with people who left follows the rules in "Decisions"; capped races re-run under the exclusive lock.
+  - **Redis (`src/lib/redis.ts`):**
+    - `withRedis`/`redisFailOpen` bound every operation to 500 ms, with time spent while the server process itself is stalled not counted.
+    - A 5 s breaker, no offline queue, and a client destroyed on timeout so a late command can't land.
+    - Publishing and cache clears never fail a committed write.
+    - Cached GETs and `/api/events` don't hang.
+    - There are no `KEYS` calls left.
+  - **New `src/lib/idempotency.ts`:** `Idempotency-Key` on all 10 create POSTs.
+    - A replay returns the stored response with `Idempotent-Replayed: true`.
+    - A request still in flight gets 409 `IDEMPOTENCY_IN_PROGRESS`; a reused key with a different body gets 422 `IDEMPOTENCY_KEY_REUSED`.
+    - Responses are kept 24 h. If Redis is down the request fails open.
+  - **Caches:**
+    - Personal summary and insights keys carry a per-user generation counter (`personal:gen:<uid>`), bumped by personal and group mutations, so insights are cleared by group changes too.
+    - Personal DELETE always clears caches.
+    - Batch is atomic and capped at 100.
+  - **Individual payments:**
+    - Fan-out reaches the caller, the payer, and old and new participants (Q11).
+    - Solo balances are summed in integer paise.
+    - Activities are filtered by participant in the DB (a Prisma JSON path on `metadata.participantIds`, so there is no 50-row platform window). `participantIds` never appears in responses.
+  - **SSE:**
+    - Re-checks every 60 s: token expiry, the user, the `MobileSession` row (via a new additive `sid` claim in mobile access tokens), and memberships. On failure it sends `event: reauth` and closes.
+    - Redis or DB trouble gives 200 with a reconnect-later frame instead of 500.
+  - **Bots:**
+    - They share the 20/min and 300/day AI budget, plus a 20/min per-chat limit.
+    - Input is capped at 1000 characters.
+    - Drafts are claimed atomically and restored if a save fails; redelivered updates are deduped.
+    - Personal saves are atomic, and group saves go through the locked service.
+    - All HTML is escaped, and dates are in IST.
+    - `/cancel` and `/unlink` clear every draft.
+  - **`http.ts`:** `RequestError` carries an optional `code`. The P2025 → 404 and P2028/P2024/P2034/lock-timeout → 503 backstops are added, plus the 256 KB body guard.
+  - **`scripts/dev-redis.mjs`:** `--chaos` adds `DEVCTL HANG|DOWN|ERROR|RESET`, and `--port` sets the port.
+  - **Live-data audit:** `scripts/live-audit-phase4.sql`, a READ ONLY transaction that outputs ids and counts only. It sizes:
+    - bad or duplicate splits;
+    - off-paise rows;
+    - amounts, lengths and dates outside the new limits;
+    - guests used outside their group;
+    - groups with no real admin;
+    - balances of people who left;
+    - ownerless guest-paid payments;
+    - old activity rows without participants.
+
+    It was verified on crafted rows.
+- **Web changes:**
+  - The server's `{ message }` is shown for failed add/edit/settle/update/delete/leave/remove; localized strings cover the new 409s.
+  - A double submit can't create two rows: `useSubmitGuard` keeps one `Idempotency-Key` per logical submission (per row in the guest panel) plus a synchronous guard. A UPI payment confirmation stores its key with the pending payment, so a retry after a reload reuses it.
+  - Delete on individual payments is payer only.
+  - Rows for people who left get a "(left)" marker, a Settle button prefilled with the allowed amount, and a note.
+  - Balance filters use ₹0.005, matching the server.
+  - `maxLength` and date min/max are set on inputs.
+  - On `GROUP_DELETED`, the app navigates away from the deleted group.
+  - The realtime hook catches up on every connect and recreates a closed EventSource with capped backoff.
+  - New keys are in en, hi and or.
+- **Docs:** `API_CONTRACT.md` (new §1.9 validation, §1.10 idempotency, §1.11 balances; §2, §3 and §7 updated) and `api-types.ts` were rewritten against the code. §8: Q5–Q8 and Q10–Q13 are resolved, and new open questions Q28–Q33 are added.
+- **Changed Phase 3 checks:**
+  - In `errors.mjs`, an expense POST to an unknown group now expects 403 or 404.
+  - In `permissions.mjs`, a non-member adding to an archived group now expects 404 `Group not found`.
+  - Both follow from the 404 oracle fix.
+- **Not verified:**
+  - **iOS and the mobile app:** no app code changed in this phase.
+  - **The Gemini path**, because tests use a dummy key.
+  - **Real Telegram/WhatsApp delivery**, because outbound calls use dummy tokens. Webhooks were driven locally and reply text was checked only in code.
+  - **Prisma pool exhaustion under the 5 s lock limit**; only the timeout itself was tested.
+  - **Vercel's `after()`** for idempotency follow-ups; it was exercised only under `next dev`.
+- **Open for the user:**
+  - Run `scripts/live-audit-phase4.sql` (and the still-pending `live-audit-phase3.sql`) in the Supabase SQL editor. They show how much live data the new rules touch: legacy rows the web can only resend unchanged, groups with balances of people who left, and so on.
+  - Decide the new open questions in `API_CONTRACT.md` §8 (Q28–Q33).
+- **Leftovers / notes:**
+  - Idempotency isn't exactly-once: a crash between the DB commit and storing the response leaves a 120 s window. True exactly-once needs a unique column (a schema change).
+  - Fail-open cache clears during a Redis outage can leave caches stale for up to their TTL (120–300 s, 3 h for insights).
+  - The 5 s lock limit applies to each wait, not to the request: a writer queued behind another waiter can wait about 5 s per place in the queue before its 503 (Postgres hands the queue on when the waiter ahead times out).
+  - The activity filter has no index (a GIN index or participant table needs a migration, Q32).
+  - Old solo EDITED/DELETED activity rows without participants stay visible to their actor only.
+  - Guest-paid solo payments with no owner can't be edited or deleted (Q30).
+  - Hardcoded English strings in `PaymentConfirmModal` predate this phase (Phase 5 i18n).
+  - **The mobile app (Phases 7–8) should:**
+    - send an `Idempotency-Key` per logical create and reuse it on retry;
+    - map the new codes;
+    - treat a 404 after a retried DELETE as success;
+    - handle `reauth` by refreshing tokens and reconnecting.
 
 ---
 

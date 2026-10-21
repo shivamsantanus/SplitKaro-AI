@@ -153,10 +153,29 @@ export default async function run() {
   check("expenses POST solo paidById:{} -> 400 clean", clean400(r), show(r));
   r = await post("/api/expenses", { amount: 100, description: "x", category: 7, splits: [{ userId: a.id, amount: 100 }] });
   check("expenses POST solo category:7 -> clean, not 500", r.status < 500 && clean(r), show(r));
+  // Phase 4: a missing group and one the caller isn't in get the same 404, so ids can't be probed (was 403 in Phase 3).
   r = await post("/api/expenses", { amount: 100, description: "x", groupId: "not-a-uuid" });
-  check("regression: expenses POST non-uuid groupId -> 403 clean", r.status === 403 && clean(r), show(r));
+  check("regression: expenses POST non-uuid groupId -> 404 'Group not found' clean", r.status === 404 && r.json?.message === "Group not found" && clean(r), show(r));
   r = await post("/api/expenses", { amount: 100, description: "x", groupId: "00000000-0000-4000-8000-00000000dead" });
-  check("regression: expenses POST unknown groupId -> 403 clean", r.status === 403 && clean(r), show(r));
+  check("regression: expenses POST unknown groupId -> 404 'Group not found' clean", r.status === 404 && r.json?.message === "Group not found" && clean(r), show(r));
+
+  const outsider = await makeUser("err-outsider");
+  const MISSING_GROUP = "00000000-0000-4000-8000-00000000beef";
+  const asOutsider = (path, body) => call(path, { method: "POST", bearer: outsider.token, body });
+  const oracleRoutes = [
+    ["settlements POST", (g) => asOutsider("/api/settlements", { groupId: g, amount: 5, payerId: outsider.id, receiverId: a.id })],
+    ["groups/:gid/settlements POST", (g) => asOutsider(`/api/groups/${g}/settlements`, { amount: 5, payerId: outsider.id, receiverId: a.id })],
+    ["groups/:gid/members POST", (g) => asOutsider(`/api/groups/${g}/members`, { emails: [c.email] })],
+    ["groups/:gid/members/placeholder POST", (g) => asOutsider(`/api/groups/${g}/members/placeholder`, { name: "Oracle Guest" })],
+  ];
+  for (const [label, send] of oracleRoutes) {
+    const existing = await send(G);
+    const missing = await send(MISSING_GROUP);
+    check(`${label} by a non-member, existing group -> 404 'Group not found'`, existing.status === 404 && existing.json?.message === "Group not found" && clean(existing), show(existing));
+    check(`${label} by a non-member: existing and missing group give identical status and body`, existing.status === missing.status && existing.text === missing.text, `${show(existing)} | ${show(missing)}`);
+  }
+  const outsiderWrites = Number(sql(`select (select count(*) from "Settlement" where "groupId" = ${q(G)} and "payerId" = ${q(outsider.id)}) + (select count(*) from "User" where "placeholderGroupId" = ${q(G)} and name = 'Oracle Guest') + (select count(*) from "GroupMember" where "groupId" = ${q(G)} and "userId" = ${q(c.id)})`));
+  check("non-member settlement/member/guest POSTs wrote nothing", outsiderWrites === 0, `rows=${outsiderWrites}`);
 
   const expPath = `/api/expenses/${expenseId}`;
   r = await put(expPath, { amount: 100, description: "x", splits: [null] });

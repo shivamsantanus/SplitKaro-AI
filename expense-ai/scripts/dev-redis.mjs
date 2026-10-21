@@ -1,10 +1,24 @@
 // In-memory RESP2 stand-in for Redis, so local tests never touch the shared
 // cloud Redis in .env. No dependencies; data lives only as long as the process.
-// Usage (from expense-ai/): node scripts/dev-redis.mjs [port]   (default 6399)
-// Then run the app/scripts with REDIS_URL=redis://127.0.0.1:<port>.
+// Usage (from expense-ai/): node scripts/dev-redis.mjs [port | --port N] [--chaos]   (default 6399,
+// or DEV_REDIS_PORT). Then run the app/scripts with REDIS_URL=redis://127.0.0.1:<port>.
+// --chaos (or DEV_REDIS_CHAOS=1) enables the DEVCTL fault-injection commands used by the
+// resilience e2e area. Each affects every connection except the one that sent it:
+//   DEVCTL HANG <ms> [DROP]     hold input and output; at the deadline process it (DROP: close those sockets)
+//   DEVCTL DOWN <ms>            close every socket now and refuse new ones until the deadline
+//   DEVCTL ERROR <ms> [cmd ...] reply -ERR to the listed commands (default: all)
+//   DEVCTL RESET                end the current fault now (as if its deadline had passed)
 import net from "node:net";
 
-const port = Number(process.argv[2] ?? process.env.DEV_REDIS_PORT ?? 6399);
+const argv = process.argv.slice(2);
+const portFlag = argv.indexOf("--port");
+const portArg = portFlag >= 0 ? argv[portFlag + 1] : argv.find((arg) => /^\d+$/.test(arg));
+const port = Number(portArg ?? process.env.DEV_REDIS_PORT ?? 6399);
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  console.error(`dev-redis: invalid port "${portArg ?? process.env.DEV_REDIS_PORT}"`);
+  process.exit(1);
+}
+const CHAOS = argv.includes("--chaos") || process.env.DEV_REDIS_CHAOS === "1";
 const store = new Map(); // key -> { value: Buffer, expiresAt: number | null }
 const channels = new Map(); // channel -> Set<Conn>
 
@@ -182,6 +196,29 @@ function run(handler, args) {
 
 const PUBSUB_ALLOWED = new Set(["subscribe", "unsubscribe", "ping", "quit", "reset"]);
 
+const conns = new Set();
+const DEVCTL_MAX_MS = 600_000;
+const chaos = { mode: null, owner: null, drop: false, commands: null, timer: null, held: new Set() };
+const isAffected = (conn, mode) => chaos.mode === mode && conn !== chaos.owner;
+
+function endChaos() {
+  const { mode, drop, held, timer } = chaos;
+  clearTimeout(timer);
+  Object.assign(chaos, { mode: null, owner: null, drop: false, commands: null, timer: null, held: new Set() });
+  if (mode !== "hang") return;
+  for (const conn of held) {
+    if (drop) conn.socket.destroy();
+    else conn.release();
+  }
+}
+
+function startChaos(owner, mode, ms, options = {}) {
+  endChaos();
+  Object.assign(chaos, { mode, owner, ...options });
+  chaos.timer = setTimeout(endChaos, ms);
+  if (mode === "down") for (const conn of conns) if (conn !== owner) conn.socket.destroy();
+}
+
 class Conn {
   constructor(socket) {
     this.socket = socket;
@@ -189,17 +226,50 @@ class Conn {
     this.subscriptions = new Set();
     this.queue = null; // non-null while inside MULTI
     this.queueFailed = false;
+    this.outbox = []; // replies and pub/sub messages held during DEVCTL HANG
+    conns.add(this);
     socket.on("data", (chunk) => this.onData(chunk));
-    socket.on("close", () => this.unsubscribeAll());
-    socket.on("error", () => this.unsubscribeAll());
+    socket.on("close", () => this.closed());
+    socket.on("error", () => this.closed());
+  }
+
+  // A socket that closes while held loses its buffered input, like a half-open link: those
+  // commands never ran, which is what a client that gave up on them must be able to rely on.
+  closed() {
+    conns.delete(this);
+    chaos.held.delete(this);
+    this.buffer = Buffer.alloc(0);
+    this.outbox = [];
+    this.unsubscribeAll();
   }
 
   write(reply) {
-    if (!this.socket.destroyed) this.socket.write(toBuffer(reply));
+    if (this.socket.destroyed) return;
+    if (isAffected(this, "hang")) {
+      this.outbox.push(toBuffer(reply));
+      chaos.held.add(this);
+      return;
+    }
+    this.socket.write(toBuffer(reply));
+  }
+
+  release() {
+    if (this.socket.destroyed) return;
+    for (const reply of this.outbox) this.socket.write(reply);
+    this.outbox = [];
+    this.drain();
   }
 
   onData(chunk) {
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    if (isAffected(this, "hang")) {
+      chaos.held.add(this);
+      return;
+    }
+    this.drain();
+  }
+
+  drain() {
     for (;;) {
       let parsed;
       try {
@@ -252,6 +322,13 @@ class Conn {
   execute(args) {
     const name = args[0].toString().toLowerCase();
     const rest = args.slice(1);
+
+    if (isAffected(this, "error") && name !== "quit" && (!chaos.commands || chaos.commands.has(name))) {
+      if (name === "exec" || name === "discard") this.queue = null;
+      else if (this.queue) this.queueFailed = true;
+      return this.write(err("ERR devctl injected"));
+    }
+    if (name === "devctl") return this.devctl(rest);
 
     if (this.subscriptions.size && !PUBSUB_ALLOWED.has(name)) {
       this.write(err(`ERR Can't execute '${name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context`));
@@ -310,6 +387,34 @@ class Conn {
     this.write(run(handler, rest));
   }
 
+  devctl(rest) {
+    if (!CHAOS) return this.write(err("ERR unknown command 'devctl'"));
+    if (this.queue || this.subscriptions.size) return this.write(err("ERR DEVCTL is not allowed in this context"));
+    const sub = rest[0]?.toString().toLowerCase();
+    if (sub === "reset" && rest.length === 1) {
+      endChaos();
+      return this.write(ok());
+    }
+    if (sub !== "hang" && sub !== "down" && sub !== "error") {
+      return this.write(err("ERR DEVCTL expects HANG <ms> [DROP], DOWN <ms>, ERROR <ms> [cmd ...] or RESET"));
+    }
+    const ms = rest.length > 1 ? parseInteger(rest[1]) : NaN;
+    if (!Number.isSafeInteger(ms) || ms < 1 || ms > DEVCTL_MAX_MS) {
+      return this.write(err(`ERR DEVCTL <ms> must be an integer from 1 to ${DEVCTL_MAX_MS}`));
+    }
+    const extra = rest.slice(2).map((arg) => arg.toString().toLowerCase());
+    if (sub === "hang") {
+      if (extra.length > 1 || (extra.length === 1 && extra[0] !== "drop")) return this.write(SYNTAX);
+      startChaos(this, "hang", ms, { drop: extra.length === 1 });
+    } else if (sub === "down") {
+      if (extra.length) return this.write(SYNTAX);
+      startChaos(this, "down", ms);
+    } else {
+      startChaos(this, "error", ms, { commands: extra.length ? new Set(extra) : null });
+    }
+    this.write(ok());
+  }
+
   subscribe(names) {
     if (!names.length) return this.write(WRONG_ARGS("subscribe"));
     for (const raw of names) {
@@ -351,12 +456,19 @@ setInterval(() => {
   for (const key of store.keys()) liveEntry(key);
 }, 60_000).unref();
 
-const server = net.createServer((socket) => new Conn(socket));
+const server = net.createServer((socket) => {
+  if (chaos.mode === "down") {
+    socket.on("error", () => {});
+    socket.destroy();
+    return;
+  }
+  new Conn(socket);
+});
 server.on("error", (error) => {
   console.error(`dev-redis: ${error.message}`);
   process.exit(1);
 });
 // Loopback only: the stand-in has no auth, so it must never be reachable from the LAN.
 server.listen(port, "127.0.0.1", () => {
-  console.log(`dev-redis listening on redis://127.0.0.1:${port}`);
+  console.log(`dev-redis listening on redis://127.0.0.1:${port}${CHAOS ? " (DEVCTL chaos commands enabled)" : ""}`);
 });

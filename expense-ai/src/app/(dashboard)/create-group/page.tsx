@@ -14,7 +14,9 @@ import {
   UtensilsCrossed 
 } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { IDEMPOTENCY_KEY_REUSED, createRequestHeaders, readApiError } from "@/lib/api-client"
 import { useLanguage } from "@/contexts/LanguageContext"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
 
 export default function CreateGroupPage() {
   const router = useRouter()
@@ -31,32 +33,40 @@ export default function CreateGroupPage() {
   const [selectedType, setSelectedType] = useState("trip")
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
+  const submitGuard = useSubmitGuard()
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!groupName.trim()) return
+    const idempotencyKey = submitGuard.start()
+    if (!idempotencyKey) return
 
     setLoading(true)
     setError("")
+    let succeeded = false
+    let errorCode: string | undefined
 
     try {
       const response = await fetch("/api/groups", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({ name: groupName }),
       })
 
       if (response.ok) {
+        succeeded = true
         await response.json()
         await queryClient.invalidateQueries({ queryKey: ["groups"] })
         router.push("/dashboard/groups")
       } else {
-        const data = await response.json()
-        setError(data.message || t("createGroup.errors.generic"))
+        const { message, code } = await readApiError(response)
+        errorCode = code
+        setError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || t("createGroup.errors.generic"))
       }
-    } catch (err) {
+    } catch {
       setError(t("createGroup.errors.connection"))
     } finally {
+      submitGuard.finish(succeeded, errorCode)
       setLoading(false)
     }
   }
@@ -100,6 +110,7 @@ export default function CreateGroupPage() {
                 className="h-14 rounded-2xl bg-white border-slate-200 shadow-sm text-lg focus:ring-primary focus:border-primary"
                 value={groupName}
                 onChange={(e) => setGroupName(e.target.value)}
+                maxLength={100}
                 required
                />
              </div>

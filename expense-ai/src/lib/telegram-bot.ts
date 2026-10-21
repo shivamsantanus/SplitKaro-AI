@@ -1,11 +1,14 @@
 import crypto from "crypto";
 import prisma from "@/lib/prisma";
-import { ensureRedis } from "@/lib/redis";
+import { withRedis, type AppRedisClient } from "@/lib/redis";
 import { RequestError, logRouteError } from "@/lib/http";
 
 const BASE = `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}`;
 
+const OUTBOUND_TIMEOUT_MS = 5000;
 const LINK_TTL_SECONDS = 900;
+// Fits a cold TLS round trip to the cloud Redis.
+const LINK_REDIS_TIMEOUT_MS = 2000;
 const LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_IDENTITY_LENGTH = 64;
 const linkKey = (token: string) => `tg:link:${token}`;
@@ -55,29 +58,31 @@ function parseLinkRequest(raw: string | null): TelegramLinkRequest | null {
   };
 }
 
+// Fails closed (503) within the bound: without the token store there is nothing to link.
+async function withLinkRedis<T>(op: (redis: AppRedisClient) => Promise<T>): Promise<T> {
+  try {
+    return await withRedis(op, { timeoutMs: LINK_REDIS_TIMEOUT_MS });
+  } catch (error) {
+    logRouteError("Telegram link token error", error);
+    throw new RequestError(TELEGRAM_LINK_UNAVAILABLE, 503);
+  }
+}
+
 export async function createTelegramLinkToken(request: TelegramLinkRequest): Promise<string> {
-  const redis = await ensureRedis();
   const token = crypto.randomBytes(16).toString("hex");
-  await redis.setEx(linkKey(token), LINK_TTL_SECONDS, JSON.stringify(request));
+  await withLinkRedis((redis) => redis.setEx(linkKey(token), LINK_TTL_SECONDS, JSON.stringify(request)));
   return token;
 }
 
 export async function peekTelegramLinkToken(token: string): Promise<TelegramLinkRequest | null> {
-  const redis = await ensureRedis();
-  return parseLinkRequest(await redis.get(linkKey(token)));
+  return parseLinkRequest(await withLinkRedis((redis) => redis.get(linkKey(token))));
 }
 
 // GET and DEL in one MULTI, so a double click or two accounts racing on one token
 // can never both receive the chat id.
 async function consumeTelegramLinkToken(token: string): Promise<TelegramLinkRequest | null> {
-  let raw: unknown;
-  try {
-    const redis = await ensureRedis();
-    [raw] = await redis.multi().get(linkKey(token)).del(linkKey(token)).exec();
-  } catch (error) {
-    logRouteError("Telegram link token error", error);
-    throw new RequestError(TELEGRAM_LINK_UNAVAILABLE, 503);
-  }
+  // A timed-out MULTI may still have deleted the token; the user then re-sends /start.
+  const [raw] = await withLinkRedis((redis) => redis.multi().get(linkKey(token)).del(linkKey(token)).exec());
   return parseLinkRequest(typeof raw === "string" ? raw : null);
 }
 
@@ -109,20 +114,35 @@ export async function linkTelegramChat(userId: string, token: string) {
   };
 }
 
-async function call(method: string, body: object): Promise<void> {
-  await fetch(`${BASE}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+// Webhooks answer synchronously, so a slow Bot API must not hold the request. Never throws:
+// a failed reply must not undo or repeat the work it reports. Returns whether Telegram accepted it.
+async function call(method: string, body: object): Promise<boolean> {
+  try {
+    const res = await fetch(`${BASE}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      // Telegram's description can quote the rejected text, so only the method and codes are logged.
+      const err: unknown = await res.json().catch(() => null);
+      const code = (err as { error_code?: unknown } | null)?.error_code;
+      console.error("[Telegram API Error]", method, res.status, typeof code === "number" ? code : "");
+    }
+    return res.ok;
+  } catch (error) {
+    logRouteError("Telegram API error", error);
+    return false;
+  }
 }
 
 export async function sendMessage(
   chatId: number | string,
   text: string,
   replyMarkup?: object
-): Promise<void> {
-  await call("sendMessage", {
+): Promise<boolean> {
+  return call("sendMessage", {
     chat_id: chatId,
     text,
     parse_mode: "HTML",
@@ -135,8 +155,8 @@ export async function editMessageText(
   messageId: number,
   text: string,
   replyMarkup?: object
-): Promise<void> {
-  await call("editMessageText", {
+): Promise<boolean> {
+  return call("editMessageText", {
     chat_id: chatId,
     message_id: messageId,
     text,
@@ -148,8 +168,8 @@ export async function editMessageText(
 export async function answerCallbackQuery(
   callbackQueryId: string,
   text?: string
-): Promise<void> {
-  await call("answerCallbackQuery", {
+): Promise<boolean> {
+  return call("answerCallbackQuery", {
     callback_query_id: callbackQueryId,
     ...(text ? { text } : {}),
   });

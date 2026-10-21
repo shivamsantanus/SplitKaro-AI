@@ -1,13 +1,139 @@
 import { NextResponse } from "next/server";
+import type { Prisma } from "@/generated/prisma";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
-import { invalidateGroupCaches, invalidateUserCaches } from "@/lib/cache-invalidation";
-import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-categories";
+import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
-import { validateSoloParticipants } from "@/lib/solo-participants";
-import { parseTransactionDate } from "@/lib/group-expense-service";
-import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import {
+  ONLY_PAYER_DELETE,
+  ONLY_PAYER_EDIT,
+  actsAsSoloPayer,
+  notifySoloParticipants,
+  validateSoloParticipants,
+  type SplitInput,
+} from "@/lib/solo-participants";
+import {
+  PAYER_NOT_MEMBER,
+  SPLIT_USER_NOT_MEMBER,
+  parseEditedDescription,
+  parseEditedTransactionDate,
+  parseOptionalPayer,
+} from "@/lib/group-expense-service";
+import {
+  GROUP_TX_OPTIONS,
+  assertNoFormerMemberInvolved,
+  loadGroupLedger,
+  lockGroupForShare,
+  type LedgerClient,
+} from "@/lib/group-ledger";
+import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { equalSplits, parseCategory, parseMoney, parseSplits } from "@/lib/validation";
+
+const accessSelect = {
+  id: true,
+  groupId: true,
+  paidById: true,
+  payer: { select: { isPlaceholder: true, placeholderOwnerId: true } },
+  splits: { select: { userId: true } },
+} satisfies Prisma.ExpenseSelect;
+
+const currentSelect = {
+  ...accessSelect,
+  description: true,
+  amount: true,
+  category: true,
+  transactionDate: true,
+} satisfies Prisma.ExpenseSelect;
+
+type AccessExpense = Prisma.ExpenseGetPayload<{ select: typeof accessSelect }>;
+
+const expenseNotFound = () => new RequestError("Expense not found", 404);
+
+// Group membership is read through the given client, so the re-check inside the transaction
+// sees the state the group lock protects.
+async function assertCanChange(
+  client: LedgerClient,
+  expense: AccessExpense,
+  userId: string,
+  action: "edit" | "delete"
+) {
+  if (expense.groupId) {
+    const membership = await client.groupMember.findUnique({
+      where: { groupId_userId: { groupId: expense.groupId, userId } },
+      select: { userId: true },
+    });
+    if (!membership) throw new RequestError("Forbidden", 403);
+    return;
+  }
+
+  if (actsAsSoloPayer(expense, userId)) return;
+
+  const isParticipant = expense.splits.some((split) => split.userId === userId);
+  if (!isParticipant) throw new RequestError("Forbidden", 403);
+
+  // Non-payers only see their own split, so a replace-all edit or a delete from them would erase the hidden shares.
+  throw new RequestError(action === "edit" ? ONLY_PAYER_EDIT : ONLY_PAYER_DELETE, 403);
+}
+
+// The group row is locked before anything else, so every ledger write for a group takes its
+// locks in the same order. The expense row is then locked before it is read: the FOR SHARE group
+// lock doesn't serialise two writers, and a solo payment has no group lock at all, so without it a
+// racing PUT/DELETE would build its activity text and fan-out from a stale payer and splits.
+async function lockAndReadExpense(tx: LedgerClient, expenseId: string, groupId: string | null) {
+  if (groupId) {
+    if (!(await lockGroupForShare(tx, groupId))) throw expenseNotFound();
+  } else {
+    // Mirrors lockGroupForShare: Prisma's tx timeout cannot interrupt a blocked statement, so
+    // SET LOCAL lock_timeout bounds the row-lock wait (55P03 maps to a 503 in errorResponse).
+    await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
+  }
+  const { count } = await tx.expense.updateMany({
+    where: { id: expenseId, groupId },
+    data: { updatedAt: new Date() },
+  });
+  if (count === 0) throw expenseNotFound();
+  const current = await tx.expense.findUnique({ where: { id: expenseId }, select: currentSelect });
+  if (!current || current.groupId !== groupId) throw expenseNotFound();
+  return current;
+}
+
+type ExpenseUpdate = {
+  amount: number;
+  description: string;
+  category: string;
+  paidById: string;
+  transactionDate: Date | undefined;
+  splits: SplitInput[];
+};
+
+async function writeExpenseUpdate(
+  tx: LedgerClient,
+  expenseId: string,
+  update: ExpenseUpdate,
+  activity: { message: string; groupId: string | null; userId: string; metadata: Prisma.InputJsonObject }
+) {
+  const { count } = await tx.expense.updateMany({
+    where: { id: expenseId },
+    data: {
+      amount: update.amount,
+      description: update.description,
+      category: update.category,
+      paidById: update.paidById,
+      ...(update.transactionDate && { transactionDate: update.transactionDate }),
+    },
+  });
+  // Unreachable while lockAndReadExpense holds the row lock; kept as a backstop so a miss is a 404, never a P2025 500.
+  if (count === 0) throw expenseNotFound();
+
+  await tx.expenseSplit.deleteMany({ where: { expenseId } });
+  await tx.expenseSplit.createMany({
+    data: update.splits.map((split) => ({ expenseId, userId: split.userId, amount: split.amount })),
+  });
+
+  await tx.activity.create({ data: { type: "EXPENSE_EDITED", ...activity } });
+
+  return tx.expense.findUniqueOrThrow({ where: { id: expenseId } });
+}
 
 export async function DELETE(
   req: Request,
@@ -19,23 +145,12 @@ export async function DELETE(
 
     const { expenseId } = await params;
 
-    const expense = await prisma.expense.findUnique({
+    const existing = await prisma.expense.findUnique({
       where: { id: expenseId },
-      select: {
-        id: true,
-        description: true,
-        amount: true,
-        groupId: true,
-        paidById: true,
-        splits: {
-          select: {
-            userId: true,
-          },
-        },
-      },
+      select: { groupId: true },
     });
 
-    if (!expense) return NextResponse.json({ message: "Expense not found" }, { status: 404 });
+    if (!existing) return NextResponse.json({ message: "Expense not found" }, { status: 404 });
 
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
@@ -44,54 +159,45 @@ export async function DELETE(
 
     if (!user) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
 
-    if (expense.groupId) {
-      const membership = await prisma.groupMember.findUnique({
-        where: {
-          groupId_userId: {
-            groupId: expense.groupId,
-            userId: user.id,
-          },
+    const deleted = await prisma.$transaction(async (tx) => {
+      const current = await lockAndReadExpense(tx, expenseId, existing.groupId);
+      await assertCanChange(tx, current, user.id, "delete");
+
+      const splitUserIds = current.splits.map((split) => split.userId);
+      if (current.groupId) {
+        assertNoFormerMemberInvolved(await loadGroupLedger(tx, current.groupId), [current.paidById, ...splitUserIds]);
+      }
+
+      const { count } = await tx.expense.deleteMany({ where: { id: expenseId } });
+      // A concurrent DELETE committed first: 404, and its activity row stays the only one.
+      if (count === 0) throw expenseNotFound();
+
+      const participantIds = [...new Set([current.paidById, ...splitUserIds])];
+      await tx.activity.create({
+        data: {
+          type: "EXPENSE_DELETED",
+          message: `${displayName(user)} deleted "${current.description}"`,
+          groupId: current.groupId,
+          userId: user.id,
+          metadata: current.groupId
+            ? { description: current.description, amount: current.amount }
+            : {
+                description: current.description,
+                amount: current.amount,
+                paidById: current.paidById,
+                splitUserIds,
+                participantIds,
+              },
         },
       });
 
-      if (!membership) return NextResponse.json({ message: "Forbidden" }, { status: 403 });
+      return { groupId: current.groupId, participantIds };
+    }, GROUP_TX_OPTIONS);
+
+    if (deleted.groupId) {
+      await notifyGroupChanged(deleted.groupId, "EXPENSE_DELETED");
     } else {
-      const isParticipant =
-        expense.paidById === user.id ||
-        expense.splits.some((split) => split.userId === user.id);
-
-      if (!isParticipant) {
-        return NextResponse.json({ message: "Forbidden" }, { status: 403 });
-      }
-    }
-
-    // Mark activity before deletion (since cascade deletes it)
-    if (user) {
-      await prisma.activity.create({
-        data: {
-          type: "EXPENSE_DELETED",
-          message: `${displayName(user)} deleted "${expense.description}"`,
-          groupId: expense.groupId,
-          userId: user.id,
-          metadata: { description: expense.description, amount: expense.amount }
-        }
-      });
-    }
-
-    // Because of onDelete: Cascade in Prisma Schema, deleting the Expense deletes the ExpenseSplits
-    await prisma.expense.delete({
-      where: { id: expenseId },
-    });
-
-    if (expense.groupId) {
-      await invalidateGroupCaches(expense.groupId);
-      await publishGroupEvent(expense.groupId, "EXPENSE_DELETED");
-    } else {
-      const participantIds = [...new Set([expense.paidById, ...expense.splits.map(s => s.userId)])];
-      await Promise.all([
-        ...participantIds.map(id => publishUserEvent(id, "EXPENSE_DELETED")),
-        ...participantIds.map(id => invalidateUserCaches(id)),
-      ]);
+      await notifySoloParticipants([user.id, ...deleted.participantIds], "EXPENSE_DELETED");
     }
 
     return NextResponse.json({ message: "Expense deleted successfully" }, { status: 200 });
@@ -110,31 +216,12 @@ export async function PUT(
 
     const { expenseId } = await params;
 
-    const expense = await prisma.expense.findUnique({
+    const existing = await prisma.expense.findUnique({
       where: { id: expenseId },
-      select: {
-        id: true,
-        groupId: true,
-        paidById: true,
-        payer: { select: { isPlaceholder: true, placeholderOwnerId: true } },
-        group: {
-          select: {
-            members: {
-              select: {
-                userId: true,
-              },
-            },
-          },
-        },
-        splits: {
-          select: {
-            userId: true,
-          },
-        },
-      },
+      select: accessSelect,
     });
 
-    if (!expense) return NextResponse.json({ message: "Expense not found" }, { status: 404 });
+    if (!existing) return NextResponse.json({ message: "Expense not found" }, { status: 404 });
 
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
@@ -143,198 +230,121 @@ export async function PUT(
 
     if (!user) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
 
-    let members: { userId: string }[] = [];
-    let memberIds = new Set<string>();
-
-    if (expense.groupId) {
-      const membership = await prisma.groupMember.findUnique({
-        where: {
-          groupId_userId: {
-            groupId: expense.groupId,
-            userId: user.id,
-          },
-        },
-      });
-
-      if (!membership) return NextResponse.json({ message: "Forbidden" }, { status: 403 });
-      if (!expense.group) {
-        return NextResponse.json({ message: "Group not found" }, { status: 404 });
-      }
-
-      members = expense.group.members;
-      memberIds = new Set(members.map((member) => member.userId));
-    } else {
-      const participantIds = new Set([
-        expense.paidById,
-        ...expense.splits.map((split) => split.userId),
-      ]);
-
-      // A guest cannot sign in, so its owner acts as the payer of what the guest paid.
-      const actsAsPayer =
-        expense.paidById === user.id ||
-        (expense.payer.isPlaceholder && expense.payer.placeholderOwnerId === user.id);
-
-      if (!actsAsPayer && !participantIds.has(user.id)) {
-        return NextResponse.json({ message: "Forbidden" }, { status: 403 });
-      }
-
-      // Non-payers only see their own split, so a replace-all edit from them would erase the hidden shares.
-      if (!actsAsPayer) {
-        return NextResponse.json({ message: "Only the payer can edit this payment" }, { status: 403 });
-      }
-
-      memberIds = participantIds;
-    }
+    // Authorization runs before the body is read, so a refused caller learns nothing from validation.
+    await assertCanChange(prisma, existing, user.id, "edit");
 
     const body = await readJsonObject(req);
     if (!body) return invalidBody();
 
-    const { amount, description, paidById, splits, category, transactionDate } = body;
-
-    if (!amount || !description) {
-      return NextResponse.json({ message: "Missing required fields" }, { status: 400 });
-    }
-
-    if (typeof description !== "string") {
-      return NextResponse.json({ message: "Description is required" }, { status: 400 });
-    }
-
-    const expenseAmount = parseFloat(String(amount));
-
-    if (!Number.isFinite(expenseAmount) || expenseAmount <= 0) {
-      return NextResponse.json({ message: "Amount must be greater than 0" }, { status: 400 });
-    }
-
-    const expenseDate = parseTransactionDate(transactionDate);
-    
-    let expenseSplitData: { userId: string, amount: number }[] = [];
-    const payerUserId = paidById || expense.paidById;
-    // A non-string category is treated as missing rather than crashing the normalizer.
-    const expenseCategory = typeof category === "string" && category
-      ? normalizeExpenseCategory(category)
-      : inferExpenseCategory(description);
-
-    if (typeof payerUserId !== "string") {
-      return NextResponse.json({ message: "Payer is required" }, { status: 400 });
-    }
-
-    if (expense.groupId && !memberIds.has(payerUserId)) {
-      return NextResponse.json(
-        { message: "Payer must be a member of this group" },
-        { status: 400 }
-      );
-    }
-
-    if (!expense.groupId) {
-      // Re-validate against the incoming payer/splits, not the stored ones: an
-      // edit can otherwise rewrite the caller out of their own payment.
-      expenseSplitData = await validateSoloParticipants({
-        callerId: user.id,
-        payerId: payerUserId,
-        splits,
-      });
-
-      const totalSplitAmount = expenseSplitData.reduce((sum, split) => sum + split.amount, 0);
-
-      if (Math.abs(totalSplitAmount - expenseAmount) > 0.1) {
-        return NextResponse.json({ message: "Split amounts must equal the total expense amount" }, { status: 400 });
-      }
-    } else if (Array.isArray(splits) && splits.length > 0) {
-      // Validate Custom Splits
-      const customSplits: unknown[] = splits;
-      const fields = customSplits.map((split) =>
-        typeof split === "object" && split !== null ? (split as Record<string, unknown>) : {}
-      );
-
-      const hasInvalidSplitUser = fields.some(
-        (split) => typeof split.userId !== "string" || !memberIds.has(split.userId)
-      );
-      if (hasInvalidSplitUser) {
-        return NextResponse.json(
-          { message: "All split users must be members of this group" },
-          { status: 400 }
-        );
-      }
-
-      expenseSplitData = fields.map((split) => ({
-        userId: String(split.userId),
-        amount: Number(split.amount),
-      }));
-      const totalSplitAmount = expenseSplitData.reduce((sum, split) => sum + split.amount, 0);
-
-      // Allow a small margin of error for floating point calculations
-      if (Math.abs(totalSplitAmount - expenseAmount) > 0.1) {
-         return NextResponse.json({ message: "Split amounts must equal the total expense amount" }, { status: 400 });
-      }
-    } else {
-      // Group expense with no custom splits: fall back to an equal split.
-      const splitAmount = expenseAmount / members.length;
-      expenseSplitData = members.map((member) => ({
-          userId: member.userId,
-          amount: splitAmount,
-      }));
-    }
-
-    // Update expense and recreate splits atomically
-    const updatedExpense = await prisma.$transaction(async (tx) => {
-      // 1. Update the core expense
-      const updated = await tx.expense.update({
-        where: { id: expenseId },
-        data: {
-          amount: expenseAmount,
-          description,
-          category: expenseCategory,
-          paidById: payerUserId,
-          ...(expenseDate && { transactionDate: expenseDate }),
-        },
-      });
-
-      // 2. Delete old splits
-      await tx.expenseSplit.deleteMany({
-        where: { expenseId: expenseId },
-      });
-
-      // 3. Create new accurate splits
-      await tx.expenseSplit.createMany({
-        data: expenseSplitData.map((split) => ({
-          expenseId: updated.id,
-          userId: split.userId,
-          amount: split.amount,
-        })),
-      });
-
-      // Log activity
-      await tx.activity.create({
-        data: {
-          type: "EXPENSE_EDITED",
-          message: `${displayName(user)} updated "${description}"`,
-          groupId: expense.groupId,
-          userId: user.id,
-          metadata: { description, amount: expenseAmount, category: expenseCategory }
-        }
-      });
-
-      return updated;
+    const amount = parseMoney(body.amount);
+    const requestedPayer = parseOptionalPayer(body.paidById);
+    const category = parseCategory(body.category, "EXPENSE");
+    const groupId = existing.groupId;
+    // Description and date are checked against the locked row, so an unchanged value saved before
+    // today's caps passes through instead of blocking an edit to another field.
+    const parseEdited = (current: { description: string; transactionDate: Date }) => ({
+      description: parseEditedDescription(body.description, current.description),
+      transactionDate: parseEditedTransactionDate(body.transactionDate, current.transactionDate),
     });
 
-    if (expense.groupId) {
-      await invalidateGroupCaches(expense.groupId);
-      await publishGroupEvent(expense.groupId, "EXPENSE_UPDATED");
-    } else {
-      // Participants the edit removed still hold this payment in their cached ledger.
-      const participantIds = [...new Set([
-        expense.paidById,
-        ...expense.splits.map((s) => s.userId),
-        payerUserId,
-        ...expenseSplitData.map((s) => s.userId),
-      ])];
-      await Promise.all([
-        ...participantIds.map(id => publishUserEvent(id, "EXPENSE_UPDATED")),
-        ...participantIds.map(id => invalidateUserCaches(id)),
-      ]);
+    if (groupId) {
+      const splitInput = parseSplits(body.splits, { amount, preferUserId: requestedPayer ?? existing.paidById });
+
+      const updated = await prisma.$transaction(async (tx) => {
+        const current = await lockAndReadExpense(tx, expenseId, groupId);
+        await assertCanChange(tx, current, user.id, "edit");
+        const { description, transactionDate } = parseEdited(current);
+
+        const members = await tx.groupMember.findMany({
+          where: { groupId },
+          select: { userId: true },
+        });
+        const memberIds = new Set(members.map((member) => member.userId));
+        const payerUserId = requestedPayer ?? current.paidById;
+
+        // Checked before membership, so a former member in the stored or the new payer/splits is a 409, not a 400.
+        assertNoFormerMemberInvolved(await loadGroupLedger(tx, groupId), [
+          current.paidById,
+          ...current.splits.map((split) => split.userId),
+          payerUserId,
+          ...(splitInput ?? []).map((split) => split.userId),
+        ]);
+
+        if (!memberIds.has(payerUserId)) throw new RequestError(PAYER_NOT_MEMBER);
+        if (splitInput?.some((split) => !memberIds.has(split.userId))) {
+          throw new RequestError(SPLIT_USER_NOT_MEMBER);
+        }
+
+        const splits =
+          splitInput ?? equalSplits(amount, members.map((member) => member.userId), { preferUserId: payerUserId });
+        // A PUT without a category keeps the stored one rather than re-inferring it.
+        const expenseCategory = category ?? current.category;
+
+        return writeExpenseUpdate(
+          tx,
+          expenseId,
+          { amount, description, category: expenseCategory, paidById: payerUserId, transactionDate, splits },
+          {
+            message: `${displayName(user)} updated "${description}"`,
+            groupId,
+            userId: user.id,
+            metadata: { description, amount, category: expenseCategory },
+          }
+        );
+      }, GROUP_TX_OPTIONS);
+
+      await notifyGroupChanged(groupId, "EXPENSE_UPDATED");
+      return NextResponse.json(updated, { status: 200 });
     }
 
-    return NextResponse.json(updatedExpense, { status: 200 });
+    // Re-validate against the incoming payer/splits, not the stored ones: an
+    // edit can otherwise rewrite the caller out of their own payment.
+    const validateFor = (payerId: string, client?: LedgerClient) =>
+      validateSoloParticipants({ callerId: user.id, payerId, splits: body.splits, amount }, client);
+    const prevalidatedPayer = requestedPayer ?? existing.paidById;
+    const prevalidatedSplits = await validateFor(prevalidatedPayer);
+
+    const { updated, participantIds } = await prisma.$transaction(async (tx) => {
+      const current = await lockAndReadExpense(tx, expenseId, null);
+      await assertCanChange(tx, current, user.id, "edit");
+      const { description, transactionDate } = parseEdited(current);
+
+      // "Keep the payer" means the payer on the locked row; a concurrent edit may have changed it since the pre-check.
+      const payerUserId = requestedPayer ?? current.paidById;
+      const splits = payerUserId === prevalidatedPayer ? prevalidatedSplits : await validateFor(payerUserId, tx);
+      const splitUserIds = splits.map((split) => split.userId);
+
+      // Participants the edit removes still need to see it and to have their caches cleared.
+      const participantIds = [
+        ...new Set([current.paidById, ...current.splits.map((split) => split.userId), payerUserId, ...splitUserIds]),
+      ];
+      const expenseCategory = category ?? current.category;
+
+      const updated = await writeExpenseUpdate(
+        tx,
+        expenseId,
+        { amount, description, category: expenseCategory, paidById: payerUserId, transactionDate, splits },
+        {
+          message: `${displayName(user)} updated "${description}"`,
+          groupId: null,
+          userId: user.id,
+          metadata: {
+            description,
+            amount,
+            category: expenseCategory,
+            paidById: payerUserId,
+            splitUserIds,
+            participantIds,
+          },
+        }
+      );
+
+      return { updated, participantIds };
+    }, GROUP_TX_OPTIONS);
+
+    await notifySoloParticipants([user.id, ...participantIds], "EXPENSE_UPDATED");
+
+    return NextResponse.json(updated, { status: 200 });
   } catch (error) {
     return errorResponse("Update expense error", error);
   }

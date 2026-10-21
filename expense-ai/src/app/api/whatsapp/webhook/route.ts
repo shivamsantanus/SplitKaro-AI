@@ -8,22 +8,33 @@ import {
   createWhatsAppLinkToken,
 } from "@/lib/whatsapp-bot";
 import {
+  BOT_DATE_NOTE,
+  botAmount,
+  botShortDate,
+  isBotTextTooLong,
   parseExpensesFromText,
+  toBotSaveFields,
+  truncateText,
   type ParsedExpense,
 } from "@/lib/telegram-expense-parser";
-import { ensureRedis } from "@/lib/redis";
+import { withRedis, type AppRedisClient } from "@/lib/redis";
 import prisma from "@/lib/prisma";
 import { personalTransactionService } from "@/lib/personal-transaction-service";
 import { invalidatePersonalCaches } from "@/lib/cache-invalidation";
+import { consumeAiParseQuota, isRateLimited } from "@/lib/rate-limit";
+import { equalSplits, LIMITS } from "@/lib/validation";
 import {
   EXPENSE_CATEGORIES,
   getExpenseCategoryLabel,
   inferExpenseCategory,
 } from "@/lib/expense-categories";
 import { INCOME_CATEGORIES, getIncomeCategoryLabel } from "@/lib/income-categories";
-import { groupExpenseService } from "@/lib/group-expense-service";
-import { invalidateGroupCaches } from "@/lib/cache-invalidation";
-import { RequestError } from "@/lib/http";
+import {
+  groupExpenseService,
+  notifyGroupExpenseCreated,
+  SPLIT_USER_NOT_MEMBER,
+} from "@/lib/group-expense-service";
+import { RequestError, logRouteError } from "@/lib/http";
 import { displayName } from "@/lib/users";
 
 // A group bill is always a shared expense; coerce direction (and category) back.
@@ -76,6 +87,94 @@ const GSELAWAIT_KEY = (phone: string) => `wa:gselawait:${phone}`;
 const PENDING_TTL = 300;
 const AWAITING_TTL = 120;
 const GEXPENSE_TTL = 300;
+
+const CHAT_LIMIT_PER_MINUTE = 20;
+const MESSAGE_DEDUPE_TTL = 86400;
+// Long enough for a cold TLS round trip to the cloud Redis, short enough that the webhook
+// always answers quickly even after several sequential steps.
+const BOT_REDIS_TIMEOUT_MS = 2000;
+const TRY_AGAIN = "⚠️ Something went wrong. Please try again in a moment.";
+const TOO_LONG = "✂️ That message is too long. Please keep it under 1000 characters.";
+
+// Phone numbers are PII, so they never appear in limiter or dedupe key names.
+const sha256 = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
+
+function botRedis<T>(op: (redis: AppRedisClient) => Promise<T>): Promise<T> {
+  return withRedis(op, { timeoutMs: BOT_REDIS_TIMEOUT_MS });
+}
+
+// The bot's conversation state lives in Redis, so these fail closed: a RedisUnavailableError
+// reaches the message handler, which replies "try again" instead of acting on missing state.
+const kv = {
+  get: (key: string) => botRedis((redis) => redis.get(key)),
+  setEx: (key: string, ttl: number, value: string) => botRedis((redis) => redis.setEx(key, ttl, value)),
+  del: (...keys: string[]) => botRedis((redis) => redis.del(keys)),
+};
+
+type ClaimedDraft = { raw: string; ttl: number };
+
+// TTL + GET + DEL in one MULTI, so of two taps (or a redelivered message) exactly one gets the draft.
+async function claimDraft(key: string): Promise<ClaimedDraft | null> {
+  const [ttl, raw] = await botRedis((redis) => redis.multi().ttl(key).get(key).del(key).exec());
+  return typeof raw === "string" ? { raw, ttl: Number(ttl) } : null;
+}
+
+// Puts a claimed draft back with its remaining TTL after a failed save, so the user can retry.
+// NX: a newer draft written meanwhile wins. Best effort: the reply already says what failed.
+async function restoreDraft(key: string, draft: ClaimedDraft, defaultTtl: number): Promise<void> {
+  const ttl = draft.ttl > 0 ? draft.ttl : defaultTtl;
+  try {
+    await botRedis((redis) =>
+      redis.set(key, draft.raw, { expiration: { type: "EX", value: ttl }, condition: "NX" })
+    );
+  } catch (error) {
+    logRouteError("WhatsApp draft restore error", error);
+  }
+}
+
+// Reply buttons on older cards stay tappable, so Save can arrive while an edit or split prompt is
+// armed; left behind, that prompt would swallow the user's next message. Best effort: the save
+// already happened (or there was nothing to save).
+async function clearPrompts(...keys: string[]): Promise<void> {
+  try {
+    await kv.del(...keys);
+  } catch (error) {
+    logRouteError("WhatsApp prompt clear error", error);
+  }
+}
+
+function parseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseGroupDraft(raw: string): GroupExpensePending | null {
+  const value = parseJson(raw);
+  if (value === null || typeof value !== "object") return null;
+  const draft = value as Record<string, unknown>;
+  if (typeof draft.groupId !== "string" || draft.expense === null || typeof draft.expense !== "object") return null;
+  const selected = Array.isArray(draft.selectedMemberIds)
+    ? draft.selectedMemberIds.filter((id): id is string => typeof id === "string")
+    : undefined;
+  return {
+    expense: draft.expense as ParsedExpense,
+    groupId: draft.groupId,
+    groupName: typeof draft.groupName === "string" ? draft.groupName : "",
+    memberCount: typeof draft.memberCount === "number" ? draft.memberCount : 0,
+    selectedMemberIds: selected,
+  };
+}
+
+// Before any AI call: the length cap costs nothing, then the per-user budget shared with web and
+// mobile. Returns the reply to send instead of parsing, or null to go ahead.
+async function aiParseRefusal(userId: string, text: string): Promise<string | null> {
+  if (isBotTextTooLong(text)) return TOO_LONG;
+  const rejection = await consumeAiParseQuota(userId);
+  return rejection ? `⏳ ${rejection.message}` : null;
+}
 
 // ── WhatsApp message types ─────────────────────────────────────────────────
 
@@ -155,6 +254,7 @@ async function getUserGroups(userId: string) {
 // ── UI builders ───────────────────────────────────────────────────────────
 
 function buildConfirmText(expenses: ParsedExpense[]): string {
+  const dateNote = expenses.some((e) => e.dateReplaced) ? `\n\n${BOT_DATE_NOTE}` : "";
   if (expenses.length === 1) {
     const e = expenses[0];
     return [
@@ -165,7 +265,7 @@ function buildConfirmText(expenses: ParsedExpense[]): string {
       `Category : ${categoryLabelFor(e)}`,
       `Note     : ${e.description}`,
       `Date     : ${e.transactionDate}`,
-    ].join("\n");
+    ].join("\n") + dateNote;
   }
   const lines = expenses
     .map(
@@ -173,7 +273,7 @@ function buildConfirmText(expenses: ParsedExpense[]): string {
         `${i + 1}. ${e.type === "INCOME" ? "💰" : "💸"} ₹${e.amount} · ${categoryLabelFor(e)} · ${e.description}`
     )
     .join("\n");
-  return `📝 *${expenses.length} Entries Found*\n\n${lines}`;
+  return `📝 *${expenses.length} Entries Found*\n\n${lines}${dateNote}`;
 }
 
 function buildGroupConfirmText(pending: GroupExpensePending): string {
@@ -188,6 +288,7 @@ function buildGroupConfirmText(pending: GroupExpensePending): string {
     `Group    : ${pending.groupName}`,
     `Paid by  : You`,
     `Split    : Equal (${splitCount} members) → ₹${perPerson} each`,
+    ...(pending.expense.dateReplaced ? ["", BOT_DATE_NOTE] : []),
   ].join("\n");
 }
 
@@ -226,9 +327,8 @@ async function sendWelcomePrompt(phone: string, profileName: string | null): Pro
     [{ id: "get_started", title: "🚀 Get Started" }]
   );
 
-  const redis = await ensureRedis();
   const token = await createWhatsAppLinkToken({ phone, name: profileName });
-  await redis.setEx(`wa:welcome_token:${phone}`, 900, token);
+  await kv.setEx(`wa:welcome_token:${phone}`, 900, token);
 
   await sendMessage(
     phone,
@@ -296,10 +396,7 @@ async function handleRecent(phone: string, userId: string): Promise<void> {
   }
 
   const lines = transactions.map((t, i) => {
-    const date = new Date(t.transactionDate).toLocaleDateString("en-IN", {
-      day: "numeric",
-      month: "short",
-    });
+    const date = botShortDate(new Date(t.transactionDate));
     const sign = t.type === "INCOME" ? "+" : "−";
     return `${i + 1}. ${sign}₹${t.amount} · ${categoryLabelFor(t)} · ${t.description} (${date})`;
   });
@@ -313,11 +410,7 @@ async function handleUnlink(phone: string, userId: string): Promise<void> {
     data: { whatsappPhone: null },
   });
 
-  const redis = await ensureRedis();
-  await Promise.all([
-    redis.del(PENDING_KEY(phone)),
-    redis.del(AWAITING_KEY(phone)),
-  ]);
+  await clearAllDrafts(phone);
 
   await sendMessage(
     phone,
@@ -327,8 +420,12 @@ async function handleUnlink(phone: string, userId: string): Promise<void> {
 
 // ── Personal expense flow ─────────────────────────────────────────────────
 
-async function handleTextExpense(phone: string, text: string): Promise<void> {
-  const redis = await ensureRedis();
+async function handleTextExpense(phone: string, userId: string, text: string): Promise<void> {
+  const refusal = await aiParseRefusal(userId, text);
+  if (refusal) {
+    await sendMessage(phone, refusal);
+    return;
+  }
 
   let expenses: ParsedExpense[];
   try {
@@ -346,7 +443,7 @@ async function handleTextExpense(phone: string, text: string): Promise<void> {
     return;
   }
 
-  await redis.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
+  await kv.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
 
   await sendButtons(phone, buildConfirmText(expenses), [
     { id: "save", title: "✅ Save All" },
@@ -356,69 +453,66 @@ async function handleTextExpense(phone: string, text: string): Promise<void> {
 }
 
 async function handleSave(phone: string, userId: string): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const draft = await claimDraft(PENDING_KEY(phone));
+  await clearPrompts(AWAITING_KEY(phone));
 
-  if (!raw) {
+  if (!draft) {
+    await sendMessage(phone, "Already saved or expired. Please resend your expenses.");
+    return;
+  }
+
+  const parsed = parseJson(draft.raw);
+  if (!Array.isArray(parsed) || parsed.length === 0) {
     await sendMessage(phone, "Session expired. Please resend your expenses.");
     return;
   }
 
-  const expenses = JSON.parse(raw) as ParsedExpense[];
+  const saves = parsed.map(toBotSaveFields);
+  const entries = saves.map((s) => s.fields);
+  try {
+    // Validates every entry first, then writes all of them in one transaction (or none).
+    await personalTransactionService.createMany(userId, entries);
+  } catch (error) {
+    await restoreDraft(PENDING_KEY(phone), draft, PENDING_TTL);
+    if (error instanceof RequestError) {
+      await sendMessage(phone, `⚠️ ${error.message}\n\nTap Edit to fix it, or Save to try again.`);
+      return;
+    }
+    throw error;
+  }
 
-  await Promise.all(
-    expenses.map((e) =>
-      personalTransactionService.create({
-        ownerId: userId,
-        amount: e.amount,
-        description: e.description,
-        category: e.category,
-        type: e.type,
-        transactionDate: e.transactionDate,
-      })
-    )
-  );
+  await invalidatePersonalCaches(userId);
 
-  const pairs = new Set(
-    expenses.map((e) => {
-      const d = new Date(e.transactionDate);
-      return `${d.getFullYear()}-${d.getMonth() + 1}`;
-    })
-  );
-  await Promise.all(
-    [...pairs].map((pair) => {
-      const [year, month] = pair.split("-").map(Number);
-      return invalidatePersonalCaches(userId, year, month);
-    })
-  );
-
-  await redis.del(PENDING_KEY(phone));
-
+  const first = entries[0];
+  const firstType: ParsedExpense["type"] = first.type === "INCOME" ? "INCOME" : "EXPENSE";
   const savedText =
-    expenses.length === 1
-      ? `✅ Saved ${typeTag(expenses[0].type)}: ₹${expenses[0].amount} · ${categoryLabelFor(expenses[0])} · ${expenses[0].description}`
-      : `✅ Saved ${expenses.length} entries`;
+    entries.length === 1
+      ? `✅ Saved ${typeTag(firstType)}: ₹${String(first.amount)} · ${categoryLabelFor({ type: firstType, category: String(first.category ?? "") })} · ${String(first.description)}`
+      : `✅ Saved ${entries.length} entries`;
+  const dateNote = saves.some((s) => s.dateReplaced) ? `\n\n${BOT_DATE_NOTE}` : "";
 
-  await sendMessage(phone, savedText);
+  await sendMessage(phone, savedText + dateNote);
 }
 
 async function handleCancel(phone: string): Promise<void> {
-  const redis = await ensureRedis();
-  await Promise.all([
-    redis.del(PENDING_KEY(phone)),
-    redis.del(AWAITING_KEY(phone)),
-    redis.del(GEXPENSE_KEY(phone)),
-    redis.del(GPENDING_KEY(phone)),
-    redis.del(GAWAITING_KEY(phone)),
-    redis.del(GSEL_KEY(phone)),
-    redis.del(GSELAWAIT_KEY(phone)),
-  ]);
+  await clearAllDrafts(phone);
   await sendMessage(phone, "❌ Cancelled.");
 }
 
+async function clearAllDrafts(phone: string): Promise<void> {
+  await Promise.all([
+    kv.del(PENDING_KEY(phone)),
+    kv.del(AWAITING_KEY(phone)),
+    kv.del(GEXPENSE_KEY(phone)),
+    kv.del(GPENDING_KEY(phone)),
+    kv.del(GAWAITING_KEY(phone)),
+    kv.del(GSEL_KEY(phone)),
+    kv.del(GSELAWAIT_KEY(phone)),
+  ]);
+}
+
 async function handleEdit(phone: string): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const raw = await kv.get(PENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Please resend your expenses.");
@@ -460,8 +554,7 @@ async function handleEditExpenseSelect(
   phone: string,
   index: number
 ): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const raw = await kv.get(PENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Please resend your expenses.");
@@ -494,8 +587,7 @@ async function handleEditField(
   index: number,
   field: string
 ): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const raw = await kv.get(PENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Please resend your expenses.");
@@ -520,7 +612,7 @@ async function handleEditField(
     const e = expenses[index];
     const fieldLabel = field === "a" ? "amount (e.g. 250)" : "note/description";
 
-    await redis.setEx(
+    await kv.setEx(
       AWAITING_KEY(phone),
       AWAITING_TTL,
       JSON.stringify({ index, field: field as "a" | "n" } satisfies AwaitingState)
@@ -538,8 +630,7 @@ async function handleEditCategory(
   index: number,
   category: string
 ): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const raw = await kv.get(PENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Please resend your expenses.");
@@ -554,7 +645,7 @@ async function handleEditCategory(
   }
 
   expenses[index].category = category;
-  await redis.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
+  await kv.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
 
   await sendButtons(phone, buildConfirmText(expenses), [
     { id: "save", title: "✅ Save All" },
@@ -564,8 +655,7 @@ async function handleEditCategory(
 }
 
 async function handleToggleType(phone: string, index: number): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const raw = await kv.get(PENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Please resend your entries.");
@@ -588,7 +678,7 @@ async function handleToggleType(phone: string, index: number): Promise<void> {
     : "OTHER";
 
   expenses[index] = { ...expenses[index], type: next, category };
-  await redis.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
+  await kv.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
 
   await sendButtons(phone, buildConfirmText(expenses), [
     { id: "save", title: "✅ Save All" },
@@ -602,21 +692,26 @@ async function handleAwaitingInput(
   text: string,
   state: AwaitingState
 ): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(PENDING_KEY(phone));
+  const raw = await kv.get(PENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Please resend your expenses.");
-    await redis.del(AWAITING_KEY(phone));
+    await kv.del(AWAITING_KEY(phone));
     return;
   }
 
   const expenses = JSON.parse(raw) as ParsedExpense[];
   const { index, field } = state;
 
+  if (!expenses[index]) {
+    await kv.del(AWAITING_KEY(phone));
+    await sendMessage(phone, "Session expired. Please resend your expenses.");
+    return;
+  }
+
   if (field === "a") {
-    const amount = parseFloat(text.replace(/[^\d.]/g, ""));
-    if (isNaN(amount) || amount <= 0) {
+    const amount = botAmount(parseFloat(text.replace(/[^\d.]/g, "")));
+    if (!Number.isFinite(amount) || amount <= 0 || amount > LIMITS.MONEY_MAX) {
       await sendMessage(
         phone,
         "❌ Invalid amount. Send a valid number (e.g. 250):"
@@ -629,11 +724,11 @@ async function handleAwaitingInput(
       await sendMessage(phone, "❌ Note can't be empty. Send a description:");
       return;
     }
-    expenses[index].description = text.trim();
+    expenses[index].description = truncateText(text.trim(), LIMITS.DESCRIPTION_MAX);
   }
 
-  await redis.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
-  await redis.del(AWAITING_KEY(phone));
+  await kv.setEx(PENDING_KEY(phone), PENDING_TTL, JSON.stringify(expenses));
+  await kv.del(AWAITING_KEY(phone));
 
   await sendButtons(phone, buildConfirmText(expenses), [
     { id: "save", title: "✅ Save All" },
@@ -649,7 +744,6 @@ async function handleGroupCommand(
   userId: string,
   expenseText: string
 ): Promise<void> {
-  const redis = await ensureRedis();
   const groups = await getUserGroups(userId);
 
   if (groups.length === 0) {
@@ -661,11 +755,19 @@ async function handleGroupCommand(
   }
 
   if (!expenseText.trim()) {
-    await redis.setEx(GAWAITING_KEY(phone), AWAITING_TTL, "1");
+    await kv.setEx(GAWAITING_KEY(phone), AWAITING_TTL, "1");
     await sendMessage(
       phone,
       "What's the expense?\n\nSend it like: dinner 500"
     );
+    return;
+  }
+  // Inline text answers the flow itself, so an earlier bare /group prompt must not capture the next message.
+  await kv.del(GAWAITING_KEY(phone));
+
+  const refusal = await aiParseRefusal(userId, expenseText);
+  if (refusal) {
+    await sendMessage(phone, refusal);
     return;
   }
 
@@ -684,7 +786,7 @@ async function handleGroupCommand(
     return;
   }
 
-  await redis.setEx(
+  await kv.setEx(
     GEXPENSE_KEY(phone),
     GEXPENSE_TTL,
     JSON.stringify(toGroupExpense(expenses[0]))
@@ -703,8 +805,7 @@ async function handleGroupSelect(
   userId: string,
   groupId: string
 ): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(GEXPENSE_KEY(phone));
+  const raw = await kv.get(GEXPENSE_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Use /group again.");
@@ -730,8 +831,8 @@ async function handleGroupSelect(
     memberCount: group._count.members,
   };
 
-  await redis.setEx(GPENDING_KEY(phone), GEXPENSE_TTL, JSON.stringify(pending));
-  await redis.del(GEXPENSE_KEY(phone));
+  await kv.setEx(GPENDING_KEY(phone), GEXPENSE_TTL, JSON.stringify(pending));
+  await kv.del(GEXPENSE_KEY(phone));
 
   await sendButtons(phone, buildGroupConfirmText(pending), [
     { id: "gsave", title: "✅ Save" },
@@ -741,66 +842,67 @@ async function handleGroupSelect(
 }
 
 async function handleGroupSave(phone: string, userId: string): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(GPENDING_KEY(phone));
+  const draft = await claimDraft(GPENDING_KEY(phone));
+  await clearPrompts(GSEL_KEY(phone), GSELAWAIT_KEY(phone));
 
-  if (!raw) {
+  if (!draft) {
+    await sendMessage(phone, "Already saved or expired. Use /group again.");
+    return;
+  }
+
+  const pending = parseGroupDraft(draft.raw);
+  if (!pending) {
     await sendMessage(phone, "Session expired. Use /group again.");
     return;
   }
 
-  const pending = JSON.parse(raw) as GroupExpensePending;
-
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { name: true },
-  });
-
-  if (!user) {
-    await sendMessage(phone, "User not found.");
-    return;
-  }
-
-  // Distribute remainder to the first member to avoid floating-point drift
-  let splits: Array<{ userId: string; amount: number }> | undefined;
-  if (pending.selectedMemberIds) {
-    const n = pending.selectedMemberIds.length;
-    const base = Math.floor((pending.expense.amount / n) * 100) / 100;
-    const remainder =
-      Math.round((pending.expense.amount - base * n) * 100) / 100;
-    splits = pending.selectedMemberIds.map((uid, i) => ({
-      userId: uid,
-      amount: i === 0 ? base + remainder : base,
-    }));
-  }
-
+  const { fields, dateReplaced } = toBotSaveFields(pending.expense);
   try {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { name: true },
+    });
+    if (!user) throw new RequestError("User not found", 404);
+
+    // A subset gets exact paise splits here; "all members" is left to the service, which reads
+    // the member list under its lock.
+    const splits =
+      pending.selectedMemberIds && pending.selectedMemberIds.length > 0 &&
+      typeof fields.amount === "number" && fields.amount > 0
+        ? equalSplits(fields.amount, pending.selectedMemberIds, { preferUserId: userId })
+        : undefined;
+
     await groupExpenseService.create({
       groupId: pending.groupId,
       requesterId: userId,
       actorName: user.name,
-      amount: pending.expense.amount,
-      description: pending.expense.description,
-      category: pending.expense.category,
-      transactionDate: pending.expense.transactionDate,
+      amount: fields.amount,
+      description: fields.description,
+      category: fields.category,
+      transactionDate: fields.transactionDate,
       paidById: userId,
       splits,
     });
   } catch (error) {
+    await restoreDraft(GPENDING_KEY(phone), draft, GEXPENSE_TTL);
     // e.g. the user or a selected member left the group after the draft was made.
     if (error instanceof RequestError) {
-      await sendMessage(phone, `⚠️ ${error.message}`);
+      await sendMessage(
+        phone,
+        error.message === SPLIT_USER_NOT_MEMBER
+          ? "⚠️ Someone in this split has left the group. Tap Custom Split to update it."
+          : `⚠️ ${error.message}`
+      );
       return;
     }
     throw error;
   }
 
-  await invalidateGroupCaches(pending.groupId);
-  await redis.del(GPENDING_KEY(phone));
+  await notifyGroupExpenseCreated(pending.groupId);
 
   await sendMessage(
     phone,
-    `✅ Saved to *${pending.groupName}*: ₹${pending.expense.amount} · ${pending.expense.description}`
+    `✅ Saved to *${pending.groupName}*: ₹${String(fields.amount)} · ${String(fields.description)}${dateReplaced ? `\n\n${BOT_DATE_NOTE}` : ""}`
   );
 }
 
@@ -808,8 +910,7 @@ async function handleChangeSplit(
   phone: string,
   userId: string
 ): Promise<void> {
-  const redis = await ensureRedis();
-  const raw = await redis.get(GPENDING_KEY(phone));
+  const raw = await kv.get(GPENDING_KEY(phone));
 
   if (!raw) {
     await sendMessage(phone, "Session expired. Use /group again.");
@@ -826,9 +927,9 @@ async function handleChangeSplit(
 
   if (!membership) {
     await Promise.all([
-      redis.del(GPENDING_KEY(phone)),
-      redis.del(GSEL_KEY(phone)),
-      redis.del(GSELAWAIT_KEY(phone)),
+      kv.del(GPENDING_KEY(phone)),
+      kv.del(GSEL_KEY(phone)),
+      kv.del(GSELAWAIT_KEY(phone)),
     ]);
     await sendMessage(phone, "Group not found.");
     return;
@@ -844,10 +945,13 @@ async function handleChangeSplit(
     name: displayName(m.user),
   }));
 
-  const selected = pending.selectedMemberIds ?? members.map((m) => m.id);
+  // A selected member may have left since the draft was made; show only current members as selected.
+  const memberIds = new Set(members.map((m) => m.id));
+  const kept = (pending.selectedMemberIds ?? []).filter((id) => memberIds.has(id));
+  const selected = kept.length > 0 ? kept : members.map((m) => m.id);
   const selState: MemberSelectionState = { members, selected };
-  await redis.setEx(GSEL_KEY(phone), GEXPENSE_TTL, JSON.stringify(selState));
-  await redis.setEx(GSELAWAIT_KEY(phone), GEXPENSE_TTL, "1");
+  await kv.setEx(GSEL_KEY(phone), GEXPENSE_TTL, JSON.stringify(selState));
+  await kv.setEx(GSELAWAIT_KEY(phone), GEXPENSE_TTL, "1");
 
   const memberList = members
     .map((m, i) => `${i + 1}. ${selected.includes(m.id) ? "✅" : "❌"} ${m.name}`)
@@ -863,15 +967,14 @@ async function handleMemberSelectionInput(
   phone: string,
   text: string
 ): Promise<void> {
-  const redis = await ensureRedis();
   const [selRaw, pendingRaw] = await Promise.all([
-    redis.get(GSEL_KEY(phone)),
-    redis.get(GPENDING_KEY(phone)),
+    kv.get(GSEL_KEY(phone)),
+    kv.get(GPENDING_KEY(phone)),
   ]);
 
   if (!selRaw || !pendingRaw) {
     await sendMessage(phone, "Session expired. Use /group again.");
-    await redis.del(GSELAWAIT_KEY(phone));
+    await kv.del(GSELAWAIT_KEY(phone));
     return;
   }
 
@@ -893,10 +996,10 @@ async function handleMemberSelectionInput(
 
   pending.selectedMemberIds = indices.map((i) => selState.members[i].id);
 
-  await redis.setEx(GPENDING_KEY(phone), GEXPENSE_TTL, JSON.stringify(pending));
+  await kv.setEx(GPENDING_KEY(phone), GEXPENSE_TTL, JSON.stringify(pending));
   await Promise.all([
-    redis.del(GSEL_KEY(phone)),
-    redis.del(GSELAWAIT_KEY(phone)),
+    kv.del(GSEL_KEY(phone)),
+    kv.del(GSELAWAIT_KEY(phone)),
   ]);
 
   await sendButtons(phone, buildGroupConfirmText(pending), [
@@ -907,13 +1010,12 @@ async function handleMemberSelectionInput(
 }
 
 async function handleGroupCancel(phone: string): Promise<void> {
-  const redis = await ensureRedis();
   await Promise.all([
-    redis.del(GEXPENSE_KEY(phone)),
-    redis.del(GPENDING_KEY(phone)),
-    redis.del(GAWAITING_KEY(phone)),
-    redis.del(GSEL_KEY(phone)),
-    redis.del(GSELAWAIT_KEY(phone)),
+    kv.del(GEXPENSE_KEY(phone)),
+    kv.del(GPENDING_KEY(phone)),
+    kv.del(GAWAITING_KEY(phone)),
+    kv.del(GSEL_KEY(phone)),
+    kv.del(GSELAWAIT_KEY(phone)),
   ]);
   await sendMessage(phone, "❌ Cancelled.");
 }
@@ -972,7 +1074,7 @@ async function processMessage(
   const contactName = profileName ?? "there";
   const phone = message.from;
 
-  await markAsRead(message.id).catch(() => {});
+  await markAsRead(message.id);
 
   // Interactive responses (button clicks / list selections)
   if (message.type === "interactive" && message.interactive) {
@@ -1076,24 +1178,29 @@ async function processMessage(
     return;
   }
 
-  const redis = await ensureRedis();
 
-  const awaitingRaw = await redis.get(AWAITING_KEY(phone));
+  const awaitingRaw = await kv.get(AWAITING_KEY(phone));
   if (awaitingRaw) {
     const state = JSON.parse(awaitingRaw) as AwaitingState;
     await handleAwaitingInput(phone, text, state);
     return;
   }
 
-  const gselAwaitingRaw = await redis.get(GSELAWAIT_KEY(phone));
+  const gselAwaitingRaw = await kv.get(GSELAWAIT_KEY(phone));
   if (gselAwaitingRaw) {
     await handleMemberSelectionInput(phone, text);
     return;
   }
 
-  const gawaitingRaw = await redis.get(GAWAITING_KEY(phone));
+  const gawaitingRaw = await kv.get(GAWAITING_KEY(phone));
   if (gawaitingRaw) {
-    await redis.del(GAWAITING_KEY(phone));
+    // The prompt stays armed when refused, so the user can simply resend.
+    const refusal = await aiParseRefusal(user.id, text);
+    if (refusal) {
+      await sendMessage(phone, refusal);
+      return;
+    }
+    await kv.del(GAWAITING_KEY(phone));
     const groups = await getUserGroups(user.id);
     let expenses: ParsedExpense[];
     try {
@@ -1109,7 +1216,7 @@ async function processMessage(
       );
       return;
     }
-    await redis.setEx(
+    await kv.setEx(
       GEXPENSE_KEY(phone),
       GEXPENSE_TTL,
       JSON.stringify(toGroupExpense(expenses[0]))
@@ -1123,7 +1230,38 @@ async function processMessage(
     return;
   }
 
-  await handleTextExpense(phone, text);
+  await handleTextExpense(phone, user.id, text);
+}
+
+// Meta redelivers a message when a webhook is slow or fails, so each message id is acted on
+// once. Fails open: a Redis error processes it (the draft claim still prevents double saves).
+async function isFirstDelivery(messageId: string): Promise<boolean> {
+  try {
+    const marked = await botRedis((redis) =>
+      redis.set(`bot:wa:msg:${sha256(messageId)}`, "1", {
+        expiration: { type: "EX", value: MESSAGE_DEDUPE_TTL },
+        condition: "NX",
+      })
+    );
+    return marked === "OK";
+  } catch {
+    return true;
+  }
+}
+
+async function processIncoming(message: WhatsAppMessage, profileName: string | null): Promise<void> {
+  // Before any DB, AI or outbound work (even the read receipt), so an unlinked number flooding
+  // the bot can't mint unlimited link tokens or replies. Over the limit it is dropped silently.
+  if (await isRateLimited(`bot:wa:${sha256(message.from)}`, CHAT_LIMIT_PER_MINUTE, 60)) return;
+  if (!(await isFirstDelivery(message.id))) return;
+
+  try {
+    await processMessage(message, profileName);
+  } catch (error) {
+    // The message is marked delivered and Meta never retries a 200, so the user is told instead.
+    logRouteError("WhatsApp webhook error", error);
+    await sendMessage(message.from, error instanceof RequestError ? `⚠️ ${error.message}` : TRY_AGAIN);
+  }
 }
 
 // ── Route handlers ────────────────────────────────────────────────────────
@@ -1184,9 +1322,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         if (!isMessage(message)) continue;
 
         try {
-          await processMessage(message, profileNameFor(contacts, message.from));
-        } catch {
-          // Swallow errors so Meta doesn't retry endlessly
+          await processIncoming(message, profileNameFor(contacts, message.from));
+        } catch (error) {
+          logRouteError("WhatsApp webhook error", error);
         }
       }
     }

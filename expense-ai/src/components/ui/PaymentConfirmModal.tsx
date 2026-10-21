@@ -7,6 +7,9 @@ import { Check, PartyPopper } from "lucide-react"
 import { formatCurrency } from "@/lib/currency"
 import { clearPendingPayment } from "@/hooks/usePaymentReturn"
 import { fireConfetti } from "@/lib/confetti"
+import { IDEMPOTENCY_KEY_REUSED, createRequestHeaders, readApiError } from "@/lib/api-client"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
+import { useLanguage } from "@/contexts/LanguageContext"
 import type { PendingPayment } from "@/hooks/usePaymentReturn"
 import type { ToastType } from "@/hooks/useToast"
 
@@ -24,15 +27,24 @@ export function PaymentConfirmModal({
   showToast,
 }: PaymentConfirmModalProps) {
   const [isSaving, setIsSaving] = useState(false)
+  const saveGuard = useSubmitGuard()
+  const { t } = useLanguage()
 
   if (!payment) return null
 
   const handleConfirm = async () => {
+    // Scoped to the stored payment's identity, not the object: every return to the tab re-reads a fresh copy of the same entry.
+    const guardKey = saveGuard.start(`${payment.savedAt}:${payment.payerId}:${payment.receiverId}:${payment.amount}:${payment.groupId}`)
+    if (!guardKey) return
+    // Entries saved before keys were stored with them fall back to the in-memory key.
+    const idempotencyKey = payment.idempotencyKey || guardKey
     setIsSaving(true)
+    let succeeded = false
+    let errorCode: string | undefined
     try {
       const res = await fetch("/api/settlements", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({
           amount: payment.amount,
           groupId: payment.groupId || null,
@@ -42,17 +54,20 @@ export function PaymentConfirmModal({
       })
 
       if (res.ok) {
+        succeeded = true
         clearPendingPayment()
         onDismiss()
         onConfirmed()
         setTimeout(fireConfetti, 200)
       } else {
-        const data = await res.json()
-        showToast(data.message || "Failed to record payment. Please try again.", "error")
+        const { message, code } = await readApiError(res)
+        errorCode = code
+        showToast(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || "Failed to record payment. Please try again.", "error")
       }
     } catch {
       showToast("Something went wrong. Please try again.", "error")
     } finally {
+      saveGuard.finish(succeeded, errorCode)
       setIsSaving(false)
     }
   }

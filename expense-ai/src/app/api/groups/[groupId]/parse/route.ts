@@ -3,7 +3,7 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { callAI } from "@/lib/ai-client";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
-import { isRateLimited, rateLimitRetryAfter } from "@/lib/rate-limit";
+import { consumeAiParseQuota } from "@/lib/rate-limit";
 import { findUserByEmailWithSelect } from "@/lib/users";
 
 // One expense per message; the cap also bounds the regex fallback, which backtracks quadratically.
@@ -313,21 +313,12 @@ export async function POST(
       );
     }
 
-    // Shared with /api/personal/parse and keyed by user id, so no email lands in a Redis key.
-    // Fails open when Redis is down; Gemini's own quota is the backstop.
-    if (await isRateLimited(`ai-parse:${session.user.id}`, 20, 60)) {
+    // Shared with the other parse route and the bots; fails open when Redis is down.
+    const quota = await consumeAiParseQuota(session.user.id);
+    if (quota) {
       return NextResponse.json(
-        { message: "Too many requests. Please wait a minute and try again.", code: "rate_limited" },
-        { status: 429, headers: { "Retry-After": "60" } }
-      );
-    }
-
-    // Checked only after the minute bucket passes, so rejected retries never burn the daily budget.
-    const dayRetryAfter = await rateLimitRetryAfter(`ai-parse-day:${session.user.id}`, 300, 86400);
-    if (dayRetryAfter !== null) {
-      return NextResponse.json(
-        { message: "Daily limit reached. Please try again later.", code: "daily_limit" },
-        { status: 429, headers: { "Retry-After": String(dayRetryAfter) } }
+        { message: quota.message, code: quota.code },
+        { status: 429, headers: { "Retry-After": String(quota.retryAfter) } }
       );
     }
 

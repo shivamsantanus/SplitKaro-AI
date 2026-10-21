@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react"
+import { newIdempotencyKey } from "@/lib/api-client"
 
 export type PendingPayment = {
   amount: number
@@ -8,13 +9,15 @@ export type PendingPayment = {
   groupId: string
   groupName: string
   savedAt: number   // Date.now() when saved — used to discard stale entries
+  // Stored with the entry so a confirm retried after a lost response, a tab switch or a PWA reload sends the same key.
+  idempotencyKey?: string
 }
 
 const KEY = "pending_payment"
 const MAX_AGE_MS = 10 * 60 * 1000  // discard after 10 minutes
 
-export function savePendingPayment(p: Omit<PendingPayment, "savedAt">) {
-  localStorage.setItem(KEY, JSON.stringify({ ...p, savedAt: Date.now() }))
+export function savePendingPayment(p: Omit<PendingPayment, "savedAt" | "idempotencyKey">) {
+  localStorage.setItem(KEY, JSON.stringify({ ...p, savedAt: Date.now(), idempotencyKey: newIdempotencyKey() }))
 }
 
 export function clearPendingPayment() {

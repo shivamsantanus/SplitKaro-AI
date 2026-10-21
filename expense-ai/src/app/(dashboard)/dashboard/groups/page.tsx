@@ -18,6 +18,9 @@ import { BottomNav } from "@/components/shared/BottomNav"
 import { CategoryIcon } from "@/components/shared/CategoryIcon"
 import { SoloExpenseModal } from "@/components/ui/SoloExpenseModal"
 import { formatCurrency } from "@/lib/currency"
+import { IDEMPOTENCY_KEY_REUSED, createRequestHeaders, readApiError } from "@/lib/api-client"
+import { useLanguage } from "@/contexts/LanguageContext"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
 import {
   Users,
   Activity,
@@ -29,6 +32,9 @@ import {
   Check,
 } from "lucide-react"
 import { RupeeSpinner } from "@/components/ui/RupeeSpinner"
+
+// The server rounds balances to paise, so anything from half a paisa up is a real row the user must be able to settle.
+const BALANCE_EPSILON = 0.005
 
 function GroupsContent() {
   const router = useRouter()
@@ -43,6 +49,9 @@ function GroupsContent() {
   const [settleTarget, setSettleTarget] = useState<{ userId: string; name: string; amount: number } | null>(null)
   const [settleInputAmount, setSettleInputAmount] = useState("")
   const [isSettling, setIsSettling] = useState(false)
+  const [settleError, setSettleError] = useState("")
+  const settleGuard = useSubmitGuard()
+  const { t } = useLanguage()
 
   const { data: groups = [], isLoading: loading } = useGroupsQuery(showArchived)
   const { data: activities = [], isLoading: loadingActivities } = useActivitiesQuery(activeTab === "activity")
@@ -58,13 +67,13 @@ function GroupsContent() {
   groups.forEach((group: any) => {
     group.debts?.forEach((debt: any) => {
       if (!consolidatedDebts[debt.userId]) {
-        consolidatedDebts[debt.userId] = { ...debt }
+        consolidatedDebts[debt.userId] = { ...debt, name: debt.name || t("groupDetail.someone") }
       } else {
         consolidatedDebts[debt.userId].amount += debt.amount
       }
     })
   })
-  const peopleList = Object.values(consolidatedDebts).filter((p) => Math.abs(p.amount) > 0.01)
+  const peopleList = Object.values(consolidatedDebts).filter((p) => Math.abs(p.amount) >= BALANCE_EPSILON)
 
   // Per-person breakdown: individual (solo-transactions) vs real groups
   const soloGroup = groups.find((g: any) => g.id === "solo-transactions")
@@ -104,11 +113,18 @@ function GroupsContent() {
     const soloAmount = soloDebtByUser[person.userId] ?? 0
     setSettleTarget({ ...person, amount: soloAmount })
     setSettleInputAmount(Math.abs(soloAmount).toFixed(2))
+    setSettleError("")
+    settleGuard.reset()
   }
 
   const handlePeerSettle = async () => {
     if (!settleTarget || !settleInputAmount || parseFloat(settleInputAmount) <= 0) return
+    const idempotencyKey = settleGuard.start()
+    if (!idempotencyKey) return
     setIsSettling(true)
+    setSettleError("")
+    let succeeded = false
+    let errorCode: string | undefined
     try {
       const currentUserId = (session?.user as any)?.id as string
       const payerId = settleTarget.amount > 0 ? settleTarget.userId : currentUserId
@@ -116,7 +132,7 @@ function GroupsContent() {
 
       const response = await fetch("/api/settlements", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({
           amount: parseFloat(settleInputAmount),
           groupId: null,
@@ -126,14 +142,20 @@ function GroupsContent() {
       })
 
       if (response.ok) {
+        succeeded = true
         setSettleTarget(null)
         setSettleInputAmount("")
         queryClient.invalidateQueries({ queryKey: ["groups"] })
         queryClient.invalidateQueries({ queryKey: ["analytics"] })
+      } else {
+        const { message, code } = await readApiError(response)
+        errorCode = code
+        setSettleError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || t("common.error"))
       }
-    } catch (err) {
-      console.error("Settlement failed", err)
+    } catch {
+      setSettleError(t("common.connectionError"))
     } finally {
+      settleGuard.finish(succeeded, errorCode)
       setIsSettling(false)
     }
   }
@@ -246,8 +268,8 @@ function GroupsContent() {
               <div className="space-y-2">
                 {groups.map((group: any) => {
                   const balance = group.yourBalance || 0
-                  const isOwed = balance > 0.01
-                  const owes = balance < -0.01
+                  const isOwed = balance >= BALANCE_EPSILON
+                  const owes = balance <= -BALANCE_EPSILON
 
                   return (
                     <Card
@@ -455,7 +477,7 @@ function GroupsContent() {
               peopleList.map((person) => {
                 const soloAmt = soloDebtByUser[person.userId] ?? 0
                 const groupDebts = groupDebtsByUser[person.userId] ?? []
-                const hasSolo = Math.abs(soloAmt) > 0.01
+                const hasSolo = Math.abs(soloAmt) >= BALANCE_EPSILON
 
                 return (
                   <Card
@@ -561,6 +583,10 @@ function GroupsContent() {
                 autoFocus
               />
             </div>
+
+            {settleError && (
+              <p role="alert" className="text-xs text-rose-500 font-bold text-center dark:text-rose-400">{settleError}</p>
+            )}
 
             <div className="flex flex-col gap-3">
               <Button

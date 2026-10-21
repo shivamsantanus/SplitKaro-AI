@@ -1,13 +1,18 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { groupExpenseService, parseTransactionDate } from "@/lib/group-expense-service";
-import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
-import { invalidateGroupCaches, invalidateUserCaches } from "@/lib/cache-invalidation";
-import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-categories";
+import {
+  groupExpenseService,
+  notifyGroupExpenseCreated,
+  parseDescription,
+  parseOptionalPayer,
+} from "@/lib/group-expense-service";
+import { inferExpenseCategory } from "@/lib/expense-categories";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
-import { validateSoloParticipants } from "@/lib/solo-participants";
+import { notifySoloParticipants, validateSoloParticipants } from "@/lib/solo-participants";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { beginIdempotent } from "@/lib/idempotency";
+import { parseCategory, parseMoney, parseTransactionDate } from "@/lib/validation";
 
 export async function POST(req: Request) {
   try {
@@ -25,22 +30,10 @@ export async function POST(req: Request) {
 
     const { amount, description, groupId, paidById, splits, category, transactionDate } = body;
 
-    if (!amount || !description) {
-      return NextResponse.json(
-        { message: "Missing required fields" },
-        { status: 400 }
-      );
-    }
-
-    if (typeof description !== "string") {
-      return NextResponse.json({ message: "Description is required" }, { status: 400 });
-    }
-
     if (groupId !== undefined && groupId !== null && typeof groupId !== "string") {
       return invalidBody();
     }
 
-    // Find the user by email
     const user = await findUserByEmailWithSelect(session.user.email, {
       id: true,
       name: true,
@@ -53,102 +46,93 @@ export async function POST(req: Request) {
       );
     }
 
-    if (groupId) {
-      const expense = await groupExpenseService.create({
-        groupId,
-        requesterId: user.id,
-        actorName: user.name,
-        amount,
-        description,
-        paidById,
-        splits,
-        category,
-        transactionDate,
-      });
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
+    const claim = idem.kind === "claimed" ? idem : null;
 
-      await invalidateGroupCaches(groupId);
-      await publishGroupEvent(groupId, "EXPENSE_ADDED");
-      return NextResponse.json(expense, { status: 201 });
-    }
-
-    const expenseAmount = parseFloat(String(amount));
-
-    if (!Number.isFinite(expenseAmount) || expenseAmount <= 0) {
-      return NextResponse.json({ message: "Amount must be greater than 0" }, { status: 400 });
-    }
-
-    const payerUserId = paidById || user.id;
-
-    if (typeof payerUserId !== "string") {
-      return NextResponse.json({ message: "Payer is required" }, { status: 400 });
-    }
-
-    // A non-string category is treated as missing rather than crashing the normalizer.
-    const expenseCategory = typeof category === "string" && category
-      ? normalizeExpenseCategory(category)
-      : inferExpenseCategory(description);
-    const expenseDate = parseTransactionDate(transactionDate);
-
-    const expenseSplitData = await validateSoloParticipants({
-      callerId: user.id,
-      payerId: payerUserId,
-      splits,
-    });
-
-    const totalSplitAmount = expenseSplitData.reduce((sum, split) => sum + split.amount, 0);
-
-    if (Math.abs(totalSplitAmount - expenseAmount) > 0.1) {
-      return NextResponse.json({ message: "Split amounts must equal the total expense amount" }, { status: 400 });
-    }
-
-    // Create the expense and splits in a transaction
-    const expense = await prisma.$transaction(async (tx) => {
-      const newExpense = await tx.expense.create({
-        data: {
-          amount: expenseAmount,
+    try {
+      if (groupId) {
+        const expense = await groupExpenseService.create({
+          groupId,
+          requesterId: user.id,
+          actorName: user.name,
+          amount,
           description,
-          category: expenseCategory,
-          groupId: null,
-          paidById: payerUserId,
-          transactionDate: expenseDate ?? new Date(),
-        },
-      });
+          paidById,
+          splits,
+          category,
+          transactionDate,
+        });
 
-      await tx.expenseSplit.createMany({
-        data: expenseSplitData.map((split) => ({
-          expenseId: newExpense.id,
-          userId: split.userId,
-          amount: split.amount,
-        })),
-      });
+        await claim?.complete(201, expense);
+        await notifyGroupExpenseCreated(groupId);
+        return NextResponse.json(expense, { status: 201 });
+      }
 
-      // Create activity log
-      await tx.activity.create({
-        data: {
-          type: "EXPENSE_ADDED",
-          message: `${displayName(user)} added "${description}"`,
-          groupId: null,
-          userId: user.id,
-          metadata: {
+      const expenseAmount = parseMoney(amount);
+      const expenseDescription = parseDescription(description);
+      const payerUserId = parseOptionalPayer(paidById) ?? user.id;
+      const expenseCategory = parseCategory(category, "EXPENSE") ?? inferExpenseCategory(expenseDescription);
+      const expenseDate = parseTransactionDate(transactionDate);
+
+      const expenseSplitData = await validateSoloParticipants({
+        callerId: user.id,
+        payerId: payerUserId,
+        splits,
+        amount: expenseAmount,
+      });
+      const splitUserIds = expenseSplitData.map((split) => split.userId);
+      const participantIds = [...new Set([payerUserId, ...splitUserIds])];
+
+      const expense = await prisma.$transaction(async (tx) => {
+        const newExpense = await tx.expense.create({
+          data: {
             amount: expenseAmount,
-            description,
+            description: expenseDescription,
             category: expenseCategory,
-            splitUserIds: expenseSplitData.map((split) => split.userId),
+            groupId: null,
             paidById: payerUserId,
-          }
-        }
+            transactionDate: expenseDate ?? new Date(),
+          },
+        });
+
+        await tx.expenseSplit.createMany({
+          data: expenseSplitData.map((split) => ({
+            expenseId: newExpense.id,
+            userId: split.userId,
+            amount: split.amount,
+          })),
+        });
+
+        await tx.activity.create({
+          data: {
+            type: "EXPENSE_ADDED",
+            message: `${displayName(user)} added "${expenseDescription}"`,
+            groupId: null,
+            userId: user.id,
+            metadata: {
+              amount: expenseAmount,
+              description: expenseDescription,
+              category: expenseCategory,
+              splitUserIds,
+              paidById: payerUserId,
+              participantIds,
+            },
+          },
+        });
+
+        return newExpense;
       });
 
-      return newExpense;
-    });
+      await claim?.complete(201, expense);
+      // The payer may be neither the caller nor in the splits ("A paid for me"), so it is added explicitly.
+      await notifySoloParticipants([user.id, ...participantIds], "EXPENSE_ADDED");
 
-    const participantIds = [user.id, ...expenseSplitData.map(s => s.userId).filter(id => id !== user.id)];
-    await Promise.all([
-      ...participantIds.map(id => publishUserEvent(id, "EXPENSE_ADDED")),
-      ...participantIds.map(id => invalidateUserCaches(id)),
-    ]);
-
-    return NextResponse.json(expense, { status: 201 });
+      return NextResponse.json(expense, { status: 201 });
+    } catch (error) {
+      await claim?.release();
+      throw error;
+    }
   } catch (error) {
     return errorResponse("Expense creation error", error);
   }

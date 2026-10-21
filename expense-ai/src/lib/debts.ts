@@ -29,8 +29,25 @@ type SimplifiedTransfer = {
   amount: number;
 };
 
-function roundToCents(value: number) {
-  return Math.round(value * 100) / 100;
+// Legacy rows hold unrounded splits such as 12.125. Each amount is converted to whole paise
+// once, rounding halves away from zero, and the same integer is added to both sides, so the
+// balances always sum to exactly zero. The epsilon absorbs float noise like 33.33 * 100.
+export function toPaise(amount: number): number {
+  return Math.sign(amount) * Math.round(Math.abs(amount) * 100 + 1e-6);
+}
+
+function fromPaise(paise: number): number {
+  return paise / 100 || 0;
+}
+
+// One definition of "settled" for the display filters and the exit/delete guards: anything
+// that rounds to zero paise. A 1-paisa balance is real, shown and settleable.
+export function isSettledAmount(amount: number): boolean {
+  return toPaise(amount) === 0;
+}
+
+function addPaise(map: Map<string, number>, key: string, paise: number) {
+  map.set(key, (map.get(key) ?? 0) + paise);
 }
 
 export function buildNetBalances(
@@ -38,11 +55,11 @@ export function buildNetBalances(
   expenses: ExpenseInfo[],
   settlements: SettlementInfo[]
 ) {
-  const balances = new Map<string, number>();
+  const paise = new Map<string, number>();
   const memberIds = new Set(members.map((member) => member.userId));
 
   for (const member of members) {
-    balances.set(member.userId, 0);
+    paise.set(member.userId, 0);
   }
 
   for (const expense of expenses) {
@@ -55,14 +72,9 @@ export function buildNetBalances(
         continue;
       }
 
-      balances.set(
-        expense.paidById,
-        roundToCents((balances.get(expense.paidById) ?? 0) + split.amount)
-      );
-      balances.set(
-        split.userId,
-        roundToCents((balances.get(split.userId) ?? 0) - split.amount)
-      );
+      const p = toPaise(split.amount);
+      addPaise(paise, expense.paidById, p);
+      addPaise(paise, split.userId, -p);
     }
   }
 
@@ -71,31 +83,29 @@ export function buildNetBalances(
       continue;
     }
 
-    balances.set(
-      settlement.payerId,
-      roundToCents((balances.get(settlement.payerId) ?? 0) + settlement.amount)
-    );
-    balances.set(
-      settlement.receiverId,
-      roundToCents((balances.get(settlement.receiverId) ?? 0) - settlement.amount)
-    );
+    const p = toPaise(settlement.amount);
+    addPaise(paise, settlement.payerId, p);
+    addPaise(paise, settlement.receiverId, -p);
   }
 
+  const balances = new Map<string, number>();
+  for (const [userId, value] of paise) {
+    balances.set(userId, fromPaise(value));
+  }
   return balances;
 }
 
 export function simplifyGroupDebts(
   balances: Map<string, number>
 ) {
-  const debtors = Array.from(balances.entries())
-    .filter(([, amount]) => amount < -0.01)
-    .map(([userId, amount]) => ({ userId, amount: Math.abs(amount) }))
-    .sort((a, b) => b.amount - a.amount);
-
-  const creditors = Array.from(balances.entries())
-    .filter(([, amount]) => amount > 0.01)
-    .map(([userId, amount]) => ({ userId, amount }))
-    .sort((a, b) => b.amount - a.amount);
+  const entries = Array.from(balances.entries()).map(([userId, amount]) => ({ userId, paise: toPaise(amount) }));
+  const debtors = entries
+    .filter((entry) => entry.paise < 0)
+    .map((entry) => ({ userId: entry.userId, paise: -entry.paise }))
+    .sort((a, b) => b.paise - a.paise);
+  const creditors = entries
+    .filter((entry) => entry.paise > 0)
+    .sort((a, b) => b.paise - a.paise);
 
   const transfers: SimplifiedTransfer[] = [];
   let debtorIndex = 0;
@@ -104,24 +114,22 @@ export function simplifyGroupDebts(
   while (debtorIndex < debtors.length && creditorIndex < creditors.length) {
     const debtor = debtors[debtorIndex];
     const creditor = creditors[creditorIndex];
-    const amount = roundToCents(Math.min(debtor.amount, creditor.amount));
+    const paise = Math.min(debtor.paise, creditor.paise);
 
-    if (amount > 0.01) {
-      transfers.push({
-        fromUserId: debtor.userId,
-        toUserId: creditor.userId,
-        amount,
-      });
-    }
+    transfers.push({
+      fromUserId: debtor.userId,
+      toUserId: creditor.userId,
+      amount: fromPaise(paise),
+    });
 
-    debtor.amount = roundToCents(debtor.amount - amount);
-    creditor.amount = roundToCents(creditor.amount - amount);
+    debtor.paise -= paise;
+    creditor.paise -= paise;
 
-    if (debtor.amount <= 0.01) {
+    if (debtor.paise === 0) {
       debtorIndex += 1;
     }
 
-    if (creditor.amount <= 0.01) {
+    if (creditor.paise === 0) {
       creditorIndex += 1;
     }
   }
@@ -146,9 +154,8 @@ export function buildPairwiseTransfers(
 ): SimplifiedTransfer[] {
   const memberIds = new Set(members.map((member) => member.userId));
   const owes = new Map<string, number>();
-  const add = (debtor: string, creditor: string, amount: number) => {
-    const key = `${debtor}:${creditor}`;
-    owes.set(key, roundToCents((owes.get(key) ?? 0) + amount));
+  const add = (debtor: string, creditor: string, paise: number) => {
+    addPaise(owes, `${debtor}:${creditor}`, paise);
   };
 
   for (const expense of expenses) {
@@ -159,7 +166,7 @@ export function buildPairwiseTransfers(
       if (!memberIds.has(split.userId) || split.userId === expense.paidById) {
         continue;
       }
-      add(split.userId, expense.paidById, split.amount);
+      add(split.userId, expense.paidById, toPaise(split.amount));
     }
   }
 
@@ -167,7 +174,7 @@ export function buildPairwiseTransfers(
     if (!memberIds.has(settlement.payerId) || !memberIds.has(settlement.receiverId)) {
       continue;
     }
-    add(settlement.payerId, settlement.receiverId, -settlement.amount);
+    add(settlement.payerId, settlement.receiverId, -toPaise(settlement.amount));
   }
 
   const transfers: SimplifiedTransfer[] = [];
@@ -175,11 +182,11 @@ export function buildPairwiseTransfers(
     for (let j = i + 1; j < members.length; j += 1) {
       const a = members[i].userId;
       const b = members[j].userId;
-      const net = roundToCents((owes.get(`${a}:${b}`) ?? 0) - (owes.get(`${b}:${a}`) ?? 0));
-      if (net > 0.01) {
-        transfers.push({ fromUserId: a, toUserId: b, amount: net });
-      } else if (net < -0.01) {
-        transfers.push({ fromUserId: b, toUserId: a, amount: Math.abs(net) });
+      const net = (owes.get(`${a}:${b}`) ?? 0) - (owes.get(`${b}:${a}`) ?? 0);
+      if (net > 0) {
+        transfers.push({ fromUserId: a, toUserId: b, amount: fromPaise(net) });
+      } else if (net < 0) {
+        transfers.push({ fromUserId: b, toUserId: a, amount: fromPaise(-net) });
       }
     }
   }
@@ -225,5 +232,5 @@ export function getUserDebtSummaries(
     }
   }
 
-  return debts.filter((debt) => Math.abs(debt.amount) > 0.01);
+  return debts.filter((debt) => !isSettledAmount(debt.amount));
 }

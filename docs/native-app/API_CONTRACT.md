@@ -1,6 +1,6 @@
 # SplitKaro API contract for the native app
 
-This describes the `expense-ai/` working tree on 2026-10-18 (Phase 3), including uncommitted changes. All paths are relative to `expense-ai/`. If this document and the code disagree, the code is right; fix the document.
+This describes the `expense-ai/` working tree on 2026-10-21 (Phase 4), including uncommitted changes. All paths are relative to `expense-ai/`. If this document and the code disagree, the code is right; fix the document.
 
 Stack: Next.js 16.1.6 (App Router), NextAuth 4, Prisma 6 on PostgreSQL (Supabase), node-redis 5.11, TanStack Query 5. CLAUDE.md says Next 15; that is out of date.
 
@@ -26,8 +26,8 @@ Five domain reports were merged into this file. Where they disagreed, the route 
   - Where it is off, dev sessions die too: mobile dev access tokens get 401, and dev refresh sessions are deleted. Web cookies from dev login (and from `scripts/mint-test-session.mjs`) carry `provider: "dev-credentials"` and are rejected: routes answer 401, and the browser's cookie is cleared on its next `/api/auth/session` call. Cookies minted before Phase 1 carry no tag.
   - Point `EXPO_PUBLIC_API_URL` only at a server that runs against the local test DB (`docs/native-app/PHASES.md`).
 - **`npm run seed:test` refuses non-local hosts** for both `DATABASE_URL` and `REDIS_URL`.
-- **Nothing is idempotent.** Every test write against production creates a real row, and a retried POST creates a duplicate.
-- **No other endpoint here needs a schema change.** The server fixes suggested in section 7 and in the open questions are code-only.
+- **Every test write against production creates a real row.** Create POSTs are idempotent only when they carry an `Idempotency-Key` (§1.10); without one, a retried POST creates a duplicate.
+- **No other endpoint here needs a schema change.** Phase 4 was code-only, and so are the server fixes suggested in section 7 and in the open questions, unless a question says otherwise.
 
 ### 1.2 Tokens (`src/lib/mobile-auth-service.ts`, `src/lib/session.ts`)
 
@@ -35,7 +35,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 - Lifetime: 15 minutes.
 - Send it as `Authorization: Bearer <accessToken>` on every `/api/**` route, `/api/events` included.
 - It is an encrypted NextAuth JWE, so it is **opaque to the client**. Schedule refreshes from `accessTokenExpiresAt`.
-- It carries `sub`/`id`, `email`, `name` and `provider` as they were when the token was issued.
+- It carries `sub`/`id`, `email`, `name` and `provider` as they were when the token was issued, plus `sid` (Phase 4, additive): the `MobileSession` id, the same across refreshes. Only the realtime stream reads `sid` (§3.1); tokens minted before Phase 4 have none and keep working.
 
 **Refresh token**
 - Format: `<sessionId>.<256-bit secret>`. Treat it as **opaque**: store it and send it back unchanged.
@@ -46,7 +46,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
   - A forged token that carries a real session id gets 401 and deletes nothing.
 - On a network error or 5xx from `/refresh`, keep the tokens and retry with the **same** refresh token. Sign out only on 401.
 
-**How the bearer header is handled** (`session.ts:9-18`)
+**How the bearer header is handled** (`bearerToken` in `session.ts`)
 - A header matching `/^bearer(\s|$)/i` is authoritative, even when the token is invalid. There is no fallback to the cookie.
 - A missing, expired or tampered token, or a dev token on a server where dev login is off (production, no `ALLOW_DEV_LOGIN=1`, or a non-local DB; see §1.1), all return `401 {"message":"Unauthorized"}`. The client cannot tell these apart.
 - Client rule:
@@ -55,8 +55,8 @@ Five domain reports were merged into this file. Where they disagreed, the route 
   3. Keep one refresh in flight at a time and share it between callers.
 
 **Revocation**
-- Logout and `DELETE /api/mobile/auth/sessions` do **not** invalidate access tokens already issued (they last up to 15 minutes).
-- They also do not close open SSE streams.
+- Logout and `DELETE /api/mobile/auth/sessions` do **not** invalidate access tokens already issued (they last up to 15 minutes) for REST calls.
+- Since Phase 4 they do end realtime streams: a token whose `sid` session is gone gets 401 from `/api/events`, and an open stream ends with `event: reauth` at its next re-validation (about 60 s, §3.1).
 
 **Keys**
 - Web cookies and bearer tokens derive different keys (salt `splitkaro.mobile-access-token`). Neither is accepted in place of the other.
@@ -76,50 +76,68 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 ### 1.4 Error body and status codes
 
 **Error body**
-- Every error body is `{ "message": string }`, on every app route (Phase 3). CLAUDE.md says `{ error }`, but the code uses `message`. Only the bot webhooks use `{ error }`.
-- Extra fields: the add-by-email 404/400 carry `emails: string[]` (§2.2C), and the parse 429 carries `code` (§2.2C).
+- Every error body is `{ "message": string }`, on every app route (Phase 3), plus an optional `code: string` (Phase 4). CLAUDE.md says `{ error }`, but the code uses `message`. Only the bot webhooks use `{ error }`.
+- Extra fields: the add-by-email 404/400 carry `emails: string[]` (§2.2C); the errors in the table below carry `code`.
 - Exception: `POST /api/mobile/auth/logout` returns `204` with no body.
-- **Conventions (Phase 3):**
-  - Malformed JSON, an empty body, or a body that isn't a JSON object (`null`, an array, a string, a number) gives 400 `Invalid request body` on every route that reads a body.
+- **Conventions (Phase 3, extended in Phase 4):**
+  - Malformed JSON, an empty body, a body over 256,000 bytes, or a body that isn't a JSON object (`null`, an array, a string, a number) gives 400 `Invalid request body` on every route that reads a body.
   - Known rule violations keep their own message and status.
+  - A row deleted by a concurrent request between the check and the write, where no route-specific 404 applies: 404 `Not found`.
+  - A busy database (group-lock wait over 5 s, transaction timeout, connection pool exhausted, deadlock): 503 `The server is busy, please try again` with `Retry-After: 1`. Nothing was saved; retry after the delay (with the same `Idempotency-Key` on a create POST).
   - Anything else (Prisma, Redis, a bug) is logged by name and code only and returns 500 `Something went wrong`. No raw error text reaches the client.
-- Server messages are English text. Map the known ones to i18n keys and show generic text for anything else.
+- Server messages are English text. Branch on `code` where there is one; otherwise map the known messages to i18n keys and show generic text for anything else.
+
+**Error codes**
+
+| `code` | Status | `message` | Returned by |
+|---|---|---|---|
+| `rate_limited`, `daily_limit` | 429 | see §2.2C | AI parse (both parse routes) |
+| `IDEMPOTENCY_IN_PROGRESS` | 409 | `This request is already being processed` (with `Retry-After: 1`) | create POSTs with an `Idempotency-Key` (§1.10) |
+| `IDEMPOTENCY_KEY_REUSED` | 422 | `Idempotency-Key was already used for a different request` | create POSTs with an `Idempotency-Key` |
+| `GROUP_UNSETTLED` | 409 | `Settle all balances before deleting this group` | `DELETE /api/groups/:id` |
+| `FORMER_MEMBER_BALANCES` | 409 | `Someone who left this group still has balances, so debts must stay simplified` | `PUT /api/groups/:id` turning `simplifyDebts` off |
+| `EXPENSE_HAS_FORMER_MEMBER` | 409 | `This expense involves someone who left the group` | `PUT` and `DELETE /api/expenses/:id` on a group expense |
+| `MEMBER_UNSETTLED` | 400 | leave: `You can only leave after all your balances in this group are settled.`; remove: `A member can only be removed after all of their balances in this group are settled.` (unchanged messages) | `POST .../leave`, `DELETE .../members/:memberId` |
+| `FORMER_MEMBER_SETTLEMENT_TOO_LARGE` | 400 | `This payment is more than the balance with someone who left the group` | group settlement create (§2.2E) |
+| `FORMER_MEMBER_SETTLEMENT_DIRECTION` | 400 | `This payment goes the wrong way for the balance with someone who left the group` | group settlement create |
 
 | Status | Meaning |
 |---|---|
 | 200 | Reads, PUT, DELETE, PATCH, and the auth token responses (sign-in returns 200, not 201) |
 | 201 | Created (groups, members, guests, expenses, settlements, personal transactions, solo guests) |
 | 204 | `POST /api/mobile/auth/logout` |
-| 400 | Validation failure, including `Invalid request body`. Details are per endpoint. |
-| 401 | No, invalid or expired token. Also: a bad Google token or nonce (`Sign-in expired, please try again`), wrong dev credentials, an expired refresh session, and expense PUT/DELETE when the user row is missing. |
-| 403 | Not a member, not an admin, or not a participant. **`GET /api/groups/:id` and group parse return 403 for a group that doesn't exist or was deleted.** |
-| 404 | `User not found` (account gone), or the entity is missing. `POST /leave` uses 404 for "You are not a member of this group". |
-| 409 | Bot link: the chat or number is already linked to another account |
+| 400 | Validation failure, including `Invalid request body` and `Invalid Idempotency-Key`. Shared rules in §1.9; details per endpoint. Also `MEMBER_UNSETTLED` and the two former-member settlement codes. |
+| 401 | No, invalid or expired token. Also: a bad Google token or nonce (`Sign-in expired, please try again`), wrong dev credentials, an expired refresh session, expense PUT/DELETE when the user row is missing, and `/api/events` for a revoked mobile session. |
+| 403 | Not an admin, not a participant, or not the payer of an individual payment. Not a member, on the routes that still say so: **`GET /api/groups/:id` (detail stays 403, also for a group that doesn't exist or was deleted)**, group parse, the group expense/settlement lists and member balances, and expense PUT/DELETE (`Forbidden`). |
+| 404 | `User not found` (account gone), or the entity is missing. **`Group not found` for a non-member, a former member, or a missing group** on group PUT/DELETE, expense create, settlement create (both routes of each), add member and add guest (Phase 4), so these answers don't reveal whether a group exists. `POST /leave` uses 404 for "You are not a member of this group". `Not found` for a concurrent-delete race (see above). |
+| 409 | `GROUP_UNSETTLED`, `FORMER_MEMBER_BALANCES`, `EXPENSE_HAS_FORMER_MEMBER`, `IDEMPOTENCY_IN_PROGRESS`; bot link: the chat or number is already linked to another account |
 | 410 | Bot link: the token expired or was already used |
-| 422 | `POST /api/personal/parse` found nothing |
-| 429 | Rate limits: auth sign-in (30 per 60 s per IP), the Google nonce endpoint (its own 30 per 60 s per IP), add by email (30 per hour per user), `/api/users/find` (20 per minute per user), AI parse (20 per 60 s and 300 per day per user), insights (30 AI calls per hour per user) |
-| 500 | `Something went wrong`: an internal failure. A malformed body no longer reaches this. |
-| 503 | `POST /api/mobile/auth/google`: Google's keys unreachable, or Redis unavailable while recording the nonce. Bot link: Redis unavailable. |
+| 422 | `POST /api/personal/parse` found nothing; `IDEMPOTENCY_KEY_REUSED` |
+| 429 | Rate limits: auth sign-in (30 per 60 s per IP), the Google nonce endpoint (its own 30 per 60 s per IP), add by email (30 per hour per user), `/api/users/find` (20 per minute per user), AI parse (20 per 60 s and 300 per day per user, shared with the bots), insights (30 AI calls per hour per user) |
+| 500 | `Something went wrong`: an internal failure. A malformed body and a Redis outage no longer reach this. |
+| 503 | `The server is busy, please try again` with `Retry-After: 1` (any DB route, see above). `POST /api/mobile/auth/google`: Google's keys unreachable, or Redis unavailable while recording the nonce. Bot link: Redis unavailable. |
 
 ### 1.5 Dates
 
 - **Format:** every `DateTime` is an ISO-8601 UTC string with milliseconds (`"2026-10-16T00:00:00.000Z"`). Cached responses have exactly the same shape.
 - **Sending `transactionDate`:** send the device's local date as `"YYYY-MM-DD"`, as the web does. The server stores it as UTC midnight of that date. Do not send a full local timestamp: in IST, `2026-10-01T01:00+05:30` is stored as 30 September.
+  - Since Phase 4 the date must lie between 2000-01-01 and one year from today, and only strict ISO formats are accepted (§1.9). Limit the date picker to 2000-01-01 … today + 365 days.
 - **Displaying `transactionDate`:** format with `timeZone: "UTC"`. Otherwise users west of UTC see the previous day.
-- **Month buckets** use the server's time zone (UTC on Vercel) (`personal-transaction-service.ts:66-75`). Always send `month` (1-12) and `year` explicitly, taken from the device's local date.
+- **Month buckets** use the server's time zone (UTC on Vercel) (`personal-transaction-service.ts`). Always send `month` (1-12) and `year` explicitly, taken from the device's local date.
 - **Settlements** have only `createdAt`, which is set by the server. They cannot be backdated.
 - **Expenses** have `transactionDate`, `createdAt` and `updatedAt`.
 
 ### 1.6 Money
 
 - **Type:** every amount is a Prisma `Float` (double precision) and arrives as a JSON number. INR is implied; there is no currency field.
-- **Storage:** the server stores exactly what it is sent and never rounds. Equal splits it generates itself are unrounded (`33.333333333333336`).
-- **Rounding in balances:** some balance paths round to cents (`src/lib/debts.ts`) and others are raw float sums. Each field below says which. `|x| <= 0.01` means settled everywhere.
+- **Storage (Phase 4):** every amount is rounded to paise on the way in (§1.9) and stored rounded, at most ₹10 crore. Equal splits the server generates are whole paise and sum exactly to the amount. Rows written before Phase 4 can still hold unrounded values (`33.333333333333336`, `12.125`).
+- **Rounding in balances:** every group balance (`debts`, `groupDebts`, `yourBalance`, member balances, the solo entry of the group list) is computed in whole paise and returned as a 2-dp number (§1.11). Only the `solo-transactions` detail `debts` are raw float sums.
+- **Settled:** a balance is settled when it rounds to 0 paise (`|x| < 0.005`). Anything that rounds to ₹0.01 or more is real: the server shows it, it blocks leave, removal and group delete, and it can be settled. Before Phase 4 the rule was `|x| <= 0.01`.
 - **Display:** round as `roundCurrencyAmount`: `Math.round((v + Number.EPSILON) * 100) / 100`, then turn `-0` into `0`. Format as `₹` with `en-IN` grouping and 0-2 decimals (`src/lib/currency.ts`).
 - **Sending:**
-  - Send JSON **numbers** only. Numeric strings work on some paths and break on others.
-  - Round to 2 decimal places before sending.
-  - Make splits add up exactly to the amount by putting any leftover paise on one person. The server accepts a difference of up to ±0.10.
+  - Send JSON **numbers**. Plain decimal strings (`"12.50"`) are accepted since Phase 4; anything else is a 400.
+  - Round to 2 decimal places before sending (the server rounds anyway).
+  - Make splits add up exactly to the amount, with any leftover paise on the payer. The server accepts a raw difference of up to ±0.10 and puts the difference on the largest share (§1.9).
 - **Sign convention** in every `debts` and `balances` array: `amount > 0` means that person owes you (or owes the member in question); `amount < 0` means you owe them.
 
 ### 1.7 IDs, roles, guests and the virtual group
@@ -153,31 +171,121 @@ What both kinds share:
 | `POST .../parse` | 403 `You are not a member of this group` |
 | `POST .../leave` | 404 `You are not a member of this group` |
 | `POST .../members` | 403 `You are not authorized to add members to this group` |
-| `POST .../members/placeholder` | 403 `Only admins can add guest members` |
+| `POST .../members/placeholder` | 404 `Group not found` (Phase 4) |
 | `PATCH`/`DELETE .../members/:memberId` | 403 `Only admins can ...` |
 | `GET .../balances`, `GET .../expenses`, `GET .../settlements` | 403 `You are not a member of this group` |
-| `POST /api/expenses` or `/api/settlements` with `groupId: "solo-transactions"` | 403 `You are not a member of this group` |
+| `POST .../expenses`, `POST .../settlements`, or `POST /api/expenses` / `/api/settlements` with `groupId: "solo-transactions"` | 404 `Group not found` (Phase 4) |
 
 ### 1.8 Server cache and failure behaviour
 
 **Server cache**
 - Group, analytics, activity, friends, personal summary and insights GETs read through a Redis cache (TTLs in section 3.3).
-- Most mutations clear the affected keys; some don't (section 7).
+- Mutations clear the affected keys before they respond. Since Phase 4 this includes the legacy group expense/settlement routes and personal DELETE without a date.
 - Cache keys ignore extra query parameters, so a client cannot bypass a stale entry.
 
-**Realtime publishing is not fail-open** (`src/lib/realtime.ts:122-145`)
-- Publishing has no try/catch and runs **after** the DB commit. A Redis error at that point means the write was saved but the response is **500 `Something went wrong`** (since Phase 3 it is never a 400 with Redis text). Fail-open publishing is Phase 4 (Q6).
-- If Redis is unreachable, node-redis retries for ever and queues commands with no limit (`src/lib/redis.ts`). Cached GETs, mutations (after they commit) and `/api/events` all **hang** until the platform times them out.
-- What is bounded:
-  - every rate limiter (500 ms, then it lets the request through: **fail-open**);
-  - the Google sign-in nonce step (2 s, then 503: **fail-closed**);
-  - the cache clears and events after `PUT /api/me` (2 s, then the response is sent anyway; stale entries expire by TTL).
+**Redis is bounded and fail-open (Phase 4, Q6)** (`src/lib/redis.ts`, `realtime.ts`, `cache.ts`)
+- Every Redis call has a 500 ms budget and a 2 s connect budget, and commands are never queued while Redis is down. After a timeout Redis is treated as down for 5 s, and calls fail at once.
+- **Fail-open:** cache reads (fall through to the DB), cache writes and clears, publishing, rate limiters and idempotency claims (the request runs without dedup). A Redis failure after a commit no longer turns a saved write into a 500: the route answers its normal success, and other clients catch up on their next refetch or reconnect.
+- **Fail-closed:** the Google sign-in nonce step (2 s, then 503) and bot linking (503).
+- `/api/events` answers 200 with a "reconnect later" frame instead of hanging (§3.1).
+- After a commit, writes clear caches (bounded at 2 s) before they publish, then respond, so an event never reaches a client before the stale entry is gone.
 
 **What the client must do**
 - Set request timeouts: about 15 s in general, about 30 s for the AI endpoints.
-- After a mutation times out, returns 5xx, or returns an unexpected 400, treat the outcome as **unknown**: refetch and reconcile before retrying.
-- Never auto-retry a POST.
+- **Create POSTs:** send an `Idempotency-Key` (§1.10). After a timeout, network error, 5xx or 503, retrying with the **same key and the same body** is safe: you get the original result or one new row, never two.
+- **PUT and DELETE** take no key. After a timeout or 5xx, treat the outcome as unknown: refetch before retrying (a DELETE that already went through answers 404 on retry).
+- On 503 `The server is busy, please try again`, wait for `Retry-After` (1 s) before retrying.
 - Disable the submit button while a request is in flight.
+
+### 1.9 Input validation (Phase 4, `src/lib/validation.ts`)
+
+One set of rules for every expense, settlement, personal-transaction, group-name and guest-name write, from the web, the app and the bots. Every failure is a 400 with the message shown; `<Field>` is the name used in the message (`Amount`, `Split amount`, `Description`, `Group name`, `Name`).
+
+**Money** (`amount` on expenses, settlements and personal transactions)
+- A JSON number, or a plain decimal string matching `/^\s*\d+(\.\d+)?\s*$/`.
+  - Missing, `null` or blank: `Amount is required`.
+  - Booleans, arrays, objects, NaN, Infinity, and strings with a sign, hex, an exponent (`"1e3"`) or trailing text (`"100abc"`): `Amount must be a valid number`. A negative JSON number fails the "greater than 0" check below.
+- Rounded to paise with `Math.round((x + Number.EPSILON) * 100) / 100`. Extra decimals are rounded, not rejected, and the rounded value is what is stored and returned.
+- After rounding: `Amount must be greater than 0` (so `0.004` is refused), and `Amount is too large` above ₹10 crore (100,000,000).
+
+**Splits** (`splits` on group and individual expenses)
+- Absent, `null` or `[]`: a group expense uses the equal split below; an individual payment gets `Splits are required for individual payments`.
+- Present but not an array: `Splits must be a list`. More than 500 rows: `A payment can have at most 500 participants`.
+- Each row is `{ userId: non-empty string, amount }`, else `Every split must name a participant`. A repeated `userId`: `A participant can only appear once`.
+- Row amounts parse like money but 0 is allowed: `Split amount is required`, `Split amount must be a valid number`, `Split amount cannot be negative`, `Split amount is too large`.
+- Group expenses only: every `userId` must be a current member, else `All split users must be members of this group`.
+- The **raw** (unrounded) sum must be within ±0.10 of the rounded amount, else `Split amounts must equal the total expense amount`. At least one raw share must be above 0, else `At least one split must be greater than 0`.
+- **Reconciliation:** each share is rounded to paise and the leftover (amount minus the rounded sum) goes to the largest share; the payer wins a tie. Stored splits therefore always add up exactly to the amount. If the leftover would make that share negative: the sum message again. Positive shares that each round to 0 paise (₹0.03 among 7 people) are replaced by an equal split among those people.
+- **Equal split** (no splits sent): whole paise across all current members, guests included. Leftover paise go one each to the payer first, then to other members. ₹100 among 3 paid by C: C 33.34, the others 33.33.
+
+**Text** (`cleanText`)
+- Limits: descriptions 200 characters; group names and guest names (group and individual-payment guests) 100.
+- Processing, in order: must be a string (`<Field> must be text`); Unicode NFC; control characters and invisible formatting characters are removed (zero-width space, LRM/RLM, bidi embeddings and isolates U+202A-U+202E and U+2066-U+2069, U+2060-U+2064, BOM; ZWJ and ZWNJ are kept); every run of whitespace, newlines included, becomes one space; trimmed.
+- Length is counted in code points after cleaning, so an emoji counts once.
+- Empty after cleaning: `<Field> is required`. Too long: `<Field> must be <max> characters or fewer`.
+- The cleaned text is what is stored and returned.
+
+**`transactionDate`**
+- Absent, `null` or `""`: now on create, unchanged on PUT.
+- Accepted: `"YYYY-MM-DD"` (stored as UTC midnight), an ISO datetime `YYYY-MM-DDTHH:mm[:ss[.sss]][Z|±hh:mm]`, or a finite epoch-milliseconds number. A datetime without a zone is read in the server's time zone (UTC on Vercel). The calendar date must exist, so `2026-02-30` fails.
+- Any other value or format: `Transaction date is invalid`.
+- Outside 2000-01-01T00:00Z … now + 366 days: `Transaction date must be between 2000-01-01 and one year from today`.
+
+**Category**
+- A non-string: `Category is invalid`.
+- A string is matched case-insensitively. Unknown values become `OTHER` (expenses, income categories included) or `OTHER_INCOME` (income); this is never a 400.
+- Absent or blank: inferred from the description on create, and **kept as stored on every PUT** (group expense, individual payment, personal). A personal PUT that changes `type` without sending a category re-infers it, because the stored category belongs to the old type.
+
+**Flags and enums**
+- Personal `type`: `INCOME` or `EXPENSE`, any case. Anything else is 400 `Transaction type is invalid`; before Phase 4 it silently became EXPENSE.
+- Group PUT `isArchived` and `simplifyDebts`: a boolean, or omitted (`null` counts as omitted). Anything else is 400 `isArchived must be true or false` / `simplifyDebts must be true or false`.
+
+**Unchanged legacy values on PUT**
+- Rows saved before these limits stay editable. On expense PUT and personal PUT, a `description` equal to the stored one after trimming is kept exactly as stored, with no length check, and a `transactionDate` that fails validation but denotes the stored date (the same timestamp, or a `YYYY-MM-DD` within UTC−12 to UTC+14 of it) keeps the stored date.
+- On group PUT, a `name` equal to the stored one after trimming is treated as unchanged: no rename, no check, no activity.
+- Any new value is fully validated.
+
+**Lists and size**
+- Personal batch: 1 to 100 items (§2.2F).
+- Request body: at most 256,000 bytes, measured by `Content-Length` or by the bytes actually read; over that is 400 `Invalid request body`.
+
+### 1.10 Idempotency keys (Phase 4, `src/lib/idempotency.ts`)
+
+**Routes:** every create POST: `/api/expenses`, `/api/groups/:id/expenses`, `/api/settlements`, `/api/groups/:id/settlements`, `/api/groups`, `/api/groups/:id/members`, `/api/groups/:id/members/placeholder`, `/api/solo/guests`, `/api/personal/transactions`, `/api/personal/transactions/batch`. Other routes ignore the header.
+
+**Header:** `Idempotency-Key`, 8 to 128 characters from `A-Z a-z 0-9 _ . : -` (a UUID fits). Optional: without it the request runs with no dedup. A malformed key is 400 `Invalid Idempotency-Key`.
+
+**How the server handles it**
+- **Order:** auth (401), body (400 `Invalid request body`, plus the early field checks some routes run first), user lookup (404), then the key, then the work. Answers given before the key is read are never stored.
+- **Scope:** the key is scoped to your user, the method and the path. The request is fingerprinted by its parsed JSON body, so key order and whitespace don't matter.
+- **First use:** the key is claimed (pending, for up to 120 s) and the request runs.
+  - A 2xx answer is stored for **24 hours** (bodies up to 256 KB).
+  - Any other status, or an error, releases the key, so a corrected retry with the same key runs normally.
+- **Same key again:**
+  - Same body, original finished: its status and body are replayed with the header `Idempotent-Replayed: true`. Nothing is written, cleared or published again.
+  - Same body, original still running: 409 `{ message: "This request is already being processed", code: "IDEMPOTENCY_IN_PROGRESS" }` with `Retry-After: 1`.
+  - Different body: 422 `{ message: "Idempotency-Key was already used for a different request", code: "IDEMPOTENCY_KEY_REUSED" }`.
+- **Fails open:** if Redis is unavailable when the key is claimed, the request runs without dedup, so a retry during an outage can still duplicate. If storing a finished result fails, retries get 409 until the server stores it (about 6 s later) or the 120 s pending marker expires.
+
+**Client rules**
+- Create one key (a UUID v4) per logical submission, when the user presses Save, and send it with the identical body on every retry of that submission: timeout, network error, 5xx, 503, and 409 `IDEMPOTENCY_IN_PROGRESS` after `Retry-After`.
+- A new submission (the user changes the form and saves again) gets a new key.
+- A replayed response is the original success; handle it the same way.
+- On 422 `IDEMPOTENCY_KEY_REUSED`, drop the key, refetch, and tell the user it was already submitted.
+- Persist a pending submission's key with its body if you queue writes offline, so a retry after an app restart is still deduplicated (within 24 h).
+
+### 1.11 Group balances (Phase 4, `src/lib/group-ledger.ts`, `src/lib/debts.ts`)
+
+- **Full ledger.** Balances count every expense, split and settlement in the group, including those of **former members**: people who left or were removed, removed guests included. Before Phase 4, rows involving ex-members dropped out of every balance.
+- **Integer paise.** Each split and settlement is converted to whole paise once (halves away from zero), and the same integer is added to both sides, so a group's balances always sum to exactly 0, legacy half-paisa rows included.
+- **Settled rule.** A balance counts when it is at least 1 paisa after that rounding. The same rule decides which rows are shown and drives the exit and delete guards, so every blocking balance is visible and can be settled. Show every row the server sends; don't filter out `|x| <= 0.01`.
+- **Former members in the output.** `debts` (group detail and list), `groupDebts` (detail) and member balances still include rows involving a former member, with that person's name and `isFormerMember: true`. On `groupDebts` the flag is true when either side has left. Former members never appear in `members`, and their UPI ID is never revealed.
+- **Exit rule** (leave, remove member): with `simplifyDebts` on, the user's net balance must be 0 paise; with it off, every pairwise balance with every participant must be 0 paise. Otherwise 400 with the existing message and `code: "MEMBER_UNSETTLED"`. Member balances use the group's own mode, so settling exactly those rows unblocks the exit.
+- **Delete guard.** `DELETE /api/groups/:id` is refused with 409 `GROUP_UNSETTLED` while any participant's net balance, former members included, is non-zero.
+- **Simplify toggle.** Turning `simplifyDebts` off is refused with 409 `FORMER_MEMBER_BALANCES` while a former member has any non-zero pairwise balance.
+- **Expenses with former members.** A group expense whose stored or new payer or splits name a former member can't be edited or deleted: 409 `EXPENSE_HAS_FORMER_MEMBER`. Expenses among current members stay editable by any member.
+- **Settling with former members.** Any current member may record a payment to or from one former member, capped at the balance shown (§2.2E). This is how a leftover balance with someone who left gets cleared.
+- **Locks.** Membership changes, settings changes and group delete lock the group row exclusively; expense and settlement writes take a shared lock. A wait over 5 s ends in 503 `The server is busy, please try again` with `Retry-After: 1`.
 
 ---
 
@@ -198,34 +306,34 @@ What both kinds share:
 | GET | `/api/friends` | People you share groups or payments with | 200 `Friend[]` | Cached 300 s |
 | GET | `/api/users/find?email=` | Look up a registered user | 200 `UserNameRef` | 20/min/user; rejects yourself |
 | GET | `/api/groups[?archived=true]` | Group list with your balances | 200 `GroupSummary[]` | Cached 120 s; solo entry last |
-| POST | `/api/groups` | Create a group | 201 `GroupRow` | No event |
+| POST | `/api/groups` | Create a group | 201 `GroupRow` | No event; idempotency key |
 | GET | `/api/groups/:groupId` | Group detail, or `solo-transactions` | 200 `GroupDetailResponse` | Cached 120 s / 300 s; membership checked before the cache |
-| PUT | `/api/groups/:groupId` | Rename, archive, simplify (admin) | 200 `GroupRow` | `GROUP_UPDATED` |
-| DELETE | `/api/groups/:groupId` | Delete a group (admin) | 200 message | No event, **no balance guard** |
-| POST | `/api/groups/:groupId/members` | Add registered users by email (any member) | 201 `AddMembersResponse` | `MEMBER_ADDED`; at most 25; 30/h/user; not on archived groups |
-| POST | `/api/groups/:groupId/members/placeholder` | Add guests (admin) | 201 `AddGuestsResponse` | At most 25 names, 60 chars each |
+| PUT | `/api/groups/:groupId` | Rename, archive, simplify (admin) | 200 `GroupRow` | `GROUP_UPDATED` only when something changed |
+| DELETE | `/api/groups/:groupId` | Delete a group (admin) | 200 message | `GROUP_DELETED`; **409 `GROUP_UNSETTLED` until every balance is settled** |
+| POST | `/api/groups/:groupId/members` | Add registered users by email (any member) | 201 `AddMembersResponse` | `MEMBER_ADDED`; at most 25; 30/h/user; not on archived groups; idempotency key |
+| POST | `/api/groups/:groupId/members/placeholder` | Add guests (admin) | 201 `AddGuestsResponse` | At most 25 names, 100 chars each; idempotency key |
 | PATCH | `/api/groups/:groupId/members/:memberId` | Change a role (admin) | 200 | `MEMBER_ROLE_UPDATED` |
-| DELETE | `/api/groups/:groupId/members/:memberId` | Remove a member (admin) | 200 message | Member must be settled |
-| GET | `/api/groups/:groupId/members/:memberId/balances` | One member's pairwise balances | 200 `{balances}` | Not cached |
-| POST | `/api/groups/:groupId/leave` | Leave a group | 200 message | Clears group caches, including yours |
+| DELETE | `/api/groups/:groupId/members/:memberId` | Remove a member (admin) | 200 message | Member must be settled (§1.11) |
+| GET | `/api/groups/:groupId/members/:memberId/balances` | One member's balances, in the group's mode | 200 `{balances}` | Not cached |
+| POST | `/api/groups/:groupId/leave` | Leave a group | 200 message | Must be settled (§1.11); clears group caches, including yours |
 | POST | `/api/groups/:groupId/parse` | Text to expense draft (AI) | 200 `{suggestion}` | Members only; 1000 chars; rate-limited |
-| POST | `/api/expenses` | Create a group or individual expense | 201 `ExpenseRow` | **Use this one** |
-| PUT | `/api/expenses/:expenseId` | Edit an expense | 200 `ExpenseRow` | Always send `category` |
-| DELETE | `/api/expenses/:expenseId` | Delete an expense | 200 message | |
+| POST | `/api/expenses` | Create a group or individual expense | 201 `ExpenseRow` | **Use this one**; idempotency key |
+| PUT | `/api/expenses/:expenseId` | Edit an expense | 200 `ExpenseRow` | An omitted `category` is kept |
+| DELETE | `/api/expenses/:expenseId` | Delete an expense | 200 message | Individual payments: payer only |
 | GET | `/api/groups/:groupId/expenses` | Group expenses (no emails) | 200 `GroupExpenseListItem[]` | Web doesn't use it |
-| POST | `/api/groups/:groupId/expenses` | Old create route | 201 `ExpenseRow` | **Avoid** |
-| POST | `/api/settlements` | Record a payment (group or individual) | 201 `GroupSettlement \| SoloSettlement` | **Use this one** |
+| POST | `/api/groups/:groupId/expenses` | Old create route | 201 `ExpenseRow` | Same behaviour as `POST /api/expenses` with a group since Phase 4; prefer that one |
+| POST | `/api/settlements` | Record a payment (group or individual) | 201 `GroupSettlement \| SoloSettlement` | **Use this one**; idempotency key |
 | GET | `/api/groups/:groupId/settlements` | Group settlements | 200 `GroupSettlement[]` | |
-| POST | `/api/groups/:groupId/settlements` | Old record route | 201 `GroupSettlement` | **Avoid** |
+| POST | `/api/groups/:groupId/settlements` | Old record route | 201 `GroupSettlement` | Same behaviour as `POST /api/settlements` with a group since Phase 4; prefer that one |
 | GET | `/api/solo/guests` | Your individual-payment guests | 200 `{guests}` | |
-| POST | `/api/solo/guests` | Create a guest | 201 `{guest}` | |
+| POST | `/api/solo/guests` | Create a guest | 201 `{guest}` | Idempotency key |
 | GET | `/api/personal/transactions` | Transaction list | 200 | Always send month and year |
-| POST | `/api/personal/transactions` | Create a transaction | 201 `PersonalTransaction` | |
-| PUT | `/api/personal/transactions/:transactionId` | Full update | 200 `PersonalTransaction` | |
-| DELETE | `/api/personal/transactions/:transactionId?transactionDate=` | Delete | 200 message | **Send `transactionDate`** |
-| POST | `/api/personal/transactions/batch` | Create several | 201 `{transactions}` | Validated before any write; **not atomic** |
+| POST | `/api/personal/transactions` | Create a transaction | 201 `PersonalTransaction` | Idempotency key |
+| PUT | `/api/personal/transactions/:transactionId` | Full update | 200 `PersonalTransaction` | Omitted `type`, `category`, date are kept |
+| DELETE | `/api/personal/transactions/:transactionId` | Delete | 200 message | `?transactionDate=` is accepted and ignored |
+| POST | `/api/personal/transactions/batch` | Create several | 201 `{transactions}` | 1-100 items; **atomic**; idempotency key |
 | GET | `/api/personal/summary` | Month summary | 200 `PersonalSummary` | Cached 120 s |
-| GET | `/api/personal/insights` | AI insights | 200 `PersonalInsights` | Cached 3 h; slow; 30 AI calls/h/user |
+| GET | `/api/personal/insights` | AI insights | 200 `PersonalInsights` | Cached 3 h (cleared by personal and group writes); slow; 30 AI calls/h/user |
 | POST | `/api/personal/parse` | Text to transactions (AI); saves nothing | 200 `{expenses}` | 422 when nothing is found; 3000 chars; rate-limited |
 | GET | `/api/analytics/overview` | Home dashboard | 200 `AnalyticsOverview` | Cached 180 s |
 | GET | `/api/analytics/groups` | Group spending analytics | 200 `GroupAnalytics` | Cached 180 s |
@@ -328,7 +436,7 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 
 #### B. Profile and people
 
-**`GET /api/me`** (`src/app/api/me/route.ts:8-27`)
+**`GET /api/me`** (`src/app/api/me/route.ts`)
 - **200:** `{ id, name: string|null, email, upiId: string|null, createdAt }`.
 - **Errors:** 401, 404, 500.
 - `upiId` is PII: never log it.
@@ -376,42 +484,45 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 
 #### C. Groups and membership
 
-**`GET /api/groups[?archived=true]`** (`src/app/api/groups/route.ts:121-621`)
+**`GET /api/groups[?archived=true]`** (`src/app/api/groups/route.ts`)
 - `archived=true` returns **only** archived groups. Any other value returns only active groups.
 - **200:** `GroupSummary[]`. Real groups come first, in no defined order; the solo entry is appended last.
 
   Real group:
   - `totalSpent`: raw sum of every expense in the group, including ones paid by ex-members.
-  - `yourBalance`: raw float, not rounded; > 0 means you are owed overall. Counts current members only.
-  - `debts`:
-    - `simplifyDebts` true: greedy simplified transfers, as your slice, **rounded**.
-    - `simplifyDebts` false: pairwise and **raw**.
-    - Only entries with `|amount| > 0.01`. `name` falls back to `"Someone"`, never the email.
+  - `yourBalance`: your net over the full ledger, in whole paise (§1.11); > 0 means you are owed overall. It matches the detail view.
+  - `debts`, from the same full ledger as the detail view:
+    - `simplifyDebts` true: greedy simplified transfers, as your slice.
+    - `simplifyDebts` false: pairwise.
+    - 2-dp amounts; only entries of at least ₹0.01. `name` falls back to `"Someone"`, never the email.
+    - Each entry has `isFormerMember: boolean` (Phase 4): true when that person has left the group.
   - `members`: **2-letter upper-case initials strings**, guests included; `"??"` when there is no name.
   - `simplifyDebts`.
 
   Solo entry (`id: "solo-transactions"`, `name: "Individual Payments"`, `members: ["👤"]`, `isSolo: true`, no `simplifyDebts`):
-  - Present only while some solo balance is above 0.01 in either direction. **It is added even when `archived=true`.**
+  - Present only while some solo balance is at least ₹0.01 in either direction. **It is added even when `archived=true`.**
   - `totalSpent` is every individual expense you paid, settled ones included.
-  - `debts` are raw. `name` falls back to `"Someone"`.
+  - `debts` and `yourBalance` are summed in whole paise (2-dp amounts). `name` falls back to `"Someone"`. No `isFormerMember`.
 - **Cache:** `groups:<uid>:active|archived`, 120 s.
 - **Errors:** 401, 404, 500 `Something went wrong`.
-- No pagination: the route loads every split and settlement you are part of.
+- No pagination: the route loads the full ledger of every group in the list.
 
-**`POST /api/groups`** (`groups/route.ts:56-119`)
-- **Body:** `{ name: string }`, non-blank after trimming, stored trimmed. No length limit.
+**`POST /api/groups`** (`groups/route.ts`)
+- **Body:** `{ name: string }`, cleaned as in §1.9 (at most 100 characters), stored cleaned.
+- **Idempotency key** supported (§1.10).
 - **201:** `GroupRow`.
 - **Errors:**
   1. 401
   2. 400 `Invalid request body`
-  3. 400 `Group name is required` (non-string or blank)
+  3. 400 `Group name is required` (missing, `null` or blank), `Group name must be text`, `Group name must be 100 characters or fewer`
   4. 404
-  5. 500 `Something went wrong`
+  5. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED`
+  6. 500 `Something went wrong`
 - **Side effects:** in one transaction, creates the Group and a GroupMember with role ADMIN for you. Then `invalidateUserCaches(you)`.
 - **No event and no Activity row.** Reconnect SSE afterwards so the stream picks up the new group's channel.
 - The web's Trip/Home/Lunch type picker is UI only and is not sent.
 
-**`GET /api/groups/:groupId`** (`groups/[groupId]/route.ts:10-330`)
+**`GET /api/groups/:groupId`** (`groups/[groupId]/route.ts`)
 - **Check order:**
   1. 401
   2. 404 `User not found`
@@ -424,16 +535,16 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   - The raw Group fields.
   - `members[]`: `{ id, role, createdAt, groupId, userId, user: { id, name, email, upiId, isPlaceholder } }`. In no defined order; current members only; guests included; **`email` and `upiId` are PII**.
   - **UPI visibility (Phase 3):** `upiId` is always present as a key. It is your own UPI ID on your entry. For another member it is non-null only when **you currently owe them** and **they have acted in the group** (they created it, or have any Activity row in it):
-    - "owe" means a `debts[]` amount below -0.01 for that member, or, with `simplifyDebts` on, a `groupDebts` transfer from you to them;
-    - guests are always null.
+    - "owe" means a transfer of at least ₹0.01 from you to that **current** member in the group's mode (simplified transfers, or pairwise);
+    - guests and former members are always null.
     - Treat null as "pay manually".
   - `expenses[]`: **all** of them, sorted by `transactionDate` desc, with no pagination. Each has the Expense fields plus `payer: { name }` and `splits[]: { id, amount, expenseId, userId, user: { name } }`. The payer may be an ex-member.
   - `settlements[]`: sorted by `createdAt` desc. Each has the Settlement fields plus `payer` and `receiver` as `{ id, name }`.
-  - `debts[]`: your view (same rules as the list).
-  - `groupDebts[]`: `{ fromUserId, fromName, toUserId, toName, amount }`, rounded to cents. A missing or blank name is `"Someone"`, never the email.
+  - `debts[]`: your view, `{ userId, name, amount, isFormerMember }` (same rules as the list).
+  - `groupDebts[]`: `{ fromUserId, fromName, toUserId, toName, amount, isFormerMember }`, 2-dp amounts of at least ₹0.01. A missing or blank name is `"Someone"`, never the email. `isFormerMember` is true when either side has left.
     - `simplifyDebts` on: the simplified transfers.
     - `simplifyDebts` off: every pair netted, from `buildPairwiseTransfers`.
-  - **Expenses, splits and settlements that involve ex-members stay in the lists but drop out of every balance.**
+  - **Balances use the full ledger (Phase 4, §1.11):** expenses, splits and settlements that involve former members count, and rows with a former member appear in `debts` and `groupDebts` with that person's name. Before Phase 4 they dropped out of every balance.
 - **200 for `solo-transactions`:** `SoloGroupDetail`.
   - Fields: `{ id, name, isSolo: true, simplifyDebts: false, members, expenses, settlements, debts }`.
   - `expenses` are sorted by **`createdAt`** desc. Payer and split users are `{ id, name, isPlaceholder }`, with **no email** (Phase 3).
@@ -441,49 +552,53 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   - **When `youActAsPayer` is false, `splits` holds only your own split**; `amount` is still the full total. Offer editing only when `youActAsPayer` is true (`PUT` rejects anyone else).
   - `settlements` are unordered. Payer and receiver are `{ id, name, isPlaceholder }`.
   - `members[]` lists only you, the payers of expenses you owe on, the split users of expenses you paid, and settlement counterparties. Entries are `{ userId, user: { id, name, isPlaceholder } }`. Your own entry is the fallback `{ name: tokenName || "You", email }` only while you appear in no individual expense or settlement; after that it is overwritten like the others.
-  - `debts` are raw. `name` falls back to `"Someone"`.
+  - `debts` are raw float sums, filtered to amounts that round to at least ₹0.01. `name` falls back to `"Someone"`. No `isFormerMember`.
   - There is no `groupDebts`, `createdAt`, `isArchived`, `createdById`, `member.id` or `member.role`.
 - **Cache:** `group:<gid>:<uid>`, 120 s; `group:solo-transactions:<uid>`, 300 s.
 - **Web behaviour:** the web hook throws `NOT_FOUND` on 403 or 404 and navigates away (`src/hooks/queries/useGroupDetail.ts:5`).
+- **Still 403 for a missing group** (Phase 3 behaviour kept): unlike PUT and DELETE on the same path, which answer 404 `Group not found`.
 
-**`PUT /api/groups/:groupId`** (`[groupId]/route.ts:381-482`)
+**`PUT /api/groups/:groupId`** (`[groupId]/route.ts`)
 - **Body (every field optional):**
-  - `name`: stored trimmed. **A blank or whitespace-only name is ignored** (no rename). A value that is not a string or null gives 400 `Group name is required`.
-  - `isArchived`: boolean.
-  - `simplifyDebts`: boolean.
-  - `{}` succeeds and still publishes the event.
+  - `name`: cleaned as in §1.9 (at most 100 characters) and stored cleaned. **A blank or whitespace-only name is ignored** (no rename). A name equal to the stored one after trimming is unchanged, even if it predates the cap. `null` counts as omitted; any other non-string gives 400 `Group name must be text`.
+  - `isArchived`: boolean (§1.9).
+  - `simplifyDebts`: boolean (§1.9).
+- **No-op (Phase 4):** `{}`, or values equal to the stored ones, return 200 with the group and write, clear and publish nothing.
 - **Check order:**
   1. 401
   2. 400 `Invalid request body`
-  3. 400 `Group name is required`
-  4. 404 `User not found`
-  5. 404 `Group not found`
-  6. 403 `You are not a member of this group`
+  3. 400 `Group name must be text`
+  4. 400 `isArchived must be true or false`, then `simplifyDebts must be true or false`
+  5. 404 `User not found`
+  6. **404 `Group not found`**: the group is missing **or you are not a member** (Phase 4; also for a former member and `solo-transactions`)
   7. 403 `Only group admins can edit this group`
+  8. 400 `Group name must be 100 characters or fewer`
+  9. **409 `FORMER_MEMBER_BALANCES`** when turning `simplifyDebts` off while a former member has a non-zero pairwise balance (§1.11)
+  10. 503 busy
 - **200:** `GroupRow`.
-- **Side effects:**
+- **Side effects** (only when something changed), all under the group lock:
   - Activity rows, in the same transaction:
     - `GROUP_RENAMED` with `{oldName, newName}`
-    - `GROUP_ARCHIVED`, only when going from not archived to archived (un-archiving writes nothing)
+    - `GROUP_ARCHIVED` or, since Phase 4, `GROUP_UNARCHIVED` (no metadata)
     - `GROUP_SIMPLIFICATION_UPDATED` with `{simplifyDebts}`
   - Activity text uses `"Someone"` when the actor has no name.
-  - After commit, `GROUP_UPDATED` is published in parallel with `invalidateGroupCaches`.
+  - After commit, `invalidateGroupCaches`, then `GROUP_UPDATED`.
 - **Errors:** 500 `Something went wrong`.
 
-**`DELETE /api/groups/:groupId`** (`[groupId]/route.ts:332-379`)
+**`DELETE /api/groups/:groupId`** (`[groupId]/route.ts`)
 - **Check order:**
   1. 401
   2. 404 `User not found`
-  3. 404 `Group not found`
-  4. 403 `You are not a member of this group`
-  5. 403 `Only group admins can delete this group`
+  3. **404 `Group not found`**: the group is missing **or you are not a member** (Phase 4)
+  4. 403 `Only group admins can delete this group`
+  5. **409 `{ message: "Settle all balances before deleting this group", code: "GROUP_UNSETTLED" }`** while any participant's net balance, former members included, is at least ₹0.01 (§1.11)
+  6. 503 busy
 - **200:** `{ message: "Group deleted successfully" }`. **Errors:** 500 `Something went wrong`. Two concurrent deletes: the loser gets 404 `Group not found`.
-- **Side effects:**
-  - One transaction reads the member ids and deletes the group. **After the commit**, `invalidateGroupCaches` runs with those ids (Phase 3), so a racing read can't re-cache the deleted group.
-  - The database cascades the delete to members, expenses, splits, settlements, activities and the group's guest users.
-- **No balance guard, no event, and no Activity row.** This permanently wipes a shared ledger. Other members find out through a 403 on their next fetch.
-- **Possible FK failure (not verified):** `ExpenseSplit.userId` and `Settlement.payerId`/`receiverId` are `ON DELETE RESTRICT`, while guest users cascade from the group. Deleting a group whose guests have splits may fail with a 500.
-- On mobile, put a strong confirmation in front of this action, or hide it until the server guard ships.
+- **Side effects** (one transaction under the exclusive group lock):
+  - Guests of this group that rows outside it still reference (legacy individual payments, another group) are detached from the group instead of being deleted.
+  - The group's expenses (with their splits) and settlements are deleted, then the group; the database cascades to members, activities and the remaining guest users. The old FK failure on guests with splits is fixed.
+  - **After the commit:** caches are cleared for every member and everyone in the ledger, then `GROUP_DELETED` is published on `group:<gid>` and on `user:<id>` of each real member, with `groupId` (§3.2). No Activity row (the group's activities are deleted with it).
+- Once settled, the delete is still permanent. Put a confirmation in front of it, and on 409 `GROUP_UNSETTLED` show the open balances.
 
 **`POST /api/groups/:groupId/members`** (`members/route.ts`)
 - **Body:** `{ emails?: string[]; email?: string }`.
@@ -496,11 +611,12 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   3. 400 `At least one email is required`
   4. 400 `You can add at most 25 people at once`
   5. 404 `User not found`
-  6. 403 `You are not authorized to add members to this group` (non-member or missing group)
-  7. 400 `Cannot add members to an archived group`
-  8. 429 `Too many add requests. Please try again later.`: 30 requests per hour per user, counted before the lookup, so failed attempts count too. Fails open if Redis is down.
-  9. 404 when an email has no registered account: `This person hasn't signed up yet` (one email requested) or `Some of these people haven't signed up yet`, with `emails: string[]`.
-  10. 400 when a user is already a member: `This person is already in this group` or `Some of these people are already in this group`, with `emails: string[]`.
+  6. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED` (§1.10)
+  7. **404 `Group not found`** (non-member or missing group; Phase 4). `solo-transactions` still gets 403 `You are not authorized to add members to this group`.
+  8. 400 `Cannot add members to an archived group`
+  9. 429 `Too many add requests. Please try again later.`: 30 requests per hour per user, counted before the lookup, so failed attempts count too. Fails open if Redis is down.
+  10. 404 when an email has no registered account: `This person hasn't signed up yet` (one email requested) or `Some of these people haven't signed up yet`, with `emails: string[]`.
+  11. 400 when a user is already a member: `This person is already in this group` or `Some of these people are already in this group`, with `emails: string[]`.
   - `emails` lists only your own normalised inputs that failed; messages never contain an address.
 - **All or nothing.**
 - **201:** `{ addedCount, members: GroupMemberRow[] }`, with no nested `user`.
@@ -510,25 +626,28 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 - **Edge cases:** a concurrent duplicate add gives 400 `Some of these people are already in this group` (no `emails`). An archive committed during the add gives 400 `Cannot add members to an archived group`.
 
 **`POST /api/groups/:groupId/members/placeholder`** (`members/placeholder/route.ts`)
-- **Body:** `{ names: string[] }` or `{ name: string }`. `names` wins when it is an array.
-  - Each name is trimmed and blanks are dropped. Names are **not** de-duplicated.
-  - 1 to **25** names per request, each **60** characters or fewer.
+- **Body:** `{ names: string[] }` or `{ name: string }`. `names` wins when it is present.
+  - Each name is cleaned as in §1.9. Since Phase 4 a blank or non-text entry rejects the whole request instead of being dropped. Names are **not** de-duplicated.
+  - 1 to **25** names per request, each **100** characters or fewer (was 60).
+- **Idempotency key** supported (§1.10).
 - **Check order:**
   1. 401
   2. 400 `Invalid request body`
-  3. 400 `At least one name is required`
-  4. 400 `You can add at most 25 guests at once`
-  5. 400 `Each name must be 60 characters or fewer`
-  6. 404 `User not found`
-  7. 403 `Only admins can add guest members`
-  8. 404 `Group not found`
-  9. 400 `Cannot add members to an archived group` (also when an archive commits during the add)
+  3. 400 `Names must be a list` (`names` present but not an array)
+  4. 400 `At least one name is required`
+  5. 400 `You can add at most 25 guests at once`
+  6. 400, for the first bad name: `Name is required`, `Name must be text`, `Name must be 100 characters or fewer`
+  7. 404 `User not found`
+  8. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED`
+  9. **404 `Group not found`**: missing group **or not a member** (Phase 4; also `solo-transactions`)
+  10. 403 `Only admins can add guest members`
+  11. 400 `Cannot add members to an archived group` (also when an archive commits during the add)
 - **201:** `{ members: Array<GroupMemberRow & { user: { id, name, email, upiId: null, isPlaceholder: true } }>, addedCount }`, in the order the names were sent.
 - **Side effects:**
   - One transaction (10 s wait, 20 s timeout) creates the guest Users, the GroupMembers, and an Activity `MEMBER_ADDED` with `{placeholderNames}`.
   - Then `invalidateGroupCaches`, then `MEMBER_ADDED` on `group:<gid>`.
 
-**`PATCH /api/groups/:groupId/members/:memberId`** (`members/[memberId]/route.ts:61-145`)
+**`PATCH /api/groups/:groupId/members/:memberId`** (`members/[memberId]/route.ts`)
 - **Body:** `{ role: "ADMIN" | "MEMBER" }`. Exact, case-sensitive.
 - **Check order:**
   1. 401
@@ -544,20 +663,21 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 - **Side effects:**
   - Activity `MEMBER_ROLE_UPDATED` with `{memberId, role}`.
   - Then `invalidateGroupCaches`, then `MEMBER_ROLE_UPDATED` to `user:<memberId>` (with groupId) and to `group:<gid>`.
-- **Not prevented by the server:** the admin count is read outside the transaction, so two admins demoting each other at once can leave the group with no admin.
+- **Concurrency (Phase 4):** every guard is re-read under the exclusive group lock, so two admins demoting each other at once can no longer leave the group with no admin. A target removed meanwhile gives 404 `Member not found`.
 - Guests that were made ADMIN before Phase 3 keep the role but no longer count as admins; they can still be demoted or removed.
 
-**`DELETE /api/groups/:groupId/members/:memberId`** (`members/[memberId]/route.ts:147-236`)
+**`DELETE /api/groups/:groupId/members/:memberId`** (`members/[memberId]/route.ts`)
 - **Check order:**
   1. 401
   2. 404 `User not found`
   3. 403 `Only admins can remove members`
   4. 404 `Member not found`
   5. 400 `Use the leave action to remove yourself from the group.`
-  6. 400 `The last member cannot be removed from the group.` (unreachable in practice)
-  7. 400 `A member can only be removed after all of their balances in this group are settled.`
-  8. 400 `Promote another member to admin before removing this admin.` (unreachable in practice). Guest admins don't count, and removing a guest admin is never blocked by it.
-- **The balance check is pairwise** and ignores `simplifyDebts` (see the trap in section 7).
+  6. 400 `{ message: "A member can only be removed after all of their balances in this group are settled.", code: "MEMBER_UNSETTLED" }`
+  7. 400 `Promote another member to admin before removing this admin.` (unreachable in practice). Guest admins don't count, and removing a guest admin is never blocked by it.
+  8. 503 busy
+- **The balance check follows `simplifyDebts`** since Phase 4 (§1.11): net balance when on, every pairwise balance when off, over the full ledger. The old "last member" check is gone (it could never trigger).
+- A double remove gives 200, then 404 `Member not found`.
 - **200:** `{ message: "Member removed successfully" }`.
 - **Side effects:**
   - Activity `MEMBER_REMOVED` with `{memberId}`.
@@ -571,23 +691,25 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   2. 404 `User not found`
   3. 403 `You are not a member of this group`
   4. 404 `Member not found in this group`
-- **200:** `{ balances: Array<{ userId, name, amount }> }`.
+- **200:** `{ balances: Array<{ userId, name, amount, isFormerMember }> }`.
   - From that member's point of view: `amount > 0` means the counterparty owes the member.
-  - Raw floats, pairwise, current members only, `|amount| > 0.01`.
+  - Since Phase 4: the full ledger, in the group's own mode (that member's simplified transfers when `simplifyDebts` is on, pairwise when off), 2-dp amounts of at least ₹0.01. Counterparties who left are included with `isFormerMember: true`.
   - `name` is the user's name, else `"Someone"`. It never falls back to the email.
 - Not cached.
-- Use it to explain why a leave or removal is blocked, and for the guest settle-up sheet.
+- Use it to explain why a leave or removal is blocked (settling exactly these rows unblocks it), and for the guest settle-up sheet.
 
 **`POST /api/groups/:groupId/leave`** (`leave/route.ts`)
 - No body.
 - **Check order:**
   1. 401
   2. 404 `User not found`
-  3. **404** `You are not a member of this group`
-  4. 400 `You can only leave after all your balances in this group are settled.` (pairwise check)
+  3. **404** `You are not a member of this group` (also a missing group)
+  4. 400 `{ message: "You can only leave after all your balances in this group are settled.", code: "MEMBER_UNSETTLED" }`: net balance when `simplifyDebts` is on, every pairwise balance when off, over the full ledger (§1.11)
   5. 400 `You are the last member. Delete the group instead of leaving it.`
   6. 400 `Promote another member to admin before leaving the group.`
+  7. 503 busy
 - Guests count neither as members nor as admins (Phase 3). A sole real admin whose other members are all guests gets error 5.
+- Every guard runs under the exclusive group lock (Phase 4): two concurrent leaves can't both pass the last-member or last-admin check, and a double leave gives 200, then 404.
 - **200:** `{ message: "You left the group successfully" }`.
 - **Side effects:** Activity `MEMBER_LEFT` (no metadata), then `invalidateGroupCaches(groupId, [you])`, which clears your own keys too (Phase 3, Q4), then `MEMBER_LEFT` to `user:<you>` (with groupId) and to `group:<gid>`.
 - On mobile, still remove the group locally.
@@ -613,12 +735,13 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   - `activeSplitMembers` defaults to every member, guests included.
 - No writes. The suggestion is a draft: validate it and let the user edit it before `POST /api/expenses`.
 
-**AI parse rate limits** (group parse and `POST /api/personal/parse` share both buckets, keyed by user id)
+**AI parse rate limits** (group parse, `POST /api/personal/parse` and, since Phase 4, the Telegram and WhatsApp bots share both buckets, keyed by user id; `consumeAiParseQuota` in `src/lib/rate-limit.ts`)
 - **Per minute:** 20 requests per 60 s (`ai-parse:<uid>`). 429 `{ message: "Too many requests. Please wait a minute and try again.", code: "rate_limited" }` with `Retry-After: 60`.
 - **Per day:** 300 requests in a fixed 24 h window that starts at the first counted parse (`ai-parse-day:<uid>`). 429 `{ message: "Daily limit reached. Please try again later.", code: "daily_limit" }` with `Retry-After` set to the seconds left in the window (up to 86400).
 - The minute check runs first; only requests that pass it count toward the day.
 - Requests rejected with 401 or a body/length 400 are not counted. The 403, the no-amount 400, the 422 and 500s are counted.
 - Both limits fail open if Redis is unavailable.
+- **Bots:** each AI call from a linked chat counts against the linked user's buckets, so heavy bot use can produce 429 `daily_limit` in the app. Bots also limit every chat to 20 updates per minute (`bot:tg:<chatId>`, `bot:wa:<sha256(phone)>`), checked before any DB, AI or outbound work, and cap input at 1000 characters before the quota is touched.
 - Clients: branch on `code`, not on the message or the `Retry-After` size; show a localised notice and never auto-retry. Cap the input at 1000 (group) and 3000 (personal) characters, and clip shared text.
 
 #### D. Expenses
@@ -628,193 +751,186 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 Common checks:
 1. 401
 2. 400 `Invalid request body`
-3. 400 `Missing required fields`. Returned when `amount` or `description` is falsy, **including `amount: 0`**.
-4. 400 `Description is required` (a non-string description)
-5. 400 `Invalid request body` when `groupId` is present but not a string
-6. 404 `User not found`
+3. 400 `Invalid request body` when `groupId` is present but not a string
+4. 404 `User not found`
+5. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED` (§1.10)
 
-`category`:
-- Optional. It is upper-cased and matched against the expense categories; unknown values and income categories become `OTHER`.
-- If omitted, or not a string, it is **inferred from the description** by keyword (`src/lib/expense-categories.ts`).
+The old `Missing required fields` pre-check is gone (Phase 4): a missing amount is `Amount is required`, a missing description `Description is required`.
 
-`transactionDate`: optional; absent, `null` or `""` means now. Anything unparseable, or not a string or number, gives 400 `Transaction date is invalid`.
+Field rules (§1.9), checked in this order on both branches:
+- `amount`: money rules (`Amount is required`, `Amount must be a valid number`, `Amount must be greater than 0`, `Amount is too large`); stored rounded to paise.
+- `description`: cleaned, required, at most 200 characters (`Description is required`, `Description must be text`, `Description must be 200 characters or fewer`); stored cleaned. This now also applies to individual payments, which used to accept `"   "`.
+- `paidById`: optional; absent, `null` or `""` means you. Any other non-string, or a blank string: 400 `Payer is required`.
+- `category`: optional; unknown values and income categories become `OTHER`; a non-string is 400 `Category is invalid`. If absent it is **inferred from the description** by keyword (`src/lib/expense-categories.ts`).
+- `transactionDate`: optional; absent, `null` or `""` means now. Otherwise the §1.9 formats and range (`Transaction date is invalid`, `Transaction date must be between 2000-01-01 and one year from today`).
 
-Internal failures, including a Redis publish or cache failure after the commit, give 500 `Something went wrong` on both branches; the expense was saved, so refetch before retrying (§1.8).
+A Redis failure after the commit no longer fails the request (§1.8). Internal failures give 500 `Something went wrong`; with an `Idempotency-Key`, retry with the same key.
 
-*Group branch* (truthy `groupId`), via `groupExpenseService.create` (`src/lib/group-expense-service.ts:85-192`):
-- Errors, in order:
-  1. 403 `You are not a member of this group` (also for a missing group)
-  2. 400 `Amount must be greater than 0` (must be finite and > 0)
-  3. 400 `Description is required` (blank after trimming; stored trimmed)
-  4. 400 `Payer must be a member of this group` for a non-string `paidById`
-  5. 400 `Transaction date is invalid`
-  6. 400 `Payer must be a member of this group` (`paidById` defaults to you; guests may pay)
-  7. When `splits` is non-empty:
-     - 400 `All split users must be members of this group`
-     - 400 `Split amounts must equal the total expense amount` (more than 0.1 off)
-- **Not checked:** negative, NaN or duplicate split rows (Phase 4, Q10).
-- **No `splits`** means an equal split, `amount / n`, unrounded, across **all current members, guests included**.
+*Group branch* (truthy `groupId`), via `groupExpenseService.create` (`src/lib/group-expense-service.ts`):
+- Errors, in order, after the field rules:
+  1. **404 `Group not found`**: the group is missing **or you are not a member** (Phase 4; was 403). Also a group deleted while the request waited.
+  2. 400 `Payer must be a member of this group` (guests may pay; a former member may not)
+  3. Split errors from §1.9, including `All split users must be members of this group` for a former member
+  4. 503 busy
+- **No `splits`** means an equal split in whole paise across **all current members, guests included**, with the leftover paise on the payer (§1.9).
 - **Archived groups are not blocked** (kept by decision, Q9).
 - **201:** `ExpenseRow`, with no payer or splits.
 - **Side effects:**
-  - One transaction writes the Expense, its splits, and an Activity `EXPENSE_ADDED` with `{amount, description, category, splitUserIds, paidById}`. Activity text uses `"Someone"` when the actor has no name.
-  - Then `invalidateGroupCaches` (awaited), then `EXPENSE_ADDED` on `group:<gid>`.
+  - One transaction under the shared group lock writes the Expense, its splits, and an Activity `EXPENSE_ADDED` with `{amount, description, category, splitUserIds, paidById}`. Activity text uses `"Someone"` when the actor has no name.
+  - Then `invalidateGroupCaches`, then `EXPENSE_ADDED` on `group:<gid>`.
 
-*Individual branch* (`groupId` null, `""` or omitted). Validation is in `src/lib/solo-participants.ts`.
-- `description` is **not trimmed**, so `"   "` passes. `paidById` defaults to you.
-- Errors, in order:
-  1. 400 `Amount must be greater than 0` (Phase 3: a non-numeric or non-positive amount is rejected)
-  2. 400 `Payer is required` (a non-string `paidById`)
-  3. 400 `Transaction date is invalid`
-  4. 400 `Splits are required for individual payments`
-  5. 400 `Every split must name a participant`
-  6. 400 `Split amounts must be valid, non-negative numbers` (0 is allowed)
-  7. 400 `A participant can only appear once per payment`
-  8. **403 `You must be part of an individual payment you create or edit`** (you must be the payer or a split user)
-  9. 400 `One or more participants no longer exist`
-  10. 400 `You can only include guests you created` (also excludes group guests)
-  11. 400 `Split amounts must equal the total expense amount`
+*Individual branch* (`groupId` null, `""` or omitted). Participant checks are in `src/lib/solo-participants.ts`.
+- `paidById` defaults to you.
+- Errors, in order, after the field rules:
+  1. Split errors from §1.9, without the membership rule; `Splits are required for individual payments` when absent or empty
+  2. **403 `You must be part of an individual payment you create or edit`** (you must be the payer or a split user)
+  3. 400 `An individual payment needs someone other than the payer` (Phase 4: a payment whose only participant is the payer)
+  4. 400 `One or more participants no longer exist`
+  5. 400 `You can only include guests you created` (also excludes group guests)
 - Any registered user may be included; no friendship is required.
-- `amount` is read with `parseFloat`, so `"100abc"` is still stored as 100.
+- Leftover paise from reconciling the splits go to the largest share, the payer winning a tie (§1.9).
 - **201:** `ExpenseRow` with `groupId: null`.
 - **Side effects:**
-  - One transaction writes the Expense, its splits, and an Activity `EXPENSE_ADDED` (`groupId: null`, same metadata).
-  - Then, for `[you, ...split users]`: `EXPENSE_ADDED` on `user:<id>` and `invalidateUserCaches(id)`.
-  - **A payer who is neither you nor in `splits` gets no event and no cache clear** (Q11).
+  - One transaction writes the Expense, its splits, and an Activity `EXPENSE_ADDED` (`groupId: null`) with `{amount, description, category, splitUserIds, paidById, participantIds}`. `participantIds` is only for the server's feed filter and is stripped from responses (§2.2G).
+  - Then, for you, the payer and every split user (Phase 4, Q11: the payer is included even when they are neither you nor in `splits`): `invalidateUserCaches(id)`, then `EXPENSE_ADDED` on `user:<id>`.
 
-What the web sends for an individual payment (`src/components/ui/SoloExpenseModal.tsx:120-130`):
-- `{ amount, description, category, groupId: null, transactionDate: "YYYY-MM-DD", splits: [{ userId: counterpartyId, amount }] }`.
+What the web sends for an individual payment (`src/components/ui/SoloExpenseModal.tsx`):
+- `{ amount, description, category, groupId: null, transactionDate: "YYYY-MM-DD", splits: [{ userId: counterpartyId, amount }] }`, with an `Idempotency-Key`.
 - That means "they owe me the full amount". For a 50/50 split, put both people in `splits`.
 
 **`PUT /api/expenses/:expenseId`** (`expenses/[expenseId]/route.ts`)
-- **Body:** `{ amount, description, paidById?, splits?, category?, transactionDate? }`. Any `groupId` sent is ignored: an expense cannot move between groups.
+- **Body:** `{ amount, description, paidById?, splits?, category?, transactionDate? }`. Any `groupId` sent is ignored: an expense cannot move between groups. No idempotency key.
 - **Check order** (Phase 3: authorization comes before the body is read, so an unauthorized caller with a malformed body gets 403 or 404, not 400):
   1. 401
   2. 404 `Expense not found` (checked before membership)
   3. 401 `Unauthorized` (no user row)
-  4. **Group expense:** 403 `Forbidden` if you are not a member. **Any member can edit any expense.**
+  4. **Group expense:** 403 `Forbidden` if you are not a member. **Any member can edit any expense among current members.**
   5. **Individual expense:** 403 `Forbidden` if you are not the *stored* payer or a *stored* split user.
   6. **Individual expense: 403 `Only the payer can edit this payment`** for any participant other than the acting payer, meaning the payer or the owner of a guest payer (non-payers see only their own split, so a full-replace edit from them would erase the others' shares).
   7. 400 `Invalid request body`
-  8. 400 `Missing required fields`
-  9. 400 `Description is required` (non-string)
-  10. 400 `Amount must be greater than 0` (finite and > 0, both kinds)
-  11. 400 `Transaction date is invalid`
-  12. 400 `Payer is required` (non-string `paidById`)
-  13. **Group expense:** 400 `Payer must be a member of this group`. The payer is `paidById`, else the stored payer, so editing an expense whose payer has left fails unless you send a new payer.
-  14. **Individual expense:** the *new* payer and splits run through the same checks as on create (403 or 400), followed by the 0.1 sum check.
-  15. **Group expense with custom splits:**
-      - 400 `All split users must be members of this group` (also for a non-object row); old splits naming people who have left cannot be sent back.
-      - 400 for the sum.
-  16. **Group expense with no splits:** equal split across current members.
-- **`category` omitted (or not a string) means it is re-inferred from the description and overwrites the saved one. Always send it.**
-- `transactionDate` is changed only when present and non-empty.
+  8. Field rules (§1.9): `amount`, then `paidById` (`Payer is required`), then `category` (`Category is invalid`)
+  9. **Group expense:** split errors from §1.9 (shape, duplicates, amounts, sum), then, under the group lock:
+     - 404 `Expense not found` (deleted meanwhile, or its group was deleted), 403 `Forbidden` (you left meanwhile)
+     - `description` and `transactionDate` rules; an unchanged legacy value passes (§1.9)
+     - **409 `EXPENSE_HAS_FORMER_MEMBER`** when the stored payer or splits, or the new payer or splits, name a former member (Phase 4, §1.11)
+     - 400 `Payer must be a member of this group` (the payer is `paidById`, else the stored payer)
+     - 400 `All split users must be members of this group`
+  10. **Individual expense:** the *new* payer and splits run through the create checks (403 or 400), then, under the expense row lock: 404, 403, and the `description` / `transactionDate` rules.
+  11. 503 busy
+- **Group expense with no splits:** an equal split across current members, leftover paise on the payer.
+- **`category` omitted keeps the stored one** (Phase 4; it used to be re-inferred). A blank `transactionDate` keeps the stored date.
 - **200:** `ExpenseRow`.
 - **Side effects:**
-  - One transaction: update the expense, delete and recreate its splits, write an Activity **`EXPENSE_EDITED`** with `{description, amount, category}`.
+  - One transaction: lock and re-read the expense, update it, delete and recreate its splits, write an Activity **`EXPENSE_EDITED`**. Metadata: group `{description, amount, category}`; individual `{description, amount, category, paidById, splitUserIds, participantIds}` with the new payer and splits (`participantIds`, old and new participants, is stripped from responses).
   - Group expense: `invalidateGroupCaches`, then **`EXPENSE_UPDATED`** on `group:<gid>`.
-  - Individual expense: `EXPENSE_UPDATED` and `invalidateUserCaches` for the **old and new** payer and split users, so a participant removed by the edit is notified too (Phase 3).
-- No row versioning, so the last write wins. A concurrent delete makes this return 500 `Something went wrong`.
+  - Individual expense: `invalidateUserCaches`, then `EXPENSE_UPDATED`, for you and the **old and new** payer and split users.
+- No row versioning: concurrent edits are serialised by the row lock and the last write wins. A concurrent delete gives 404 `Expense not found` (was 500).
 
 **`DELETE /api/expenses/:expenseId`** (`expenses/[expenseId]/route.ts`)
 - **Check order:**
   1. 401
   2. 404 `Expense not found`
   3. 401 `Unauthorized` (no user row)
-  4. 403 `Forbidden` (group: not a member; individual: not the stored payer or a split user). Any individual participant can still delete the whole payment.
-  5. 500 `Something went wrong`
+  4. 403 `Forbidden` (group: not a member; individual: not the stored payer or a split user)
+  5. **Individual expense: 403 `Only the payer can delete this payment`** for any participant other than the acting payer (the payer, or the owner of a guest payer). Phase 4: other participants can no longer delete the whole payment.
+  6. **Group expense: 409 `EXPENSE_HAS_FORMER_MEMBER`** when its payer or splits name a former member
+  7. 404 `Expense not found` when a concurrent delete won
+  8. 503 busy, 500 `Something went wrong`
 - **200:** `{ message: "Expense deleted successfully" }`.
 - **Side effects:**
-  - The Activity `EXPENSE_DELETED` (`{description, amount}`) is written **before and outside** the delete; the row survives the delete.
-  - The splits cascade.
+  - One transaction locks and re-reads the expense, deletes it (splits cascade), and only then writes the Activity `EXPENSE_DELETED`. Two concurrent deletes give one 200, one 404, and exactly one activity row.
+  - Metadata: group `{description, amount}`; individual `{description, amount, paidById, splitUserIds, participantIds}` (`participantIds` is stripped from responses).
   - Group expense: `invalidateGroupCaches`, then `EXPENSE_DELETED` on `group:<gid>`.
-  - Individual expense: `EXPENSE_DELETED` and `invalidateUserCaches` for the stored payer and split users.
-- Any member can delete any group expense. There is no `GET /api/expenses/:id`.
+  - Individual expense: `invalidateUserCaches`, then `EXPENSE_DELETED`, for you, the stored payer and split users.
+- Any member can delete any group expense among current members. There is no `GET /api/expenses/:id`.
+- **Not fixed:** an individual payment paid by a guest whose owner is not recorded (legacy data) can't be edited or deleted by anyone: 403 (Q30).
 
-**`GET /api/groups/:groupId/expenses`** (`group-expense-service.ts:39-83`)
+**`GET /api/groups/:groupId/expenses`** (`group-expense-service.ts`)
 - **200:** `GroupExpenseListItem[]`: Expense fields, `payer: {id, name, isPlaceholder}`, and `splits[]` with `user: {id, name, isPlaceholder}`. No emails (Phase 3).
 - Sorted by **`createdAt`** desc. Not cached; no pagination.
 - **Errors:** 401, 404, 403, 500.
 
-**`POST /api/groups/:groupId/expenses`: avoid.** It uses the same service as the group branch above, but:
-- it **drops `transactionDate`**;
-- it has no `Missing required fields` pre-check (a missing description is 400 `Description is required`);
-- it **does not invalidate caches**, so detail, list, analytics, activities and summaries stay stale for up to the TTL after its own event (Q5).
-- Errors: 401, 400 `Invalid request body`, 404, then the service errors; internal failures are 500.
+**`POST /api/groups/:groupId/expenses`** (legacy). Since Phase 4 (Q5) it is the twin of the group branch above: same service, field rules, lock, idempotency key, cache clear and `EXPENSE_ADDED` event, and it keeps `transactionDate`. Any `groupId` in the body is ignored. Errors: 401, 400 `Invalid request body`, 404 `User not found`, the idempotency errors, then the group-branch errors. Prefer `POST /api/expenses`.
 
 #### E. Settlements and solo guests
 
 **`POST /api/settlements`** (`src/app/api/settlements/route.ts`)
 - **Body:** `{ amount: number; payerId: string; receiverId: string; groupId?: string | null }`.
+- **Idempotency key** supported (§1.10). Recording the same payment twice is the classic double-tap: always send one.
 - **Common checks:**
   1. 401
   2. 400 `Invalid request body`
-  3. 400 `Missing required fields` (any of the three falsy, including amount 0)
-  4. 400 `Payer and receiver are required` (`payerId` or `receiverId` not a string)
-  5. 400 `Invalid request body` (`groupId` present but not a string)
-  6. 404
-- If `payerId` equals your id it is used as is. `receiverId` is never rewritten.
-- Internal failures, including a Redis failure after the commit, give 500 `Something went wrong` on both branches; the settlement was saved, so refetch before retrying.
+  3. 400 `Invalid request body` (`groupId` present but not a string)
+  4. 404 `User not found`
+  5. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED`
+  6. `amount`: money rules (§1.9), stored rounded to paise
+  7. 400 `Payer and receiver are required` (`payerId` or `receiverId` missing, blank or not a string)
+  8. 400 `Payer and receiver must be different users`
+- The old `Missing required fields` pre-check is gone (Phase 4).
+- A `payerId` equal to your id (token id or DB id) is mapped to your DB id. `receiverId` is never rewritten.
+- A Redis failure after the commit no longer fails the request (§1.8).
 
-*Group branch* (truthy `groupId`), via `src/lib/group-settlement-service.ts:70-153`:
-- Errors:
-  - 403 `You are not a member of this group`
-  - 400 `Amount must be greater than 0`
-  - 400 `Payer and receiver are required`
-  - 400 `Payer and receiver must be different users`
-  - 400 `Payer and receiver must both be members of this group`
-- **You don't have to be the payer or the receiver.** There is no check against the outstanding debt (overpaying flips the direction), and archived groups are not blocked.
+*Group branch* (truthy `groupId`), via `src/lib/group-settlement-service.ts`:
+- Errors, after the common checks:
+  1. **404 `Group not found`**: the group is missing **or you are not a current member** (Phase 4; was 403). A former member recording a payment gets this too.
+  2. 400 `One person in this payment must be a current member of this group` (both payer and receiver have left)
+  3. 400 `Payer and receiver must both be members of this group` (one side never appears in this group)
+  4. 400 `FORMER_MEMBER_SETTLEMENT_DIRECTION` / `FORMER_MEMBER_SETTLEMENT_TOO_LARGE` (below)
+  5. 503 busy
+- **You don't have to be the payer or the receiver** (Q29). Between two current members there is no check against the outstanding debt (overpaying flips the direction), and archived groups are not blocked.
+- **Settling with a former member (Phase 4).** Exactly one side may be someone who left the group (a removed guest included), as long as they appear in its ledger. The payment may only clear part or all of the balance the group shows for them, compared in whole paise:
+  - `simplifyDebts` on: it must move the former member's net balance toward zero and be no larger than it;
+  - `simplifyDebts` off: it must be no larger than what the payer owes the receiver pairwise.
+  - Wrong direction: 400 `{ message: "This payment goes the wrong way for the balance with someone who left the group", code: "FORMER_MEMBER_SETTLEMENT_DIRECTION" }`.
+  - Over the cap, or any amount against a zero balance: 400 `{ message: "This payment is more than the balance with someone who left the group", code: "FORMER_MEMBER_SETTLEMENT_TOO_LARGE" }`.
+  - These payments run under the exclusive group lock, so parallel payments can't both pass the cap (one 201, the rest 400).
+  - Prefill the amount from the `debts` / `groupDebts` / member-balances row marked `isFormerMember`.
 - **201:** `GroupSettlement`, with `payer` and `receiver` as `{id, name, isPlaceholder}` (no email since Phase 3).
 - **Side effects:**
   - Activity `SETTLEMENT_ADDED`. Message: `... recorded a payment of Rs <amount> from X to Y` (`"Someone"` for a missing name). Metadata `{amount, payerId, receiverId}`.
-  - Then `invalidateGroupCaches`, then `SETTLEMENT_ADDED` on `group:<gid>`.
+  - Then `invalidateGroupCaches` (plus the payer's and receiver's own caches, since a former member has no member row), then `SETTLEMENT_ADDED` on `group:<gid>`.
 
-*Individual branch*, via `solo-participants.ts:89-121`:
-- Errors:
-  - 400 `Amount must be greater than 0`
-  - 400 `Payer and receiver are required`
-  - 400 `Payer and receiver must be different users`
+*Individual branch*, via `validateSoloSettlement` in `solo-participants.ts`:
+- Errors, after the common checks:
   - **403** `You must be part of an individual payment you create or edit` (you must be the payer or the receiver)
   - 400 `One or more participants no longer exist`
   - 400 `You can only include guests you created`
 - **201:** `SoloSettlement`, with `payer` and `receiver` as `{id, name}` only; **no email**.
 - **Side effects:**
   - Activity `SETTLEMENT_ADDED`. Message: `<payer.name> paid ₹<amount> to <receiver.name>`, with `"Someone"` for a missing name.
-  - Then `SETTLEMENT_ADDED` and `invalidateUserCaches` for both people.
+  - Then `invalidateUserCaches`, then `SETTLEMENT_ADDED`, for both people.
 
-**Settlements can't be changed.** No route edits or deletes one; fix a mistake by recording the reverse payment.
+**Settlements can't be changed.** No route edits or deletes one; fix a mistake by recording the reverse payment (Q31). Between current members that always works; with a former member the reverse payment is capped like any other.
 
 **`GET /api/groups/:groupId/settlements`**
 - **200:** `GroupSettlement[]`, sorted by `createdAt` desc. Not cached.
 - **Errors:** 401, 404, 403, 500.
 
-**`POST /api/groups/:groupId/settlements`: avoid.**
-- Body `{ amount, payerId, receiverId }`, with the same service checks as above, after 401, 400 `Invalid request body` and 404.
-- **It does not invalidate caches.** The web's guest settle-up uses this route (`groups/[groupId]/page.tsx:932`), so its refetch can read data that is up to 120 s stale.
-- Mobile should use `POST /api/settlements` with `groupId` instead.
+**`POST /api/groups/:groupId/settlements`** (legacy). Since Phase 4 (Q5) it is the twin of the group branch above: same service, checks, former-member rules, lock, idempotency key, cache clear and `SETTLEMENT_ADDED` event. Body `{ amount, payerId, receiverId }`; errors 401, 400 `Invalid request body`, 404 `User not found`, the idempotency errors, then the group-branch errors. The web's guest settle-up still uses it; mobile should use `POST /api/settlements` with `groupId`.
 
 **`GET /api/solo/guests`**
 - **200:** `{ guests: Array<{ id, name }> }`: your solo guests, oldest first. There is no `isPlaceholder` field; they are all guests.
 - **Errors:** 401, 404, 500.
 
 **`POST /api/solo/guests`**
-- **Body:** `{ name }`, trimmed, at most 60 UTF-16 code units.
+- **Body:** `{ name }`, cleaned as in §1.9, at most **100** characters (was 60 UTF-16 units).
+- **Idempotency key** supported (§1.10).
 - **Errors:**
   - 401
   - 400 `Invalid request body` (malformed or non-object JSON)
+  - 400 `Name is required` (missing, `null` or blank; was `A name is required`), `Name must be text`, `Name must be 100 characters or fewer`
   - 404
-  - 400 `A name is required` (missing, blank or non-string)
-  - 400 `Name must be 60 characters or fewer`
+  - 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED`
 - **201:** `{ guest: { id, name } }`.
-- No de-duplication, no Activity, no event, no cache clear. There is no rename or delete endpoint.
+- No de-duplication, no cap on the number of guests (Q28), no Activity, no event, no cache clear. There is no rename or delete endpoint.
 
 #### F. Personal finance
 
-These routes publish no realtime events. Since Phase 3, domain errors keep their 400/404 message, internal failures give 500 `Something went wrong`, and a malformed, empty or non-object body gives 400 `Invalid request body`.
+These routes publish no realtime events. Since Phase 3, domain errors keep their 400/404 message, internal failures give 500 `Something went wrong`, and a malformed, empty or non-object body gives 400 `Invalid request body`. Field rules are in §1.9.
 
 **Row shapes in personal lists**
 - `PersonalTransaction` (an own row): `{ id, description, category, type, amount, transactionDate, createdAt, updatedAt, ownerId }`.
-- `DerivedGroupTransaction`: **read-only**, built from your share of a group expense (`personal-transaction-service.ts:105-118`). Fields: `{ id: "group-split:<ExpenseSplit.id>", description, category, type: "EXPENSE", amount (your share), transactionDate, source: "group", groupId, groupName, editable: false }`.
+- `DerivedGroupTransaction`: **read-only**, built from your share of a group expense (`personal-transaction-service.ts`). Fields: `{ id: "group-split:<ExpenseSplit.id>", description, category, type: "EXPENSE", amount (your share), transactionDate, source: "group", groupId, groupName, editable: false }`.
   - Derived rows include archived groups and groups you have left. They never include individual payments.
   - They have no expense id; link to the group with `groupId`.
   - PUT or DELETE on a `group-split:` id returns 404.
@@ -822,7 +938,7 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 **`GET /api/personal/transactions`**
 - **Query:**
   - `month`, `year`: when present and non-empty, `month` must be 1-12 and `year` 2000 to the current UTC year + 1, else 400 `Invalid month or year`. An empty or missing value means no filter. The month filter applies only when **both** are given.
-  - `type`: `"INCOME"` or `"EXPENSE"`, exact case.
+  - `type`: `"INCOME"` or `"EXPENSE"`, exact case (the list filter is still case-sensitive; anything else means no filter).
   - `includeGroup`: only `false` turns it off. Derived rows are never included when `type=INCOME`.
 - **200:** own rows sorted by `transactionDate` desc, then `createdAt` desc. Once derived rows are merged in, the list is re-sorted by `transactionDate` only.
 - **No pagination.** Leaving out `month`/`year` returns your entire history.
@@ -830,49 +946,50 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 
 **`POST /api/personal/transactions`**
 - **Body:** `{ amount, description, category?, type?, transactionDate? }`.
+- **Idempotency key** supported (§1.10).
 - **Errors:**
   1. 401
   2. 400 `Invalid request body`
   3. 404
-  4. 400 `Amount must be greater than 0` (finite and > 0)
-  5. 400 `Description is required` (blank or non-string)
-  6. 400 `Transaction date is invalid` (unparseable, or a value that is not a string or number)
+  4. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED`
+  5. Field rules, in this order: `amount`, `description` (at most 200), `type` (`Transaction type is invalid`), `category` (`Category is invalid`), `transactionDate`
 - **Field rules:**
-  - Any `type` other than `INCOME`/`EXPENSE` (exact case) silently becomes `EXPENSE`.
-  - `category` is normalised against the list for that type; unknown or wrong-type values become `OTHER`/`OTHER_INCOME`. If omitted or not a string, it is inferred.
+  - `type`: `INCOME` or `EXPENSE`, any case; omitted means `EXPENSE`. Since Phase 4 any other value is a 400 instead of silently becoming `EXPENSE`.
+  - `category` is normalised against the list for that type; unknown or wrong-type values become `OTHER`/`OTHER_INCOME`. If omitted or blank it is inferred from the description; a non-string is a 400.
 - **201:** `PersonalTransaction`.
-- **Side effects:** clears `personal:summary:<uid>:*`, `personal:insights:<uid>:*` and `analytics:overview:<uid>`.
+- **Side effects:** `invalidatePersonalCaches`: bumps `personal:gen:<uid>` (which retires every summary and insights entry of yours) and clears `analytics:overview:<uid>`.
 
 **`PUT /api/personal/transactions/:transactionId`**
-- **Body:** the same fields as POST. **This is not a partial update**: `amount` and `description` are always required.
-- Missing or invalid `type` keeps the old type. A falsy `transactionDate` keeps the old date.
-- **Leaving out `category` re-infers it and overwrites the stored value.**
+- **Body:** the same fields as POST. **This is not a partial update**: `amount` and `description` are always required. No idempotency key.
+- Omitted `type`, `category` or `transactionDate` keep the stored value (Phase 4: an omitted category is no longer re-inferred). Changing `type` without a category re-infers the category for the new type. An unchanged legacy description or date passes (§1.9).
 - **Check order:**
   1. 401
   2. 400 `Invalid request body`
   3. 404 `User not found`
   4. 404 `Transaction not found` (also when the row belongs to someone else, or the id is `group-split:`)
-  5. validation, as for POST
+  5. field rules, as for POST (an invalid `type` is now a 400)
   6. 404 `Transaction not found` if the row is deleted mid-update
 - **200:** `PersonalTransaction`. Clears the same caches as POST. The last write wins.
 
-**`DELETE /api/personal/transactions/:transactionId?transactionDate=<date>`**
+**`DELETE /api/personal/transactions/:transactionId`**
 - **200:** `{ message: "Transaction deleted successfully" }`.
 - **Errors:** 401; 404 `User not found`; 404 `Transaction not found` (also another user's id); 500. Two racing deletes give 200 for one and 404 for the other.
-- **Cache invalidation runs only when `transactionDate` is present and non-empty.** Without it, the deleted row stays visible for up to 120 s in the summary, 180 s in the overview and **3 h in insights**. Always send it, as the web does.
+- **Always clears the caches** since Phase 4 (Q13). `?transactionDate=` is still accepted and ignored.
 
 **`POST /api/personal/transactions/batch`**
-- **Body:** `{ expenses: PersonalTransactionInput[] }`. Each item follows the POST rules. There is no limit on array size.
+- **Body:** `{ expenses: PersonalTransactionInput[] }`, **1 to 100** items. Each item follows the POST rules.
+- **Idempotency key** supported (§1.10); the replay is the same `{ transactions }` body.
 - **Errors:**
   1. 401 (checked first, even when the body is malformed)
   2. 400 `Invalid request body`
-  3. 400 `expenses array required`
+  3. 400 `Transactions must be a list`, `Transactions must not be empty`, `Transactions can have at most 100 items` (Phase 4; replaces `expenses array required`)
   4. 400 `Invalid request body` when any element is `null`, an array or a primitive
   5. 404
-  6. 400 with the **first** failing item's message
+  6. 400 `Invalid Idempotency-Key`, 409 `IDEMPOTENCY_IN_PROGRESS`, 422 `IDEMPOTENCY_KEY_REUSED`
+  7. 400 with the **first** failing item's message, unprefixed
 - **201:** `{ transactions: PersonalTransaction[] }`, in the order sent.
-- Every item is validated before any write (Phase 3), so a 400 saves nothing.
-- **Still not atomic against a DB failure mid-batch:** the writes are `Promise.all` over separate creates, so a 500 can leave some items saved, and retrying duplicates them. Never blindly resend the whole batch.
+- **All or nothing (Phase 4, Q13):** every item is validated before any write, and the writes run in one transaction, so a 400 or a 500 saves nothing. Retry a failed batch with the same `Idempotency-Key`.
+- Clears the caches once per request.
 
 **`GET /api/personal/summary?month&year[&includeGroup=false]`**
 - `month` and `year` **each default on their own** to the server's current UTC month or year when absent. When present they are validated as for the transaction list (400 `Invalid month or year`; `month=0` is now a 400).
@@ -885,15 +1002,15 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
   - `expenseByCategory` and `incomeByCategory`: `[{ category, amount, count, label }]` for the month only, sorted by amount desc. `label` is English. `incomeByCategory` is not merged, so legacy mixed-case rows can produce duplicate categories.
   - `monthlySummary`: always 6 entries, **oldest first**, ending at the target month: `[{ month: "YYYY-MM", income, expense, net }]`.
   - `recentTransactions`: the 8 most recent of **all time** (not filtered by month), own and derived rows merged.
-- No rounding anywhere.
-- **Cache:** `personal:summary:<uid>:<year|all>:<month|all>:<g1|g0>`, 120 s.
+- Sums are not rounded (new rows are already whole paise; legacy rows may not be).
+- **Cache:** `personal:summary:<uid>:<gen>:<year>:<month>:<g1|g0>`, 120 s, keyed by the resolved month (no parameters shares the current month's entry). Retired by any personal write and any group write you are part of. If the generation counter can't be read, the summary is computed without the cache.
 
 **`GET /api/personal/insights?month&year`**
 - There is no `includeGroup` parameter; group shares are **always** included.
 - **200:** `{ summary: string, insights: Array<{ text, tone: "positive"|"neutral"|"watch" }>, empty: boolean }`, with at most 4 insights in English.
   - `empty: true` means nothing was recorded that month, and no AI call was made.
   - `empty: false` with `insights: []` means the AI failed. The route still returns 200, doesn't cache the result, and a retry tries again.
-- **Cache:** 3 h, only when there are insights. Group mutations **don't** clear it.
+- **Cache:** `personal:insights:<uid>:<gen>:<year>:<month>`, 3 h, only when there are insights. Since Phase 4 (Q13) personal writes **and group mutations** retire it through the generation counter.
 - Slow, because it waits on Gemini.
 - **Errors:** 401; 404; 400 `Invalid month or year`; **429 `Too many requests. Please try again later.`** (30 AI-calling requests per user per hour, bucket `ai-insights:<uid>`, separate from parse; cache hits and empty months don't count; no `Retry-After`; fails open); 500. Hide the card on 400 or 429.
 
@@ -904,12 +1021,12 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
   2. 400 `Invalid request body`
   3. 400 `Text is required` (missing, blank or non-string)
   4. 400 `Text is too long (max 3000 characters)`
-  5. 429, per-minute or daily limit, shared with group parse (see "AI parse rate limits" in §2.2C)
+  5. 429, per-minute or daily limit, shared with group parse and the bots (see "AI parse rate limits" in §2.2C)
   6. **422 `Nothing detected. Try speaking more clearly.`**
   7. 500 `Something went wrong` (an AI failure)
-- **200:** `{ expenses: Array<{ description, amount (> 0), category (normalised), type, transactionDate: string }> }`.
-  - `transactionDate` is meant to be `YYYY-MM-DD` but is not validated.
-  - "today" and "yesterday" are **UTC** dates, so an IST user between midnight and 05:29 gets yesterday.
+- **200:** `{ expenses: Array<{ description, amount, category (normalised), type, transactionDate: "YYYY-MM-DD", dateReplaced?: true }> }`. Since Phase 4 the items are already shaped for `/batch`:
+  - `amount` is rounded to paise and > 0; `description` is trimmed and cut to 200 code points (it may be `""`).
+  - `transactionDate` is a valid, in-range `YYYY-MM-DD`. "today" and "yesterday" are **IST** dates (Asia/Kolkata). A missing date is today; an invalid or out-of-range one is replaced by today with `dateReplaced: true`, so show a note on that row.
 - Next step: let the user review and edit the items, then send them to `/batch`.
 
 #### G. Analytics and activity
@@ -938,20 +1055,23 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 
 **`GET /api/activities`** (`src/app/api/activities/route.ts`)
 - **200:** up to 30 rows, newest first, de-duplicated: `{ id, type, message, metadata, createdAt, userId (the actor) | null, groupId|null, user: { name }, group: { name } | null }`. **No email** (Phase 3).
-- **Solo trimming (Phase 3), per viewer, before caching:**
-  - For an individual `EXPENSE_ADDED` row where you aren't the acting payer (`metadata.paidById` is neither you nor a guest you created), `metadata.splitUserIds` is cut to `[you]` (or `[]` on a legacy row that doesn't list you), and a recorder other than the payer shows as `"Someone"` with `userId: null`. The acting payer gets the full list and the recorder's name.
-  - On such a row, if the actor is neither you nor the payer, the actor is anonymised: `userId: null`, `user: { name: null }`, and `message` reads `Someone added "<description>"`.
+- **Solo trimming (Phase 3, extended in Phase 4), per viewer, before caching:**
+  - Applies to every individual-payment row that carries participant metadata: `EXPENSE_ADDED`, and since Phase 4 new `EXPENSE_EDITED` and `EXPENSE_DELETED` rows.
+  - Where you aren't the acting payer (`metadata.paidById` is neither you nor a guest you created), `metadata.splitUserIds` is cut to `[you]` (or `[]` when the row doesn't list you, e.g. after an edit removed you). The acting payer gets the full list and the actor's name.
+  - On such a row, if the actor is neither you nor the payer, the actor is anonymised: `userId: null`, `user: { name: null }`, and `message` reads `Someone added "<description>"` (or `Someone updated` / `Someone deleted`).
+  - `metadata.participantIds` is **never** returned to anyone: it exists only for the server-side filter below.
 - **Sources:**
   - The 30 latest activities from groups you are in **now**. Archived groups are included; groups you left are not.
-  - From **the 50 latest `groupId = null` activities across the whole platform**, the ones where you are the actor, or appear in `metadata.splitUserIds`, `paidById`, `payerId` or `receiverId`. **As usage grows, your individual activity drops out.**
-  - Individual `EXPENSE_EDITED` and `EXPENSE_DELETED` rows have no participant metadata, so only the actor sees them.
+  - **The 30 latest individual-payment (`groupId = null`) activities that involve you**, filtered in the database (Phase 4, Q12): you are the actor, or you appear in `metadata.splitUserIds` or `participantIds`, or as `paidById`, `payerId` or `receiverId`. Other users' traffic no longer pushes your history out.
+  - Legacy individual `EXPENSE_EDITED` and `EXPENSE_DELETED` rows (written before Phase 4) have no participant metadata, so only their actor sees them.
+  - The two sources are merged and cut to 30.
 - **`type` values and their `metadata`:**
 
   | type | metadata |
   |---|---|
   | `EXPENSE_ADDED` | `{ amount, description, category, splitUserIds, paidById }`. Legacy rows: `{ amount, description }` only. Individual rows you didn't pay: `splitUserIds` is `[you]` (see above). |
-  | `EXPENSE_EDITED` | `{ description, amount, category }`. Legacy rows: no `category`. |
-  | `EXPENSE_DELETED` | `{ description, amount }` |
+  | `EXPENSE_EDITED` | Group: `{ description, amount, category }`. Individual (Phase 4): also `paidById` and `splitUserIds` (the new values, trimmed as above). Legacy rows: no `category`. |
+  | `EXPENSE_DELETED` | Group: `{ description, amount }`. Individual (Phase 4): also `paidById` and `splitUserIds`, trimmed as above. |
   | `SETTLEMENT_ADDED` | `{ amount, payerId, receiverId }` |
   | `MEMBER_ADDED` | Every row gets `addedCount`. New rows: `{ addedUserIds, addedUserNames, addedCount }` (names may be null) or `{ placeholderNames, addedCount }`. Legacy email rows (`addedUserEmails`, `addedUserEmail`) are served as `{ addedCount }`: the emails are stripped on read. Legacy guest rows: `{ placeholderName, placeholderId, addedCount }`. |
   | `MEMBER_REMOVED` | `{ memberId }` (a userId) |
@@ -959,9 +1079,10 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
   | `MEMBER_LEFT` | `null` |
   | `GROUP_RENAMED` | `{ oldName, newName }` |
   | `GROUP_ARCHIVED` | `null` |
+  | `GROUP_UNARCHIVED` | `null` (Phase 4; older un-archives wrote no row) |
   | `GROUP_SIMPLIFICATION_UPDATED` | `{ simplifyDebts }` |
 
-  There is no `GROUP_CREATED` type.
+  There is no `GROUP_CREATED` type, and no row for a group delete (a deleted group's activities are deleted with it).
 - `message` is pre-built **English** text. New rows use the display name, or `"Someone"` when a name is missing. On read, email-like text in legacy rows is replaced with `"Someone"`, except between the first and last double quote (descriptions and group names are returned verbatim, even if they look like an email). Currency in it is inconsistent: `Rs` from groups, `₹` from individual payments. To localise, build text from `type` and `metadata`, and fall back to `message`.
 - **Cache:** `activities:<uid>`, 60 s.
 
@@ -994,133 +1115,153 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 ### 3.1 Stream: `GET /api/events` (`src/app/api/events/route.ts`, `src/lib/realtime.ts`)
 
 **Request and responses**
-- **Auth:** the bearer header only; a query-string token is not supported.
+- **Auth:** the bearer header (the web uses its cookie); a query-string token is not supported.
 - **Responses:**
-  - 200: `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`.
-  - 401 `{"message":"Unauthorized"}`.
+  - 200: `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`. This includes the "reconnect later" answer below.
+  - 401 `{"message":"Unauthorized"}`: no, invalid or expired token, and since Phase 4 also a token whose `sid` session was revoked or has expired.
   - 404 `{"message":"User not found"}`.
-  - 500 `{"message":"Something went wrong"}` (JSON since Phase 3).
-  - **A hang with no headers** if Redis is unreachable.
+  - Since Phase 4 there is no 500 and no hang: when Redis or the database is unavailable (Redis connect or SUBSCRIBE over its bound, a failed DB read, a full pool), the server answers **200 with only a "reconnect later" frame and closes** (below).
 
 **Wire format**
 - Each message is `event: <name>\ndata: <one-line JSON>\n\n`.
-- There are no `id:` lines, `retry:` lines or comments.
-- Only three event names exist; **nothing is ever sent on the default `message` event**:
+- There are no `id:` lines. Since Phase 4 the stream sends `retry:` lines and one comment:
+  - The `connected` frame is preceded by `retry: 3000\n`.
+  - **"Reconnect later" frame:** `retry: 15000\n: realtime unavailable\n\n`, then the stream closes. No `event:`, so a named-event listener never sees it. Wait about 15 s, then reconnect. It is sent at connect when Redis or the DB is unavailable, and mid-stream when a re-validation or membership re-read fails.
+- Four event names exist; **nothing is ever sent on the default `message` event**:
   - `connected`: `{"ok":true}`. Sent once, **after** SUBSCRIBE finishes and memberships are re-read (below). Treat this, not the HTTP 200, as "subscribed".
   - `update`: a `RealtimeUpdatePayload`.
   - `ping`: `{"timestamp": ISO}` every 15 s. The first one arrives about 15 s after connecting.
+  - `reauth` (Phase 4): `{"reason": "expired" | "revoked" | "gone"}`, then the stream closes. See Lifecycle.
 
 **Channels**
 - The stream subscribes to `user:<you>` plus `group:<id>` for every group you belong to when it connects.
-- **Connect window (Phase 3):** after the SUBSCRIBE, the server re-reads your memberships once and reconciles, so a join, leave or removal during connect is not missed. `update` frames that arrive before `connected` are held and sent right after it, minus any for a group you are no longer in. If the re-read fails, the stream closes without `connected`: treat that like any drop and reconnect with backoff.
+- **Connect window (Phase 3):** after the SUBSCRIBE, the server re-reads your memberships once and reconciles, so a join, leave or removal during connect is not missed. `update` frames that arrive before `connected` are held and sent right after it, minus any for a group you are no longer in. If the re-read fails, the stream sends the "reconnect later" frame and closes without `connected`.
 - **It follows membership changes on your user channel (Phase 3):**
-  - `MEMBER_LEFT` or `MEMBER_REMOVED` with `groupId` on `user:<you>`: the stream unsubscribes from that group and drops any later `group:<gid>` frames.
+  - `MEMBER_LEFT`, `MEMBER_REMOVED` or, since Phase 4, `GROUP_DELETED` with `groupId` on `user:<you>`: the stream unsubscribes from that group and drops any later `group:<gid>` frames.
+  - `GROUP_DELETED` on `group:<gid>` is forwarded, and the stream then unsubscribes from that channel.
   - `MEMBER_ADDED` with `groupId` on `user:<you>`: the stream subscribes to the new group, with no reconnect.
-  - **Groups you create yourself stay silent until you reconnect**, because creating a group publishes no event.
+  - **Groups you create yourself stay silent until you reconnect or the next re-validation tick**, because creating a group publishes no event.
 - Malformed pub/sub messages are dropped.
 
 **Lifecycle**
 - No replay: events published while you are disconnected are lost.
-- Auth is checked only at connect, so a stream outlives its access token, logout and session revocation.
+- **Re-validation (Phase 4):** about every 60 s (±15% jitter), and also at the credential's own expiry if that comes first, the stream checks that:
+  - the access token (or web cookie) has not expired: else `reauth` with `expired`;
+  - your user row still exists and is not a guest: else `gone`;
+  - for a bearer token with `sid`, its `MobileSession` still exists and is unexpired: else `revoked` (logout and "sign out of all devices" both end it). Tokens minted before Phase 4 have no `sid` and only get the expiry check.
+  - Each tick also re-runs the membership reconcile, which repairs a lost `MEMBER_ADDED` / `MEMBER_REMOVED` publish and picks up groups you created.
+  - A DB error during a tick is not an auth verdict: the stream sends the "reconnect later" frame and closes.
+- Because access tokens last 15 minutes, a bearer stream ends with `reauth: expired` at most 15 minutes after it opened, unless the app reconnects with a fresh token first.
 - No `maxDuration` is exported, so expect the platform to end the stream periodically.
 
 **Cost**
-- Each connect runs 3 Prisma reads (the user, memberships, and the membership re-read).
+- Each connect runs 4 or 5 Prisma reads (your user, the re-validation: user row plus `MobileSession` for a token with `sid`, memberships, and the membership re-read). Each tick runs 2 or 3 more.
 - Each open stream holds one dedicated Redis connection.
 
 **React Native client**
-- Use an SSE library that can send headers and register named events (for example `react-native-sse`), or `expo/fetch` streaming with a small parser: split on `\n\n` and read the `event: ` / `data: ` lines.
+- Use an SSE library that can send headers, register named events and expose `retry:` (for example `react-native-sse`), or `expo/fetch` streaming with a small parser: split on `\n\n`, read the `event: ` / `data: ` / `retry: ` lines, and ignore lines starting with `:`.
 - **Status handling:**
   - 401: refresh the token, then open a new connection. Headers are fixed per connection.
   - 404: sign out.
   - 5xx, or a response that isn't `text/event-stream`: back off.
+  - **`reauth`:** `expired` or `revoked`: refresh the token and reconnect; if the refresh returns 401, sign out. `gone`: sign out.
+  - **Stream closed after a "reconnect later" frame** (no `connected`, or a close with no `reauth`): reconnect after the `retry` value (15 s), then continue the usual backoff.
 - **Watchdogs:**
-  - abort if `connected` hasn't arrived within about 10 s (this catches the Redis hang);
+  - abort if `connected` hasn't arrived within about 10 s;
   - reconnect if no bytes arrive for about 40 s.
-- **Backoff:** exponential with jitter, about 1 s up to 30 s.
+- **Backoff:** exponential with jitter, about 1 s up to 30 s, never below the last `retry:` value received.
+- **Proactive reconnect:** after each token refresh, reconnect the stream with the new token, so it doesn't end with `reauth: expired`.
 - **When to open and close:**
   - Close the stream when the app is backgrounded and on logout.
   - Reopen it when the app becomes active or the network comes back.
 - **After every `connected`:** invalidate every query on screen, because missed events are not replayed.
-- **Coalescing:** batch invalidations for about 300-500 ms. Some routes publish in parallel with cache invalidation, and member events arrive twice (see below).
+- **Coalescing:** batch invalidations for about 300-500 ms. Member events and `GROUP_DELETED` arrive twice (user and group channel, see below).
 
 ### 3.2 Events
 
-**Payload shapes** (`realtime.ts:4-9,122-145`)
+**Payload shapes** (`realtime.ts`, `publishUserEvent` / `publishGroupEvent`)
 - On a group channel: `{ "type", "groupId", "timestamp" }`.
-- On a user channel: `{ "type", "userId", "timestamp" }`. `userId` is the **recipient**, not the actor. The four membership event types also add `groupId`, as the table shows.
+- On a user channel: `{ "type", "userId", "timestamp" }`. `userId` is the **recipient**, not the actor. The four membership event types and `GROUP_DELETED` also add `groupId`, as the table shows.
 - Payloads carry no entity ids or amounts: refetch.
 - **Your own mutations echo back to you.**
+- Since Phase 4, publishing is bounded (500 ms) and fail-open: a Redis outage drops the event but never fails the write (§1.8). Every write clears the server caches **before** it publishes.
 
-| `type` | Channel / payload | Fired by | Server cache cleared | Mobile should invalidate |
-|---|---|---|---|---|
-| `EXPENSE_ADDED` | `group:<gid>` `{type, groupId}` | `POST /api/expenses` with a group | `invalidateGroupCaches`, awaited before the publish | `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]`, `["personal"]` |
-| `EXPENSE_ADDED` | `group:<gid>` | `POST /api/groups/:id/expenses` | **none** | same as above |
-| `EXPENSE_ADDED` | `user:<uid>` `{type, userId}`, sent to you and each split user (**not** a payer who is neither) | `POST /api/expenses`, individual | `invalidateUserCaches`, in parallel | `["group","solo-transactions"]`, `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]` |
-| `EXPENSE_UPDATED` | `group:<gid>` | `PUT /api/expenses/:id`, group (stored as Activity `EXPENSE_EDITED`) | group caches, before the publish | like group `EXPENSE_ADDED` |
-| `EXPENSE_UPDATED` | `user:<uid>`, sent to the old and new payer and split users | `PUT /api/expenses/:id`, individual | user caches, in parallel | like individual `EXPENSE_ADDED` |
-| `EXPENSE_DELETED` | `group:<gid>` | `DELETE /api/expenses/:id`, group | group caches, before the publish | like group `EXPENSE_ADDED` |
-| `EXPENSE_DELETED` | `user:<uid>`, sent to the stored payer and split users | `DELETE /api/expenses/:id`, individual | user caches, in parallel | like individual `EXPENSE_ADDED` |
-| `SETTLEMENT_ADDED` | `group:<gid>` | `POST /api/settlements` with a group | group caches, before the publish | `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]`, the member balances |
-| `SETTLEMENT_ADDED` | `group:<gid>` | `POST /api/groups/:id/settlements` | **none** | same as above |
-| `SETTLEMENT_ADDED` | `user:<uid>`, sent to the payer and the receiver | `POST /api/settlements`, individual | user caches, in parallel | `["group","solo-transactions"]`, `["groups"]`, `["analytics"]`, `["activities"]` |
-| `GROUP_UPDATED` | `group:<gid>`. Fires even when nothing changed. | `PUT /api/groups/:id` | group caches, in parallel | `["group",gid]`, `["groups"]`, `["activities"]`, `["analytics"]` |
-| `MEMBER_ADDED` | `user:<added>` `{type, userId, groupId}`; plus `group:<gid>` | `POST .../members` | group caches, before the publish | `["groups"]`, `["group",gid]`, `["friends"]`, `["activities"]`. The stream subscribes to the new group itself. |
-| `MEMBER_ADDED` | `group:<gid>` only | `POST .../members/placeholder` | group caches, before the publish | `["group",gid]`, `["groups"]`, `["activities"]` |
-| `MEMBER_ROLE_UPDATED` | `user:<target>` `{type, userId, groupId}`; plus `group:<gid>`. Not sent when the role is unchanged. | `PATCH .../members/:memberId` | group caches, before the publish | `["group",gid]`, `["activities"]` |
-| `MEMBER_REMOVED` | `user:<target>` with groupId; plus `group:<gid>` | `DELETE .../members/:memberId` | group caches, before the publish, plus all of the departed user's keys, detail key included | Others: `["group",gid]`, `["groups"]`, `["friends"]`, `["activities"]`. **If `userId` is you:** drop `["group",gid]`, leave that screen, invalidate `["groups"]`, `["analytics"]`, `["personal"]`. The stream unsubscribes from the group itself. |
-| `MEMBER_LEFT` | `user:<self>` with groupId; plus `group:<gid>` | `POST .../leave` | same as `MEMBER_REMOVED` | same as `MEMBER_REMOVED` |
-| `PROFILE_UPDATED` | `user:<self>` `{type, userId}` | `PUT /api/me` when the name or UPI ID changed | the caches that show you to others, before the publish | `["me"]`, and as any user-channel event |
-| `MEMBER_UPDATED` | `group:<gid>` for every group you are in (on a name change also groups where you have expenses or settlements); on a name change also `user:<id>` `{type, userId}` for each real individual-payment counterpart | `PUT /api/me` when the name or UPI ID changed | as above | group: `["group",gid]`, `["groups"]`, `["activities"]`; user: `["group","solo-transactions"]`, `["friends"]`, `["activities"]` |
+| `type` | Channel / payload | Fired by | Mobile should invalidate |
+|---|---|---|---|
+| `EXPENSE_ADDED` | `group:<gid>` `{type, groupId}` | `POST /api/expenses` with a group, `POST /api/groups/:id/expenses` (since Phase 4), and group saves from the Telegram/WhatsApp bots (since Phase 4) | `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]`, `["personal"]` |
+| `EXPENSE_ADDED` | `user:<uid>` `{type, userId}`, sent to you, the payer and each split user (Phase 4, Q11: the payer is included even when neither you nor in `splits`) | `POST /api/expenses`, individual | `["group","solo-transactions"]`, `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]` |
+| `EXPENSE_UPDATED` | `group:<gid>` | `PUT /api/expenses/:id`, group (stored as Activity `EXPENSE_EDITED`) | like group `EXPENSE_ADDED` |
+| `EXPENSE_UPDATED` | `user:<uid>`, sent to you and the old and new payer and split users | `PUT /api/expenses/:id`, individual | like individual `EXPENSE_ADDED` |
+| `EXPENSE_DELETED` | `group:<gid>` | `DELETE /api/expenses/:id`, group | like group `EXPENSE_ADDED` |
+| `EXPENSE_DELETED` | `user:<uid>`, sent to you, the stored payer and split users | `DELETE /api/expenses/:id`, individual | like individual `EXPENSE_ADDED` |
+| `SETTLEMENT_ADDED` | `group:<gid>` | `POST /api/settlements` with a group, `POST /api/groups/:id/settlements` (since Phase 4) | `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]`, the member balances |
+| `SETTLEMENT_ADDED` | `user:<uid>`, sent to the payer and the receiver | `POST /api/settlements`, individual | `["group","solo-transactions"]`, `["groups"]`, `["analytics"]`, `["activities"]` |
+| `GROUP_UPDATED` | `group:<gid>`. Since Phase 4 only when something changed. | `PUT /api/groups/:id` | `["group",gid]`, `["groups"]`, `["activities"]`, `["analytics"]` |
+| `GROUP_DELETED` (Phase 4) | `group:<gid>` `{type, groupId}`; plus `user:<member>` `{type, userId, groupId}` for each real member at delete time | `DELETE /api/groups/:id` | Remove `["group",gid]` (don't refetch it: it now answers 403), leave that screen, invalidate `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]`, `["personal"]`. The stream unsubscribes from the group itself. |
+| `MEMBER_ADDED` | `user:<added>` `{type, userId, groupId}`; plus `group:<gid>` | `POST .../members` | `["groups"]`, `["group",gid]`, `["friends"]`, `["activities"]`. The stream subscribes to the new group itself. |
+| `MEMBER_ADDED` | `group:<gid>` only | `POST .../members/placeholder` | `["group",gid]`, `["groups"]`, `["activities"]` |
+| `MEMBER_ROLE_UPDATED` | `user:<target>` `{type, userId, groupId}`; plus `group:<gid>`. Not sent when the role is unchanged. | `PATCH .../members/:memberId` | `["group",gid]`, `["activities"]` |
+| `MEMBER_REMOVED` | `user:<target>` with groupId; plus `group:<gid>` | `DELETE .../members/:memberId` | Others: `["group",gid]`, `["groups"]`, `["friends"]`, `["activities"]`. **If `userId` is you:** drop `["group",gid]`, leave that screen, invalidate `["groups"]`, `["analytics"]`, `["personal"]`. The stream unsubscribes from the group itself. |
+| `MEMBER_LEFT` | `user:<self>` with groupId; plus `group:<gid>` | `POST .../leave` | same as `MEMBER_REMOVED` |
+| `PROFILE_UPDATED` | `user:<self>` `{type, userId}` | `PUT /api/me` when the name or UPI ID changed | `["me"]`, and as any user-channel event |
+| `MEMBER_UPDATED` | `group:<gid>` for every group you are in (on a name change also groups where you have expenses or settlements); on a name change also `user:<id>` `{type, userId}` for each real individual-payment counterpart | `PUT /api/me` when the name or UPI ID changed | group: `["group",gid]`, `["groups"]`, `["activities"]`; user: `["group","solo-transactions"]`, `["friends"]`, `["activities"]` |
+
+**Server caches cleared before each event:** group events clear `invalidateGroupCaches` (for leave and remove also the departed user's keys, detail key included; for group delete every member and ledger participant; for a group settlement also the payer's and receiver's own keys). Individual-payment events clear `invalidateUserCaches` for every recipient. `PROFILE_UPDATED` / `MEMBER_UPDATED` clear the caches that show you to others.
 
 **Mutations that publish nothing:**
 - `POST /api/groups` (create)
-- `DELETE /api/groups/:id`
-- every personal-transaction route
+- every personal-transaction route, and personal saves from the bots (they clear caches only)
 - `POST /api/solo/guests`
-- the Telegram and WhatsApp bots. They clear caches but publish nothing.
+- a `PUT /api/groups/:id` that changes nothing
 - auth routes
 
 Because of these, refetch on app focus.
 
 **Mobile mapping compared with the web**
 - **How the web reacts** (`src/hooks/useRealtimeInvalidation.ts`):
-  - It ignores `type`.
-  - When the payload has `groupId`, it invalidates `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]` and `["friends"]`.
-  - Otherwise (a `userId`-only event) it invalidates `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]` and `["group","solo-transactions"]`.
+  - `GROUP_DELETED`: invalidates `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]`; navigates to the groups list if that group is open, otherwise removes its cached detail.
+  - Any other payload with `groupId`: invalidates `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]` and `["friends"]`.
+  - Otherwise (a `userId`-only event): invalidates `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]` and `["group","solo-transactions"]`.
+  - On every `connected`: invalidates every `["group"]` query, `["groups"]`, `["analytics"]`, `["activities"]` and `["friends"]`.
+  - It has no `reauth` handler: the browser's EventSource reconnects on its own after the close, honouring `retry:`.
 - **What the web misses**, which mobile should add:
   - `["personal"]` on expense events (summaries include group shares);
   - `["me"]` on `PROFILE_UPDATED`;
-  - an SSE reconnect after creating a group.
+  - an SSE reconnect after creating a group (or wait for the next re-validation tick, about 60 s).
 
 ### 3.3 Server cache keys (`src/lib/cache-invalidation.ts`)
 
 | Key | Written by | TTL | Cleared by |
 |---|---|---|---|
 | `groups:<uid>:active` / `:archived` | `GET /api/groups` | 120 s | user, group |
-| `group:<gid>:<uid>` | `GET /api/groups/:gid` | 120 s | group (current members, plus the departed ids passed by leave, remove and delete) |
+| `group:<gid>:<uid>` | `GET /api/groups/:gid` | 120 s | group (current members, plus the departed ids passed by leave, remove, delete and group settlements) |
 | `group:solo-transactions:<uid>` | `GET /api/groups/solo-transactions` | 300 s | user, group |
 | `analytics:overview:<uid>` | overview | 180 s | user, group, personal |
 | `analytics:groups:<uid>` | group analytics | 180 s | user, group |
 | `activities:<uid>` | activities | 60 s | user, group |
 | `friends:<uid>` | friends | 300 s | user, group |
-| `personal:summary:<uid>:<y>:<m>:<g>` | summary | 120 s | user, group, personal (pattern) |
-| `personal:insights:<uid>:<y>:<m>` | insights | 3 h | personal only |
+| `personal:summary:<uid>:<gen>:<y>:<m>:<g1\|g0>` | summary | 120 s | retired by a generation bump: user, group, personal |
+| `personal:insights:<uid>:<gen>:<y>:<m>` | insights | 3 h | retired by a generation bump: user, group, personal |
 
 What each helper clears:
-- **user** = `invalidateUserCaches`.
+- **user** = `invalidateUserCaches`: the user's keys above, plus a bump of `personal:gen:<uid>`.
 - **group** = `invalidateGroupCaches(groupId, departedUserIds = [])`: for each current member **and each departed id passed in**, that user's `group:<gid>:<uid>` key plus everything `invalidateUserCaches` clears.
-- **personal** = `invalidatePersonalCaches`.
-- All of them swallow errors. Pattern deletes use Redis `KEYS`.
+- **personal** = `invalidatePersonalCaches(uid)`: bumps `personal:gen:<uid>` and deletes `analytics:overview:<uid>`.
+- **Generation counter (Phase 4):** summary and insights keys embed the current `personal:gen:<uid>`, so a bump retires every one of them without a pattern delete. Nothing uses Redis `KEYS` any more. If the counter can't be read, those routes skip the cache.
+- All of them are bounded and fail open (§1.8).
 
-Other Redis keys. These are **not caches**, no helper clears them, and no broad `KEYS`/`DEL` pattern may touch them:
+Other Redis keys. These are **not caches**, no helper clears them, and no broad `DEL` may touch them:
 
 | Key | Purpose | TTL |
 |---|---|---|
+| `personal:gen:<uid>` | Personal cache generation counter (`INCR`) | 30 days, renewed on each bump |
+| `idem:v1:<uid>:<METHOD>:<path>:<sha256(key)>` | Idempotency record: pending `{state, fp, owner}`, then done `{state, fp, status, body}` (§1.10) | 120 s pending, 24 h done |
 | `google-nonce-used:<nonce>` | Marks a Google sign-in nonce as used (`SET NX`) | until the nonce's expiry + 1 s |
-| `ratelimit:<bucket>` | Rate-limit counters (`mobile-google:<ip>`, `mobile-google-nonce:<ip>`, `add-member:<uid>`, `users-find:<uid>`, `ai-parse:<uid>`, `ai-parse-day:<uid>`, `ai-insights:<uid>`, ...) | the window |
+| `ratelimit:<bucket>` | Rate-limit counters: `mobile-google:<ip>`, `mobile-google-nonce:<ip>`, `add-member:<uid>`, `users-find:<uid>`, `ai-parse:<uid>` and `ai-parse-day:<uid>` (shared by both parse routes and the bots), `ai-insights:<uid>`, `bot:tg:<chatId>`, `bot:wa:<sha256(phone)>` | the window |
+| `bot:tg:update:<update_id>`, `bot:wa:msg:<sha256(message id)>` | Bot webhook redelivery guard (`SET NX`) | 24 h |
 | `tg:link:<token>` | `{ chatId, firstName, username }` for a pending Telegram link (legacy `{ chatId }` still accepted) | 900 s |
 | `wa:link:<token>` | `{ phone, name }` for a pending WhatsApp link (legacy `{ phone }` still accepted) | 900 s |
+| `tg:*`, `wa:*` (e.g. `tg:pending:`, `wa:gsel:`) | Bot conversation drafts and prompts | 2 to 5 minutes |
 
 ---
 
@@ -1157,7 +1298,7 @@ On mobile:
 | Create group | `["groups"]`; then reconnect SSE |
 | Update group | `["group",gid]`, `["groups"]`, `["activities"]` |
 | Archive group | `["group",gid]`, `["groups"]` (both archived states) |
-| Delete group, leave group | Remove `["group",gid]`; invalidate `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]`, `["personal"]`. The server clears your caches on both; also remove the group locally. After a delete, reconnect SSE (leave unsubscribes the stream itself). |
+| Delete group, leave group | Remove `["group",gid]`; invalidate `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]`, `["personal"]`. The server clears your caches on both; also remove the group locally. The stream unsubscribes itself on both (`GROUP_DELETED` / `MEMBER_LEFT`). On 409 `GROUP_UNSETTLED` or 400 `MEMBER_UNSETTLED`, refetch `["group",gid]` and show the open balances instead. |
 | Add members or guests | `["group",gid]`, `["groups"]`, `["friends"]`, `["activities"]` |
 | Change role | `["group",gid]`, `["activities"]` |
 | Remove member | `["group",gid]`, `["groups"]`, `["friends"]`, `["activities"]` |
@@ -1204,11 +1345,11 @@ The web route is in brackets after each screen.
 - **Groups segment:**
   - Actions: "Add Individual" opens the individual-payment sheet; "Create Group".
   - A "Show Archived" toggle.
-  - Group cards: name, "Total spent", a balance badge (`|x| ≤ 0.01` shows Settled), up to 4 initials avatars plus "+N".
+  - Group cards: name, "Total spent", a balance badge (`|x| < 0.005` shows Settled since Phase 4), up to 4 initials avatars plus "+N".
   - A collapsible "Spending Overview" that loads `["analytics","groups"]` and draws category bars.
 - **Activity segment:** each row shows `message`, `group?.name ?? "Individual Payment"`, the date, and `metadata.amount`.
 - **People segment:**
-  - Built on the client: every group's `debts` summed per person; anyone with `|amount| ≤ 0.01` is dropped.
+  - Built on the client: every group's `debts` summed per person; anyone with `|amount| < 0.005` is dropped.
   - Each person gets chips:
     - "Individual · settle": opens "Record Payment", which sends `POST /api/settlements` with `groupId: null`. The payer is them when amount > 0, otherwise you.
     - "{group} · go": opens that group.
@@ -1219,8 +1360,10 @@ The web route is in brackets after each screen.
 
 **Group detail** [`/groups/[groupId]`]
 - **Header** in the primary colour: back, name, 3 initials, "N members". For real groups only: "+ add member" and settings.
-- **Balances strip:** one chip per debt with `|amount| > 0.01`. Emerald means they owe you, rose means you owe them. Each chip has **Settle**.
-- **"Who Owes Whom"** (collapsed): the `groupDebts` entries that don't involve you.
+- **Balances strip:** one chip per debt the server sends (the web filters `|amount| < 0.005`, which drops nothing). Emerald means they owe you, rose means you owe them. Each chip has **Settle**.
+  - A row with `isFormerMember` gets a "(left)" marker on the side that is no longer in `members`. Its Settle opens "Record Payment" prefilled with the shown amount and the note "{name} has left the group. You can record up to {amount}." (§2.2E caps it).
+- **"Who Owes Whom"** (collapsed): the `groupDebts` entries that don't involve you, with the same "(left)" marker.
+- **Net / "Settled"** (web): "Settled" only when no row is left; rows that cancel to ₹0 show "balances still open".
 - **"Insights"** (collapsed), all computed on the client:
   - Group Total
   - My Share (sum of your splits, and its %)
@@ -1230,31 +1373,32 @@ The web route is in brackets after each screen.
 - **Feed:** expenses and settlements merged and sorted newest first by `transactionDate || createdAt`.
   - A settlement is a centred pill.
   - An expense card has a category icon tinted emerald (you paid), orange (you owe) or slate (not involved). It shows "You paid" or "Paid by X", the total, and on the right "+₹lent", "Settled" or "−₹share". Tapping it expands the split chips.
-  - Edit and delete are shown to everyone in real groups; the server enforces permissions. In Individual Payments the web shows Edit only on payments you paid (the server returns 403 to anyone else).
+  - Edit and delete are shown to everyone in real groups; the server enforces permissions (409 `EXPENSE_HAS_FORMER_MEMBER` for an expense involving someone who left). In Individual Payments the web shows Edit **and Delete** only when `youActAsPayer` is true (the server returns 403 to anyone else since Phase 4).
 - **Chat bar** (real groups only): "+" opens the add-expense sheet; a mic; a text input that calls `POST .../parse` and pre-fills the sheet.
 - **Add/edit expense sheet:**
-  - Amount, description, date (local `YYYY-MM-DD`), category chips.
+  - Amount, description (max 200), date (local `YYYY-MM-DD`, 2000-01-01 … today + 365 days), category chips.
   - "Who paid?" chips. Omit `paidById` when it is you.
   - **Equal** split: member chips. **Custom** split: a ₹ input per person; the total must be within 0.1 of the amount.
   - When editing, treat saved splits as equal if every split is within 0.1 of `amount/n`.
-  - The web sends unrounded `amount/n`. **Mobile should send 2-dp splits that add up exactly.**
-  - Update optimistically, then refetch.
+  - The web sends unrounded `amount/n` and lets the server reconcile (§1.9). **Mobile should send 2-dp splits that add up exactly, leftover paise on the payer.**
+  - Create sends an `Idempotency-Key` (one per submission, reused on a retry). The web keeps the key across failed attempts and drops it after success or a 422 `IDEMPOTENCY_KEY_REUSED`.
+  - Update optimistically, then refetch. Show the server's `message` on failure; on 404 or 409 reload the group.
 - **Settle:**
   - If they owe you: "Record Payment", pre-filled.
   - If you owe them: the UPI sheet. A guest, or a member whose `upiId` is null, gets a manual sheet instead (plus the toast "This user hasn't set up their UPI ID yet." for a non-guest). Since Phase 3 the server sends another member's UPI ID only while you owe them (§2.2C), so null can also mean "not visible to you".
   - Manual settle sends `POST /api/settlements`, with `groupId: null` in the solo group.
 - **Add Member sheet:**
   - Friends (`["friends"]`) minus current members, multi-select, plus a typed email. Sends `POST .../members {emails}`.
-  - Admins also get "Add Guests (no account)": queue names (max 60 characters), then `POST .../placeholder {names}`.
+  - Admins also get "Add Guests (no account)": queue names (max 100 characters), then `POST .../placeholder {names}`.
 - **Settings sheet:**
   - Name and a "Simplify Payments" toggle (`PUT`).
   - A member list with You / Guest / role badges.
     - Admins can promote a member who is not an admin and **not a guest**.
     - Admins can remove others, after a confirmation that says balances must be settled.
-  - Archive, "Delete Entire Group" and Leave are shown to everyone; the server rejects non-admins for the first two.
+  - Archive, "Delete Entire Group" and Leave are shown to everyone; the server rejects non-admins for the first two. A delete refused with `GROUP_UNSETTLED` (which also closes the sheet), or a leave/removal refused with `MEMBER_UNSETTLED`, refetches the group and opens "Who Owes Whom" on the blocking rows.
 - **Manage Guest sheet** (admin taps remove on a guest):
-  - Loads that guest's balances.
-  - "Mark settled" records the settlement. Use `POST /api/settlements` with `groupId`, not the old route.
+  - Loads that guest's balances (member-balances endpoint).
+  - "Mark settled" records the settlement, also on rows with someone who left (capped at the shown amount). Use `POST /api/settlements` with `groupId`, not the old route.
   - "Remove Guest" is enabled only once the guest's balances are empty.
 
 **Individual Payments**
@@ -1262,7 +1406,7 @@ The web route is in brackets after each screen.
 
 **Individual payment sheet** (SoloExpenseModal)
 - Pick a friend chip or a solo-guest chip (amber), add a guest (`POST /api/solo/guests`), or type an email (`/api/users/find`; on 404 show "User not found by that email"; map its 400s and 429 too).
-- Save with `POST /api/expenses` and `groupId: null`.
+- Save with `POST /api/expenses` and `groupId: null`, with an `Idempotency-Key`. Guest names are at most 100 characters.
 - If the category is still OTHER when the description loses focus, infer it.
 
 **Personal** [`/dashboard/personal`]
@@ -1278,7 +1422,7 @@ The web route is in brackets after each screen.
   - An empty state.
   - The recent list, with "View all".
 - **Rows from groups:** show a badge and "View in group"; no edit or delete.
-- **Delete:** a confirmation, then DELETE with `?transactionDate=`.
+- **Delete:** a confirmation, then DELETE (the web still adds `?transactionDate=`, which the server now ignores).
 - **Floating menu:** voice note, paste message, add transaction.
 
 **Transactions** [`/dashboard/personal/transactions`]
@@ -1291,8 +1435,8 @@ The web route is in brackets after each screen.
 
 **Paste / share / voice**
 - Text, from a paste, the share sheet or speech (`en-IN`, on device), goes to `POST /api/personal/parse`.
-- Then an editable preview: amber marks uncertain rows (category OTHER or amount 0).
-- Then `POST /batch`.
+- Then an editable preview: amber marks uncertain rows (category OTHER or amount 0). Rows with a date outside 2000-01-01 … today + 365 days get a red ring and block the save; mobile should also flag `dateReplaced` rows.
+- Then `POST /batch` (at most 100 items, all or nothing, with an `Idempotency-Key`).
 - Typed input is capped at 3000 characters (the server rejects longer text); clip shared text to fit.
 - **Native share:** handle Android `ACTION_SEND text/plain` and an iOS share extension, and keep the shared text through sign-in.
 - **Group voice:** the final transcript is sent straight to `.../parse`.
@@ -1389,7 +1533,7 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 - **Amber:** guests, uncertain AI rows, UPI hints.
 - **Slate:** neutral or settled.
 - **`primary`** (follows the accent): buttons, active tabs, the floating button, headers, the active nav tab, category icons, spending bars.
-- **Web bug:** "You are owed" uses `text-primary` (`dashboard/groups/page.tsx:164`), so it turns red in the rose and sunset themes. Use emerald.
+- **Web bug:** "You are owed" uses `text-primary` (`dashboard/groups/page.tsx:186`), so it turns red in the rose and sunset themes. Use emerald.
 
 **Type and shape**
 - Radius base 12 px; cards about 32 px; sheets about 40 px at the top.
@@ -1401,8 +1545,8 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 
 ### Corrections between the source reports (verified against the code)
 
-1. **Error key.** Since Phase 3 every app route uses `{message}`, the group-parse fallback 400 included; only the bot webhooks use `{error}`.
-2. **Realtime publish has no try/catch** (`realtime.ts`); only the cache helpers swallow errors. A Redis error after commit gives 500, as described in section 1.8.
+1. **Error key.** Since Phase 3 every app route uses `{message}`, the group-parse fallback 400 included; only the bot webhooks use `{error}`. Since Phase 4 some errors add `code` (§1.4).
+2. **Realtime publish is fail-open since Phase 4** (`realtime.ts`): bounded at 500 ms and never throws, so a Redis error after a commit no longer gives 500 (section 1.8).
 3. **Parse sends no emails or userIds to Gemini** (Phase 3): only display names and opaque per-request handles. It returns member userIds only to members of the group.
 4. **Guest promotion and admin-only buttons.** "Archive/delete for everyone" describes the **web UI**; the server rejects archive and delete from non-admins. Promoting a guest is rejected server-side since Phase 3 (400 `Guests can't be made admins`).
 
@@ -1415,27 +1559,30 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 
 ### Requests
 
-8. Send numbers, not strings.
-9. Send `transactionDate` as local `YYYY-MM-DD`.
+8. Send numbers. Plain decimal strings are accepted since Phase 4, but nothing else is.
+9. Send `transactionDate` as local `YYYY-MM-DD`, between 2000-01-01 and today + 365 days.
 10. Always send `month` and `year`.
-11. **Always send `category`** on expense PUT and personal PUT, or it is re-inferred.
+11. An omitted `category` is **kept** on expense PUT and personal PUT since Phase 4. Sending it is still clearer.
 12. Personal PUT is a full replace, so send `amount`, `description`, `category` and `type`.
-13. Send `?transactionDate=` on personal DELETE, or caches stay stale for up to 3 h.
-14. Use `POST /api/expenses` and `POST /api/settlements` (with `groupId`). **Avoid** the `/api/groups/:id/expenses` and `/settlements` POSTs: they skip cache invalidation, and the expense route drops the date.
-15. Validate on the client everything the server misses:
-    - no negative, NaN or duplicate splits in groups;
-    - splits add up to the amount;
-    - names non-blank, with sensible length limits;
-    - no adding yourself by email (the server also rejects it);
-    - don't offer guests the ADMIN role (the server rejects it);
+13. Personal DELETE always clears the caches since Phase 4; `?transactionDate=` is optional and ignored.
+14. Use `POST /api/expenses` and `POST /api/settlements` (with `groupId`). The legacy `/api/groups/:id/expenses` and `/settlements` POSTs behave the same since Phase 4, but there is no reason to use them.
+15. The server now validates splits, names, dates and amounts (§1.9). Mirror the limits on the client so users rarely see a 400:
+    - amounts > 0 and at most ₹10 crore, 2 dp;
+    - splits: no duplicates, no negatives, adding up exactly to the amount;
+    - descriptions at most 200 characters, group and guest names at most 100 (in code points);
+    - dates 2000-01-01 … today + 365 days;
+    - personal batch at most 100 items;
+    - no adding yourself by email; don't offer guests the ADMIN role;
     - cap AI input at 1000 characters (group chat) and 3000 (personal parse).
-16. Don't auto-retry POSTs. After a timeout or 5xx, refetch before retrying. Batch create validates every item first but is still not atomic against a DB failure.
+16. **Send an `Idempotency-Key` on every create POST** (§1.10): one per submission, reused with the same body on every retry. Only then auto-retry a POST after a timeout, network error, 5xx or 503. PUT and DELETE have no key: refetch before retrying. Batch create is all or nothing.
     - Add the Phase 3 messages to the i18n map: `Invalid request body`, `Guests can't be made admins`, `You can add at most 25 people at once`, `Too many add requests. Please try again later.`, `This person hasn't signed up yet`, `Some of these people haven't signed up yet`, `This person is already in this group`, `Some of these people are already in this group`, `Only the payer can edit this payment`, `Enter a valid email address`, `You can't add yourself`, `Too many lookups, try again shortly`, `Name is too long`, `Transaction date is invalid`, `Invalid month or year`, `Sign-in expired, please try again`, and the parse 429 `code`s.
+    - Add the Phase 4 messages: every `code` in §1.4, `Only the payer can delete this payment`, `Group not found`, `The server is busy, please try again`, `Invalid Idempotency-Key`, `One person in this payment must be a current member of this group`, `An individual payment needs someone other than the payer`, `Transaction date must be between 2000-01-01 and one year from today`, `Transaction type is invalid`, `Category is invalid`, and the §1.9 patterns (`<Field> is required`, `<Field> must be a valid number`, `<Field> must be greater than 0`, `<Field> is too large`, `<Field> must be text`, `<Field> must be <max> characters or fewer`, the split messages, `Transactions must be a list` / `must not be empty` / `can have at most 100 items`).
+    - Removed in Phase 4: `Missing required fields`, `expenses array required`, `A name is required`, `Each name must be 60 characters or fewer`, `Name must be 60 characters or fewer`, `Split amounts must be valid, non-negative numbers`, `A participant can only appear once per payment`.
 
 ### Money
 
-17. Round to 2 decimals for display, and treat `|x| <= 0.01` as settled.
-18. Some balances come back rounded and some raw (section 2.2).
+17. Round to 2 decimals for display. A balance is settled only when it rounds to 0 paise (`|x| < 0.005`); show every row the server sends, ₹0.01 included.
+18. Group balances come back in whole paise; only the `solo-transactions` detail `debts` are raw sums (§1.6).
 19. `savingsRate` is a fraction.
 20. `analytics.groups.netBalance` ignores settlements: don't label it a balance.
 21. Overview personal totals leave out group shares, the summary includes them by default, and insights always include them.
@@ -1443,41 +1590,39 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 ### Groups
 
 22. `:memberId` is a userId.
-23. **A group that doesn't exist, or was deleted, returns 403.**
+23. **For a missing or deleted group, `GET /api/groups/:id` (and group parse, the group lists, member balances) return 403, while PUT/DELETE of the group, expense and settlement create, add member and add guest return 404 `Group not found`.** Treat both as "group gone or not yours".
 24. `members` in the list is an array of initials strings, not objects.
 25. List and member order is undefined; sort on the client.
 26. Group detail returns every expense with no pagination. Render with a virtualised list.
-27. **Simplified-debts trap.**
-    - Leave and remove use **pairwise** balances, but the UI shows simplified transfers when `simplifyDebts` is on.
-    - Example: A pays 10 for B, B pays 10 for C, then C settles 10 with A. The simplified view shows zero, yet B is blocked from leaving.
-    - Use the member-balances endpoint to explain the block.
+27. **The simplified-debts trap is fixed (Phase 4, Q7):** with `simplifyDebts` on, leave and remove check the net balance, matching what the UI shows. With it off, every pairwise balance must be settled. The member-balances endpoint follows the group's mode, so use it to explain a `MEMBER_UNSETTLED` refusal.
 28. A member who left or was removed gets 403 from group detail at once (membership is checked before the cache since Phase 3). The user-channel event is still the fastest signal.
-29. Group delete has no balance guard and no event, and is irreversible on live data. Ask for a strong confirmation.
+29. Group delete is refused with 409 `GROUP_UNSETTLED` until every balance is settled, and publishes `GROUP_DELETED`. Once it goes through it is irreversible on live data: still ask for confirmation.
+30. Rows with `isFormerMember: true` belong to someone who left. Show their name with a "left" marker; you can record a payment to or from them up to the amount shown (§2.2E), but you can't edit or delete an expense that involves them (409 `EXPENSE_HAS_FORMER_MEMBER`), and simplify can't be turned off while they have a balance (409 `FORMER_MEMBER_BALANCES`).
 
 ### Guests and individual payments
 
-30. Never show `@splitkaro.local` emails.
-31. Guests have no UPI ID, so settling with a guest is always manual. Another member's `upiId` is null unless you currently owe them and they have acted in the group; treat null as "pay manually".
-32. Individual payments may include only your own solo guests, and you must stay a participant on every create and edit.
-33. The "Individual Payments" entry disappears from the group list once everything is settled; keep a route to `/api/groups/solo-transactions`.
-34. Settlement shapes differ: group settlements have `payer`/`receiver` `{id, name, isPlaceholder}`, the individual POST returns `{id, name}`. Neither has an email.
-    - In Individual Payments, a payment you didn't pay shows only your own split; offer editing only on payments you paid.
+31. Never show `@splitkaro.local` emails.
+32. Guests have no UPI ID, so settling with a guest is always manual. Another member's `upiId` is null unless you currently owe them and they have acted in the group; treat null as "pay manually".
+33. Individual payments may include only your own solo guests, you must stay a participant on every create and edit, and someone other than the payer must be in it.
+34. The "Individual Payments" entry disappears from the group list once everything is settled; keep a route to `/api/groups/solo-transactions`.
+35. Settlement shapes differ: group settlements have `payer`/`receiver` `{id, name, isPlaceholder}`, the individual POST returns `{id, name}`. Neither has an email.
+    - In Individual Payments, a payment you didn't pay shows only your own split; offer **edit and delete** only when `youActAsPayer` is true (others get 403 since Phase 4).
 
 ### Realtime and cache
 
-35. Listen for the named events (`update`, `connected`, `ping`), not `message`.
-36. After every reconnect, refetch everything on screen.
-37. Reconnect after creating a group (no event is published). Since Phase 3 the stream subscribes and unsubscribes by itself on `MEMBER_ADDED`, `MEMBER_LEFT` and `MEMBER_REMOVED` on your user channel.
-38. Individual-payment events have no `groupId`; map them to `["group","solo-transactions"]` yourself.
-39. Personal data and bot-created transactions emit no events. Refetch on app focus.
+36. Listen for the named events (`update`, `connected`, `ping`, `reauth`), not `message`. Handle the "reconnect later" frame (a `retry:` line and a comment, then close) by waiting before reconnecting.
+37. After every reconnect, refetch everything on screen.
+38. Reconnect after creating a group (no event is published), or wait for the next re-validation tick (about 60 s). The stream subscribes and unsubscribes by itself on `MEMBER_ADDED`, `MEMBER_LEFT`, `MEMBER_REMOVED` and `GROUP_DELETED` on your user channel.
+39. Individual-payment events have no `groupId`; map them to `["group","solo-transactions"]` yourself.
+40. Personal data and bot-created personal transactions emit no events. Refetch on app focus. (Bot-created group expenses publish `EXPENSE_ADDED` since Phase 4.)
 
 ### Platform
 
-40. The access token is opaque: use `accessTokenExpiresAt`.
-41. Keep UI preferences on the device (AsyncStorage): language, theme, accent, the include-group toggle, and the pending payment. Store tokens in `expo-secure-store`.
-42. UPI IDs are PII: don't log them, and mask them in lists.
-43. Replace the web's `alert()` calls with in-app UI.
-44. The web shows "SplitSmart AI" on `/login` and `/about`. Use "SplitKaro AI" everywhere.
+41. The access token is opaque: use `accessTokenExpiresAt`.
+42. Keep UI preferences on the device (AsyncStorage): language, theme, accent, the include-group toggle, and the pending payment. Store tokens in `expo-secure-store`.
+43. UPI IDs are PII: don't log them, and mask them in lists.
+44. Replace the web's `alert()` calls with in-app UI.
+45. The web shows "SplitSmart AI" on `/login` and `/about`. Use "SplitKaro AI" everywhere.
 
 ---
 
@@ -1493,35 +1638,35 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q4. Resolved in Phase 3:** group detail checks membership before the cache; leave and remove clear the departed member's keys (detail key included) before publishing, and group delete clears every member's keys after the commit. Original question: Membership exits and the cache. POST /leave clears no cache, and GET /api/groups/:groupId serves the cache before checking membership. Removal never clears the removed member's `group:<gid>:<uid>` key. A member who left or was removed can read full detail, including UPI IDs, for up to 120 s. Fix both before launch?
 
-**Q5.** POST /api/groups/:groupId/expenses and /settlements publish events but never invalidate caches. The web's guest settle-up uses the settlements route today. Fix server-side, or deprecate the routes and switch the web to POST /api/settlements? Mobile will avoid them either way.
+**Q5. Resolved in Phase 4 (decided: fixed in place):** both legacy routes now use the same service, validation, group lock, idempotency key, cache clear and event as `POST /api/expenses` / `POST /api/settlements`, and the expense route keeps `transactionDate`. Original question: POST /api/groups/:groupId/expenses and /settlements publish events but never invalidate caches. The web's guest settle-up uses the settlements route today. Fix server-side, or deprecate the routes and switch the web to POST /api/settlements? Mobile will avoid them either way.
 
-**Q6.** Realtime publish runs after the DB commit with no try/catch or timeout. A Redis error turns a saved write into a 500 (no longer a 400 since Phase 3), and a Redis outage hangs mutations, cached GETs and /api/events. Nothing is idempotent. Add bounded timeouts and fail-open publishing (like rate-limit.ts), and an idempotency key for POSTs?
+**Q6. Resolved in Phase 4:** every Redis call is bounded (500 ms per operation, 2 s to connect, no offline queue, 5 s fail-fast after a timeout); publishing, caches and rate limits fail open, so a saved write is never a 500 and nothing hangs; `/api/events` answers a retry frame; create POSTs accept an `Idempotency-Key` (24 h, fail-open). Original question: Realtime publish runs after the DB commit with no try/catch or timeout. A Redis error turns a saved write into a 500 (no longer a 400 since Phase 3), and a Redis outage hangs mutations, cached GETs and /api/events. Nothing is idempotent. Add bounded timeouts and fail-open publishing (like rate-limit.ts), and an idempotency key for POSTs?
 
-**Q7.** With simplifyDebts on, leave and remove-member still use pairwise balances, so a member can be blocked while the simplified view shows them settled. Should ensureUserCanExitGroup use net balances when simplifyDebts is true?
+**Q7. Resolved in Phase 4 (decided):** leave and remove check the net balance when simplifyDebts is on and every pairwise balance when off, over the full ledger including former members, with a 1-paisa threshold; the refusal keeps its 400 message and adds `code: "MEMBER_UNSETTLED"`. Original question: With simplifyDebts on, leave and remove-member still use pairwise balances, so a member can be blocked while the simplified view shows them settled. Should the exit check (`ensureUserCanExitGroup` then, `assertCanExitGroup` in `src/lib/group-ledger.ts` now) use net balances when simplifyDebts is true?
 
-**Q8.** Group delete has no unsettled-balance guard and publishes no event. It may also fail with an FK error when guests have splits or settlements: ExpenseSplit and Settlement user FKs are ON DELETE RESTRICT while guest users cascade from Group. Not verified at runtime. Should mobile hide delete until the queued guard ships, and should a group event be published?
+**Q8. Resolved in Phase 4 (decided):** delete is refused with 409 `GROUP_UNSETTLED` until every full-ledger balance is settled; it runs under an exclusive group lock, deletes expenses and settlements before the group and detaches guests still referenced elsewhere (no FK failure), and publishes `GROUP_DELETED` to the group and to every member. Non-members get 404. Original question: Group delete has no unsettled-balance guard and publishes no event. It may also fail with an FK error when guests have splits or settlements: ExpenseSplit and Settlement user FKs are ON DELETE RESTRICT while guest users cascade from Group. Not verified at runtime. Should mobile hide delete until the queued guard ships, and should a group event be published?
 
 **Q9. Resolved in Phase 3 (decided):** guests can't be made admins (400) and no longer count toward the admin or member guards; add-by-email stays open to any member but is blocked on archived groups (also under a row lock against a concurrent archive); archived groups keep accepting expenses and settlements by decision. Original question: Server-side permission gaps. Guests can be promoted to ADMIN. Adding by email is open to any member and ignores archived groups (guest adds are admin-only and archive-aware). Archived groups still accept expenses and settlements. Are these intended?
 
-**Q10.** Validation gaps the client must cover. Group splits allow NaN, negative and duplicate users. Since Phase 3 the individual-payment `amount` must be > 0 and a whitespace-only group rename is ignored, but `parseFloat` still stores `"100abc"` as 100. PUT re-infers category when it is omitted. Group names have no length cap. Fix server-side before launch, or rely on mobile-only guards?
+**Q10. Resolved in Phase 4:** one validation module (`src/lib/validation.ts`, §1.9) covers amounts (paise, ₹10 crore cap, strict strings), splits (duplicates, negatives, ±0.10, reconciliation), text (cleaning, 200/100-character caps), dates (strict formats, 2000-01-01 to one year ahead), personal `type` and boolean flags; PUT keeps an omitted category. Original question: Validation gaps the client must cover. Group splits allow NaN, negative and duplicate users. Since Phase 3 the individual-payment `amount` must be > 0 and a whitespace-only group rename is ignored, but `parseFloat` still stores `"100abc"` as 100. PUT re-infers category when it is omitted. Group names have no length cap. Fix server-side before launch, or rely on mobile-only guards?
 
-**Q11.** Individual-payment fan-out. POST misses the payer when the payer is neither the caller nor in splits: no event and no cache clear. (PUT now notifies old and new participants, fixed in Phase 3.) Fix?
+**Q11. Resolved in Phase 4:** individual-payment POST, PUT and DELETE clear caches for, and notify, you, the payer, and the old and new split users. Original question: Individual-payment fan-out. POST misses the payer when the payer is neither the caller nor in splits: no event and no cache clear. (PUT now notifies old and new participants, fixed in Phase 3.) Fix?
 
-**Q12.** /api/activities only scans the 50 most recent platform-wide solo activities, so a user's individual-payment history drops out as usage grows. Individual EXPENSE_EDITED and EXPENSE_DELETED rows carry no participant metadata. Should the activity query filter by participant server-side?
+**Q12. Resolved in Phase 4:** the feed filters individual-payment activity by participant in the database (Json path filters on `metadata`, no migration); new EXPENSE_EDITED/DELETED rows carry participant metadata, and `participantIds` is never returned. Legacy edited/deleted rows stay actor-only, and the filter is not index-backed (Q32). Original question: /api/activities only scans the 50 most recent platform-wide solo activities, so a user's individual-payment history drops out as usage grows. Individual EXPENSE_EDITED and EXPENSE_DELETED rows carry no participant metadata. Should the activity query filter by participant server-side?
 
-**Q13.** Personal-finance gaps. DELETE clears caches only when ?transactionDate= is sent. Batch create validates every item first (Phase 3) but is not atomic against a DB failure and has no idempotency. Insights are not cleared by group mutations. (Raw error text as 400 was fixed in Phase 3.) None of these needs a migration. Fix before launch?
+**Q13. Resolved in Phase 4:** personal DELETE always clears caches; batch create is capped at 100 items, atomic and idempotent with a key; summary and insights keys carry a per-user generation counter that personal writes and group mutations bump. Original question: Personal-finance gaps. DELETE clears caches only when ?transactionDate= is sent. Batch create validates every item first (Phase 3) but is not atomic against a DB failure and has no idempotency. Insights are not cleared by group mutations. (Raw error text as 400 was fixed in Phase 3.) None of these needs a migration. Fix before launch?
 
 **Q14.** Inconsistent totals. Overview personal totals exclude group splits, /api/personal/summary includes them by default, and insights always include them. analytics.groups.netBalance ignores settlements. Which numbers should mobile show, and should the server align them?
 
-**Q15.** Month buckets, the summary's default month and the parser's 'today' all use the server's UTC clock. That is wrong for IST users near midnight and at month boundaries. Should the API accept a client timezone or local date?
+**Q15.** Month buckets and the summary's default month use the server's UTC clock. That is wrong for IST users near midnight and at month boundaries. (Since Phase 4 the AI parser's and the bots' "today" is the IST date.) Should the API accept a client timezone or local date?
 
 **Q16. Resolved in Phase 3:** sign-in (web and mobile) never overwrites a non-blank stored name; `PUT /api/me` now clears the caches that show the user to others and publishes `PROFILE_UPDATED` / `MEMBER_UPDATED` when the name or UPI ID changes. Original question: Every Google sign-in overwrites a name set through PUT /api/me. PUT /api/me also clears no cache, so group-mates see a stale UPI ID or name for up to 120 to 300 s. Intended?
 
 **Q17.** Activity `message` is server-built English, with inconsistent currency (Rs vs ₹). Since Phase 3 a missing name is 'Someone' (not 'null' or an email), and MEMBER_ADDED carries `addedUserIds`/`addedUserNames`/`addedCount`. Live data also holds legacy metadata shapes (email rows served as `{ addedCount }`, placeholderName/placeholderId, EXPENSE_ADDED without splitUserIds). Should the server add structured actor/target fields so mobile can localise?
 
-**Q18.** Live solo expenses that include group guests, other users' guests or duplicate split users will now reject PUT edits under the new solo-participants validation. Should we size this with a read-only count on a Supabase snapshot or replica before deploying?
+**Q18.** Live solo expenses that include group guests, other users' guests or duplicate split users will now reject PUT edits under the new solo-participants validation. Phase 4 adds two more legacy shapes that refuse edits: individual payments whose only participant is the payer (400), and group expenses that involve a former member (409 `EXPENSE_HAS_FORMER_MEMBER`, by decision). Should we size this with a read-only count on a Supabase snapshot or replica before deploying?
 
-**Q19.** Realtime transport. Should the server add `id:`/`retry:` fields and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect; a group you create still needs one.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
+**Q19.** Realtime transport. Should the server add `id:` fields (for replay) and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect, and since Phase 4 GROUP_DELETED, sends `retry:` lines, re-validates every 60 s and picks up a group you create at the next tick.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
 
 **Q20.** No endpoint paginates (group detail returns every expense, the transactions list without a month returns all history). Acceptable for launch, or should cursor pagination be added (additive and non-breaking) before Phase 6?
 
@@ -1538,3 +1683,15 @@ These were found by reading the code and have **not been verified at runtime**. 
 **Q26. Resolved in Phase 3 (decided: fail closed):** `POST /api/mobile/auth/google/nonce` issues a stateless HMAC-signed nonce (10 min, nothing stored); sign-in requires it in the token and marks it used with `SET NX` after the signature and `email_verified` checks, returning 503 only at sign-in when Redis is down. The same token sent twice now gives 200 then 401 (before: 200/200). Original question: Replay protection for mobile Google sign-in. A Google ID token stays valid for about an hour, and the server accepts it from anyone who presents it. Google recommends a nonce: the server issues a single-use value (Redis, short TTL), the app passes it to Credential Manager (the native module already supports this), and the server requires the token's `nonce` claim to match, then deletes it. The cost is that new mobile sign-ins fail while Redis is down. Add it before launch (Phase 3), and should it fail closed?
 
 **Q27. Resolved in Phase 3:** web Google sign-in now refuses a profile without an email or without `email_verified === true` (redirect to `/login?error=EmailNotVerified`, shown localised). Accounts are still linked by email; keying on `sub` was not done. Original question: Web Google sign-in (NextAuth `jwt` callback in `src/lib/auth.ts`) links accounts by email without checking `email_verified`; the mobile route requires it. Google also says email is only authoritative for `@gmail.com` addresses or when `hd` is set, and recommends keying users on `sub`. Align the web check (Phase 3), and is email-based linking acceptable long term?
+
+**Q28.** Size caps. Nothing caps a group's member count (registered or guests; only 25 per request) or the number of individual-payment guests a user can create. Group detail and the group list load full ledgers and every expense. Add caps, and at what numbers, or leave them unbounded for launch?
+
+**Q29.** Third-party group settlements. Any current member can record a payment between two other members (and, since Phase 4, up to the shown balance with a former member). Intended, or should the recorder have to be the payer, the receiver or an admin?
+
+**Q30.** Orphan guest-paid individual payments. Legacy individual payments paid by a guest whose `placeholderOwnerId` is null can't be edited or deleted by anyone (403, not 500). Fix with a data backfill on live data (needs approval) or a fallback rule (for example, the recorder acts as the payer)?
+
+**Q31.** No settlement delete or undo. A mistaken settlement is fixed only by recording the reverse payment, and the former-member cap can block that when the mistake involved someone who left. Add a delete/undo route (with an Activity row and an event), and who may use it?
+
+**Q32.** Activity filter performance. The individual-payment feed filter (Q12) uses Prisma Json path filters on `Activity.metadata` with no index, so it scans every `groupId = null` activity row. Fine at today's size; at scale it needs a GIN index on `metadata` or a participant table, either one a migration on live data. When?
+
+**Q33.** Who may edit or delete expenses. Any member can edit or delete any group expense among current members; individual payments are payer-only. A configurable setting (for example creator, payer or admins only) is planned and needs a schema change. Decide its options and default before the edit screens are built?

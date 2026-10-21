@@ -1,35 +1,34 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { ensureUserCanExitGroup } from "@/lib/group-membership";
-import { publishGroupEvent, publishUserEvent } from "@/lib/realtime";
-import { invalidateGroupCaches } from "@/lib/cache-invalidation";
+import type { Prisma } from "@/generated/prisma";
+import { GROUP_TX_OPTIONS, assertCanExitGroup, lockGroupForUpdate } from "@/lib/group-ledger";
+import { publishUserEvent } from "@/lib/realtime";
+import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { displayName, emailMatches } from "@/lib/users";
-import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
-async function getRequestContext(groupId: string, memberId: string, email: string) {
-  const requester = await prisma.user.findFirst({
-    where: emailMatches(email),
-    select: {
-      id: true,
-      name: true,
-      memberships: {
-        where: { groupId },
-        select: {
-          role: true,
-        },
-      },
-    },
-  });
+const MEMBER_NOT_FOUND = "Member not found";
 
-  const [targetMembership, adminCount, memberCount] = await Promise.all([
-    prisma.groupMember.findUnique({
-      where: {
-        groupId_userId: {
-          groupId,
-          userId: memberId,
-        },
-      },
+// Locks the group row, then re-reads both memberships through tx so every guard below sees
+// the state the write will commit against. A missing group reads as "not an admin".
+async function lockedContext(
+  tx: Prisma.TransactionClient,
+  groupId: string,
+  requesterId: string,
+  memberId: string,
+  notAdminMessage: string
+) {
+  const group = await lockGroupForUpdate(tx, groupId);
+  if (!group) throw new RequestError(notAdminMessage, 403);
+
+  const [requesterMembership, targetMembership] = await Promise.all([
+    tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId, userId: requesterId } },
+      select: { role: true },
+    }),
+    tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId, userId: memberId } },
       include: {
         user: {
           select: {
@@ -40,18 +39,24 @@ async function getRequestContext(groupId: string, memberId: string, email: strin
         },
       },
     }),
-    // Guests can't sign in, so only real users count toward "at least one admin".
-    prisma.groupMember.count({ where: { groupId, role: "ADMIN", user: { isPlaceholder: false } } }),
-    prisma.groupMember.count({ where: { groupId } }),
   ]);
 
-  return {
-    requester,
-    requesterRole: requester?.memberships[0]?.role,
-    targetMembership,
-    adminCount,
-    memberCount,
-  };
+  if (requesterMembership?.role !== "ADMIN") throw new RequestError(notAdminMessage, 403);
+  if (!targetMembership) throw new RequestError(MEMBER_NOT_FOUND, 404);
+
+  return { group, targetMembership };
+}
+
+// Guests can't sign in, so only real users count toward "at least one admin".
+function countRealAdmins(tx: Prisma.TransactionClient, groupId: string) {
+  return tx.groupMember.count({ where: { groupId, role: "ADMIN", user: { isPlaceholder: false } } });
+}
+
+function findRequester(email: string) {
+  return prisma.user.findFirst({
+    where: emailMatches(email),
+    select: { id: true, name: true },
+  });
 }
 
 export async function PATCH(
@@ -77,57 +82,43 @@ export async function PATCH(
       return NextResponse.json({ message: "Invalid role" }, { status: 400 });
     }
 
-    const { requester, requesterRole, targetMembership, adminCount } = await getRequestContext(
-      groupId,
-      memberId,
-      session.user.email
-    );
-
+    const requester = await findRequester(session.user.email);
     if (!requester) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    if (requesterRole !== "ADMIN") {
-      return NextResponse.json({ message: "Only admins can change member roles" }, { status: 403 });
-    }
-
-    if (!targetMembership) {
-      return NextResponse.json({ message: "Member not found" }, { status: 404 });
-    }
-
-    // Checked before the no-op so a legacy guest admin isn't confirmed as ADMIN either.
-    if (role === "ADMIN" && targetMembership.user.isPlaceholder) {
-      return NextResponse.json({ message: "Guests can't be made admins" }, { status: 400 });
-    }
-
-    if (targetMembership.role === role) {
-      return NextResponse.json(targetMembership);
-    }
-
-    if (
-      targetMembership.role === "ADMIN" &&
-      role === "MEMBER" &&
-      !targetMembership.user.isPlaceholder &&
-      adminCount <= 1
-    ) {
-      return NextResponse.json(
-        { message: "The group must have at least one admin." },
-        { status: 400 }
+    const { membership, changed } = await prisma.$transaction(async (tx) => {
+      const { targetMembership } = await lockedContext(
+        tx,
+        groupId,
+        requester.id,
+        memberId,
+        "Only admins can change member roles"
       );
-    }
 
-    const updatedMembership = await prisma.$transaction(async (tx) => {
-      const updated = await tx.groupMember.update({
-        where: {
-          groupId_userId: {
-            groupId,
-            userId: memberId,
-          },
-        },
-        data: {
-          role,
-        },
+      // Checked before the no-op so a legacy guest admin isn't confirmed as ADMIN either.
+      if (role === "ADMIN" && targetMembership.user.isPlaceholder) {
+        throw new RequestError("Guests can't be made admins");
+      }
+
+      if (targetMembership.role === role) {
+        return { membership: targetMembership, changed: false };
+      }
+
+      if (
+        targetMembership.role === "ADMIN" &&
+        role === "MEMBER" &&
+        !targetMembership.user.isPlaceholder &&
+        (await countRealAdmins(tx, groupId)) <= 1
+      ) {
+        throw new RequestError("The group must have at least one admin.");
+      }
+
+      const { count } = await tx.groupMember.updateMany({
+        where: { groupId, userId: memberId },
+        data: { role },
       });
+      if (count === 0) throw new RequestError(MEMBER_NOT_FOUND, 404);
 
       await tx.activity.create({
         data: {
@@ -139,16 +130,16 @@ export async function PATCH(
         },
       });
 
-      return updated;
-    });
+      const { id, createdAt, userId } = targetMembership;
+      return { membership: { id, role, createdAt, groupId, userId }, changed: true };
+    }, GROUP_TX_OPTIONS);
 
-    await invalidateGroupCaches(groupId);
-    await Promise.all([
-      publishUserEvent(memberId, "MEMBER_ROLE_UPDATED", { groupId }),
-      publishGroupEvent(groupId, "MEMBER_ROLE_UPDATED"),
-    ]);
+    if (changed) {
+      await notifyGroupChanged(groupId, "MEMBER_ROLE_UPDATED");
+      await publishUserEvent(memberId, "MEMBER_ROLE_UPDATED", { groupId });
+    }
 
-    return NextResponse.json(updatedMembership);
+    return NextResponse.json(membership);
   } catch (error) {
     return errorResponse("Update member role error:", error);
   }
@@ -166,59 +157,38 @@ export async function DELETE(
     }
 
     const { groupId, memberId } = await params;
-    const { requester, requesterRole, targetMembership, adminCount, memberCount } =
-      await getRequestContext(groupId, memberId, session.user.email);
 
+    const requester = await findRequester(session.user.email);
     if (!requester) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    if (requesterRole !== "ADMIN") {
-      return NextResponse.json({ message: "Only admins can remove members" }, { status: 403 });
-    }
-
-    if (!targetMembership) {
-      return NextResponse.json({ message: "Member not found" }, { status: 404 });
-    }
-
-    if (targetMembership.userId === requester.id) {
-      return NextResponse.json(
-        { message: "Use the leave action to remove yourself from the group." },
-        { status: 400 }
-      );
-    }
-
-    if (memberCount <= 1) {
-      return NextResponse.json(
-        { message: "The last member cannot be removed from the group." },
-        { status: 400 }
-      );
-    }
-
-    const canRemove = await ensureUserCanExitGroup(groupId, memberId);
-    if (!canRemove) {
-      return NextResponse.json(
-        { message: "A member can only be removed after all of their balances in this group are settled." },
-        { status: 400 }
-      );
-    }
-
-    if (targetMembership.role === "ADMIN" && !targetMembership.user.isPlaceholder && adminCount <= 1) {
-      return NextResponse.json(
-        { message: "Promote another member to admin before removing this admin." },
-        { status: 400 }
-      );
-    }
-
     await prisma.$transaction(async (tx) => {
-      await tx.groupMember.delete({
-        where: {
-          groupId_userId: {
-            groupId,
-            userId: memberId,
-          },
-        },
-      });
+      const { group, targetMembership } = await lockedContext(
+        tx,
+        groupId,
+        requester.id,
+        memberId,
+        "Only admins can remove members"
+      );
+
+      // Requester and target are distinct members past this point, so the group keeps at least one.
+      if (targetMembership.userId === requester.id) {
+        throw new RequestError("Use the leave action to remove yourself from the group.");
+      }
+
+      await assertCanExitGroup(tx, groupId, memberId, group.simplifyDebts, "remove");
+
+      if (
+        targetMembership.role === "ADMIN" &&
+        !targetMembership.user.isPlaceholder &&
+        (await countRealAdmins(tx, groupId)) <= 1
+      ) {
+        throw new RequestError("Promote another member to admin before removing this admin.");
+      }
+
+      const { count } = await tx.groupMember.deleteMany({ where: { groupId, userId: memberId } });
+      if (count === 0) throw new RequestError(MEMBER_NOT_FOUND, 404);
 
       await tx.activity.create({
         data: {
@@ -229,14 +199,11 @@ export async function DELETE(
           metadata: { memberId },
         },
       });
-    });
+    }, GROUP_TX_OPTIONS);
 
     // The removed member is no longer read as a member, so their keys are cleared by id.
-    await invalidateGroupCaches(groupId, [memberId]);
-    await Promise.all([
-      publishUserEvent(memberId, "MEMBER_REMOVED", { groupId }),
-      publishGroupEvent(groupId, "MEMBER_REMOVED"),
-    ]);
+    await notifyGroupChanged(groupId, "MEMBER_REMOVED", { departedUserIds: [memberId] });
+    await publishUserEvent(memberId, "MEMBER_REMOVED", { groupId });
 
     return NextResponse.json({ message: "Member removed successfully" });
   } catch (error) {

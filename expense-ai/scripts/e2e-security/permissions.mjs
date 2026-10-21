@@ -133,7 +133,8 @@ export default async function run() {
     show(guestArchived.res));
 
   const outsiderAdd = await addMembers(outsider, g6, [outsider]);
-  check("non-member adding to an archived group -> 403", outsiderAdd.status === 403, show(outsiderAdd));
+  check("non-member adding to an archived group -> 404 'Group not found' (same as a missing group)",
+    outsiderAdd.status === 404 && outsiderAdd.json?.message === "Group not found", show(outsiderAdd));
   const soloAdd = await addMembers(member, "solo-transactions", [outsider]);
   check("add to solo-transactions -> 403", soloAdd.status === 403, show(soloAdd));
   const noAuth = await call(`/api/groups/${g6}/members`, { method: "POST", rawBody: "{not json" });

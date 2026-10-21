@@ -203,9 +203,12 @@ export async function verifyGoogleIdToken(idToken: string) {
   return upsertSignedInUser(normalizeEmail(payload.email), payload.name);
 }
 
+// sid ties the access token to its MobileSession row (constant across rotations), so a
+// long-lived consumer such as the SSE stream can notice the session being revoked.
 async function issueTokens(
   user: MobileAuthUser,
   provider: string,
+  sessionId: string,
   refreshToken: string,
   refreshTokenExpiresAt: Date,
 ) {
@@ -213,7 +216,7 @@ async function issueTokens(
     secret: getSecret(),
     salt: ACCESS_TOKEN_SALT,
     maxAge: ACCESS_TOKEN_MAX_AGE,
-    token: { sub: user.id, id: user.id, email: user.email, name: user.name, provider },
+    token: { sub: user.id, id: user.id, email: user.email, name: user.name, provider, sid: sessionId },
   });
 
   return {
@@ -252,7 +255,7 @@ export async function createMobileSession(
     }),
   ]);
 
-  return issueTokens(user, provider, refreshToken, expiresAt);
+  return issueTokens(user, provider, sessionId, refreshToken, expiresAt);
 }
 
 const sessionSelect = {
@@ -327,7 +330,7 @@ export async function rotateMobileSession(refreshToken: string) {
       },
     });
 
-    if (count === 1) return issueTokens(session.user, session.provider, nextRefreshToken, expiresAt);
+    if (count === 1) return issueTokens(session.user, session.provider, session.id, nextRefreshToken, expiresAt);
 
     // A parallel refresh with the same token won the update; re-read and take the grace path below.
     session = await findSession(parsed.sessionId);
@@ -339,7 +342,7 @@ export async function rotateMobileSession(refreshToken: string) {
     session.rotatedAt !== null && now.getTime() - session.rotatedAt.getTime() <= ROTATION_GRACE_MS;
 
   if (isPreviousToken && withinGrace && sameHash(nextRefreshTokenHash, session.refreshTokenHash)) {
-    return issueTokens(session.user, session.provider, nextRefreshToken, session.expiresAt);
+    return issueTokens(session.user, session.provider, session.id, nextRefreshToken, session.expiresAt);
   }
 
   // A genuine older token replayed means two parties hold this session (e.g. a
@@ -374,7 +377,14 @@ export async function revokeAllMobileSessions(userId: string) {
   return count;
 }
 
-export async function getBearerSession(accessToken: string): Promise<Session | null> {
+export type BearerAuth = {
+  session: Session;
+  expiresAtMs: number;
+  // Null for tokens minted before the sid claim existed; those can only be checked for expiry.
+  mobileSessionId: string | null;
+};
+
+export async function verifyBearerToken(accessToken: string): Promise<BearerAuth | null> {
   if (!accessToken) return null;
 
   try {
@@ -386,10 +396,27 @@ export async function getBearerSession(accessToken: string): Promise<Session | n
     if (token.provider === "dev" && !isDevCredentialsEnabled) return null;
 
     return {
-      user: { id: userId, email: token.email, name: token.name ?? null },
-      expires: new Date(token.exp * 1000).toISOString(),
+      session: {
+        user: { id: userId, email: token.email, name: token.name ?? null },
+        expires: new Date(token.exp * 1000).toISOString(),
+      },
+      expiresAtMs: token.exp * 1000,
+      mobileSessionId: typeof token.sid === "string" && token.sid ? token.sid : null,
     };
   } catch {
     return null;
   }
+}
+
+export async function getBearerSession(accessToken: string): Promise<Session | null> {
+  return (await verifyBearerToken(accessToken))?.session ?? null;
+}
+
+// An expired row that has not been pruned yet counts as revoked.
+export async function isMobileSessionActive(sessionId: string, userId: string): Promise<boolean> {
+  const row = await prisma.mobileSession.findFirst({
+    where: { id: sessionId, userId, expiresAt: { gt: new Date() } },
+    select: { id: true },
+  });
+  return row !== null;
 }

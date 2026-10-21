@@ -8,6 +8,8 @@ import { RupeeSpinner } from "@/components/ui/RupeeSpinner"
 import { EXPENSE_CATEGORIES } from "@/lib/expense-categories"
 import { INCOME_CATEGORIES } from "@/lib/income-categories"
 import { useLanguage } from "@/contexts/LanguageContext"
+import { DESCRIPTION_MAX_LENGTH, IDEMPOTENCY_KEY_REUSED, TRANSACTION_DATE_MIN, createRequestHeaders, isTransactionDateOutOfRange, readApiError, transactionDateMax } from "@/lib/api-client"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
 
 type Stage = "idle" | "recording" | "parsing" | "preview" | "saving"
 
@@ -37,6 +39,8 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
   const [error, setError] = useState("")
   const recognitionRef = useRef<any>(null)
   const transcriptRef = useRef("")
+  const saveGuard = useSubmitGuard()
+  const dateMax = transactionDateMax()
 
   const reset = () => {
     setStage("idle")
@@ -44,6 +48,7 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
     setExpenses([])
     setError("")
     transcriptRef.current = ""
+    saveGuard.reset()
   }
 
   const handleClose = () => {
@@ -142,6 +147,7 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
       }
 
       const data = await res.json()
+      saveGuard.reset()
       setExpenses(data.expenses)
       setStage("preview")
     } catch {
@@ -181,28 +187,42 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
   }
 
   const saveAll = async () => {
+    // The batch is all-or-nothing and the server's date error names no row, so point at the bad rows here.
+    const badRows = expenses.flatMap((exp, i) => (isTransactionDateOutOfRange(exp.transactionDate, dateMax) ? [i + 1] : []))
+    if (badRows.length > 0) {
+      setError(t("common.dateOutOfRangeRows", { rows: badRows.join(", ") }))
+      return
+    }
+    const idempotencyKey = saveGuard.start()
+    if (!idempotencyKey) return
     setStage("saving")
     setError("")
+    let succeeded = false
+    let errorCode: string | undefined
     try {
       const res = await fetch("/api/personal/transactions/batch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({ expenses }),
       })
 
       if (!res.ok) {
-        const data = await res.json()
-        setError(data.message || t("voiceModal.errors.saveFailed"))
+        const { message, code } = await readApiError(res)
+        errorCode = code
+        setError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || t("voiceModal.errors.saveFailed"))
         setStage("preview")
         return
       }
 
+      succeeded = true
       reset()
       onSuccess()
       onClose()
     } catch {
       setError(t("voiceModal.errors.saveFailed"))
       setStage("preview")
+    } finally {
+      saveGuard.finish(succeeded, errorCode)
     }
   }
 
@@ -289,6 +309,7 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
               // Heuristic: flag items the AI likely guessed at
               const uncertain =
                 exp.category === "OTHER" || exp.category === "OTHER_INCOME" || exp.amount === 0
+              const badDate = isTransactionDateOutOfRange(exp.transactionDate, dateMax)
               const categories = exp.type === "INCOME" ? INCOME_CATEGORIES : EXPENSE_CATEGORIES
               return (
                 <div
@@ -304,6 +325,7 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
                     <input
                       type="text"
                       value={exp.description}
+                      maxLength={DESCRIPTION_MAX_LENGTH}
                       onChange={(e) => updateExpense(i, "description", e.target.value)}
                       placeholder={t("voiceModal.preview.descriptionPlaceholder")}
                       className="flex-1 min-w-0 h-8 rounded-lg bg-white/80 dark:bg-slate-600/80 px-2.5 text-sm font-bold text-slate-900 dark:text-slate-100 outline-none placeholder:text-slate-300 focus:bg-white dark:focus:bg-slate-600 transition-colors"
@@ -374,10 +396,15 @@ export function VoiceExpenseModal({ isOpen, onClose, onSuccess }: VoiceExpenseMo
                     </select>
 
                     {/* Date */}
-                    <div className="w-28 shrink-0 h-8 rounded-lg overflow-hidden bg-white/80 dark:bg-slate-700/80 focus-within:bg-white dark:focus-within:bg-slate-700 transition-colors">
+                    <div className={`w-28 shrink-0 h-8 rounded-lg overflow-hidden focus-within:bg-white dark:focus-within:bg-slate-700 transition-colors ${
+                      badDate ? "bg-rose-50 ring-1 ring-rose-300 dark:bg-rose-900/30 dark:ring-rose-700/60" : "bg-white/80 dark:bg-slate-700/80"
+                    }`}>
                       <input
                         type="date"
                         value={exp.transactionDate}
+                        min={TRANSACTION_DATE_MIN}
+                        max={dateMax}
+                        aria-invalid={badDate}
                         onChange={(e) => updateExpense(i, "transactionDate", e.target.value)}
                         className="h-full w-full bg-transparent px-2 text-[10px] font-medium text-slate-600 dark:text-slate-300 outline-none"
                       />

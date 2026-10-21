@@ -4,13 +4,8 @@ import { personalTransactionService } from "@/lib/personal-transaction-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { invalidatePersonalCaches } from "@/lib/cache-invalidation";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
-import { TransactionType } from "@/generated/prisma";
-
-function parseType(value: unknown): TransactionType | null {
-  if (value === "INCOME") return TransactionType.INCOME;
-  if (value === "EXPENSE") return TransactionType.EXPENSE;
-  return null;
-}
+import { beginIdempotent } from "@/lib/idempotency";
+import { LIMITS, readBoundedArray } from "@/lib/validation";
 
 export async function POST(req: Request) {
   try {
@@ -23,14 +18,11 @@ export async function POST(req: Request) {
     const body = await readJsonObject(req);
     if (!body) return invalidBody();
 
-    const { expenses } = body;
-
-    if (!Array.isArray(expenses) || expenses.length === 0) {
-      return NextResponse.json({ message: "expenses array required" }, { status: 400 });
-    }
+    // The cap is checked before the user lookup, so an oversized batch costs no DB work.
+    const expenses = readBoundedArray(body.expenses, { field: "Transactions", min: 1, max: LIMITS.BATCH_MAX });
 
     const items: Record<string, unknown>[] = [];
-    for (const item of expenses as unknown[]) {
+    for (const item of expenses) {
       if (item === null || typeof item !== "object" || Array.isArray(item)) return invalidBody();
       items.push(item as Record<string, unknown>);
     }
@@ -40,28 +32,32 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    const transactions = await personalTransactionService.createMany(
-      user.id,
-      items.map((item) => ({
-        amount: item.amount,
-        description: item.description,
-        category: item.category,
-        type: parseType(item.type),
-        transactionDate: item.transactionDate,
-      }))
-    );
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
 
-    const monthKeys = new Set(
-      transactions.map((t) => `${t.transactionDate.getFullYear()}-${t.transactionDate.getMonth() + 1}`)
-    );
-    await Promise.all(
-      [...monthKeys].map((key) => {
-        const [year, month] = key.split("-").map(Number);
-        return invalidatePersonalCaches(user.id, year, month);
-      })
-    );
+    let transactions;
+    try {
+      transactions = await personalTransactionService.createMany(
+        user.id,
+        items.map((item) => ({
+          amount: item.amount,
+          description: item.description,
+          category: item.category,
+          type: item.type,
+          transactionDate: item.transactionDate,
+        }))
+      );
+    } catch (error) {
+      if (idem.kind === "claimed") await idem.release();
+      throw error;
+    }
 
-    return NextResponse.json({ transactions }, { status: 201 });
+    const responseBody = { transactions };
+    if (idem.kind === "claimed") await idem.complete(201, responseBody);
+    // One generation bump per request, however many months the items span.
+    await invalidatePersonalCaches(user.id);
+
+    return NextResponse.json(responseBody, { status: 201 });
   } catch (error) {
     return errorResponse("Personal batch create error", error);
   }

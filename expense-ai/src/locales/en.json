@@ -37,7 +37,9 @@
     "retry": "Retry",
     "current": "Current",
     "error": "Something went wrong. Please try again.",
-    "connectionError": "Failed to reach the server. Please try again."
+    "connectionError": "Failed to reach the server. Please try again.",
+    "alreadySubmitted": "An earlier attempt to save this was already received. Check the list before trying again.",
+    "dateOutOfRangeRows": "Fix the date on entry {rows}: it must be between 1 Jan 2000 and one year from today."
   },
 
   "auth": {
@@ -195,6 +197,7 @@
       "othersOweYou": "others owe you",
       "youOweOthers": "you owe others",
       "allClear": "all clear",
+      "balancesOpen": "balances still open",
       "byCategory": "By Category"
     },
     "activity": {
@@ -282,6 +285,7 @@
       "heading": "Settling Up",
       "youPaid": "You paid {name}",
       "theyPaid": "{name} paid You",
+      "formerMemberHint": "{name} has left the group. You can record up to {amount}.",
       "confirm": "Confirm Settlement",
       "confirming": "Recording..."
     },
@@ -300,6 +304,39 @@
       "confirm": "Yes, I Paid",
       "confirming": "Recording…",
       "cancelMessage": "Payment not recorded. You can try again anytime."
+    },
+    "formerMember": "(left)",
+    "someone": "Someone",
+    "guestFormerMemberBalance": "One of these balances is with someone who has left the group. You can still settle it, up to the amount shown.",
+    "errors": {
+      "networkTitle": "Couldn't Reach the Server",
+      "updateGroupTitle": "Couldn't Update Group",
+      "updateGroup": "The group could not be updated right now.",
+      "deleteGroupTitle": "Couldn't Delete Group",
+      "deleteGroup": "The group could not be deleted right now.",
+      "groupUnsettled": "Settle all balances before deleting this group.",
+      "archiveGroupTitle": "Couldn't Archive Group",
+      "archiveGroup": "The group could not be archived right now.",
+      "updateRoleTitle": "Couldn't Update Role",
+      "updateRole": "The member role could not be updated.",
+      "removeMemberTitle": "Couldn't Remove Member",
+      "removeMember": "The member could not be removed.",
+      "leaveGroupTitle": "Couldn't Leave Group",
+      "leaveGroup": "You couldn't leave the group right now.",
+      "settleTitle": "Couldn't Record Payment",
+      "settle": "The payment could not be recorded.",
+      "formerMemberTooLarge": "This payment is more than the balance with someone who left the group.",
+      "formerMemberDirection": "This payment goes the wrong way for the balance with someone who left the group.",
+      "saveExpenseTitle": "Couldn't Save Expense",
+      "saveExpense": "The expense could not be saved.",
+      "selectSplitMember": "Select at least one person to split the expense with.",
+      "splitMismatchTitle": "Split Doesn't Add Up",
+      "deleteExpenseTitle": "Couldn't Delete Expense",
+      "deleteExpense": "The expense could not be deleted.",
+      "addMember": "Couldn't add the member.",
+      "addGuests": "Couldn't add the guests.",
+      "loadBalancesTitle": "Couldn't Load Balances",
+      "loadBalances": "The guest's balances could not be loaded."
     }
   },
 

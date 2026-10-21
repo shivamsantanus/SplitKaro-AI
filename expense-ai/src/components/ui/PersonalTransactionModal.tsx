@@ -8,6 +8,8 @@ import { RupeeSpinner } from "@/components/ui/RupeeSpinner"
 import { EXPENSE_CATEGORIES, inferExpenseCategory } from "@/lib/expense-categories"
 import { INCOME_CATEGORIES, inferIncomeCategory } from "@/lib/income-categories"
 import { useLanguage } from "@/contexts/LanguageContext"
+import { DESCRIPTION_MAX_LENGTH, IDEMPOTENCY_KEY_REUSED, TRANSACTION_DATE_MIN, createRequestHeaders, readApiError, transactionDateMax } from "@/lib/api-client"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
 
 type TxType = "EXPENSE" | "INCOME"
 
@@ -56,6 +58,7 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
   const [date, setDate] = useState(localDateStr)
   const [isSaving, setIsSaving] = useState(false)
   const [error, setError] = useState("")
+  const saveGuard = useSubmitGuard()
 
   const reset = () => {
     setType("EXPENSE")
@@ -70,6 +73,7 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
     if (!isOpen) {
       return
     }
+    saveGuard.reset()
 
     if (transaction) {
       const txType = transaction.type ?? "EXPENSE"
@@ -83,7 +87,7 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
     }
 
     reset()
-  }, [isOpen, transaction])
+  }, [isOpen, transaction, saveGuard])
 
   const switchType = (next: TxType) => {
     if (next === type) return
@@ -100,8 +104,12 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
       return
     }
 
+    const idempotencyKey = saveGuard.start()
+    if (!idempotencyKey) return
     setIsSaving(true)
     setError("")
+    let succeeded = false
+    let errorCode: string | undefined
 
     try {
       const endpoint = transaction
@@ -110,7 +118,7 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
 
       const res = await fetch(endpoint, {
         method: transaction ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: transaction ? { "Content-Type": "application/json" } : createRequestHeaders(idempotencyKey),
         body: JSON.stringify({
           amount: parseFloat(amount),
           description,
@@ -121,16 +129,19 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
       })
 
       if (res.ok) {
+        succeeded = true
         reset()
         onSuccess()
         onClose()
       } else {
-        const data = await res.json()
-        setError(data.message || t("personalModal.errors.saveFailed"))
+        const { message, code } = await readApiError(res)
+        errorCode = code
+        setError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || t("personalModal.errors.saveFailed"))
       }
     } catch {
       setError(t("personalModal.errors.generic"))
     } finally {
+      saveGuard.finish(succeeded, errorCode)
       setIsSaving(false)
     }
   }
@@ -200,6 +211,8 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
               <input
                 type="date"
                 value={date}
+                min={TRANSACTION_DATE_MIN}
+                max={transactionDateMax()}
                 onChange={(e) => setDate(e.target.value)}
                 className={`${baseInput} text-sm font-bold w-full`}
               />
@@ -217,6 +230,7 @@ export function PersonalTransactionModal({ isOpen, onClose, onSuccess, transacti
               type="text"
               placeholder={t("personalModal.descriptionPlaceholder")}
               value={description}
+              maxLength={DESCRIPTION_MAX_LENGTH}
               onChange={(e) => setDescription(e.target.value)}
               onBlur={() => {
                 if (description.trim() && category === defaultCategoryFor(type)) {

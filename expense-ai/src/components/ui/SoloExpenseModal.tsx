@@ -5,6 +5,9 @@ import { Input } from "./Input"
 import { User, Search, Check, UserPlus } from "lucide-react"
 import { RupeeSpinner } from "@/components/ui/RupeeSpinner"
 import { EXPENSE_CATEGORIES, inferExpenseCategory } from "@/lib/expense-categories"
+import { DESCRIPTION_MAX_LENGTH, IDEMPOTENCY_KEY_REUSED, NAME_MAX_LENGTH, TRANSACTION_DATE_MIN, createRequestHeaders, readApiError, transactionDateMax } from "@/lib/api-client"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
+import { useLanguage } from "@/contexts/LanguageContext"
 
 interface SoloExpenseModalProps {
   isOpen: boolean
@@ -32,21 +35,26 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
   const [showGuestInput, setShowGuestInput] = useState(false)
   const [newGuestName, setNewGuestName] = useState("")
   const [isAddingGuest, setIsAddingGuest] = useState(false)
+  const saveGuard = useSubmitGuard()
+  const guestGuard = useSubmitGuard()
+  const { t } = useLanguage()
 
   useEffect(() => {
     if (isOpen) {
+      saveGuard.reset()
+      guestGuard.reset()
       fetchFriends()
       fetchGuests()
     }
-  }, [isOpen])
+  }, [isOpen, saveGuard, guestGuard])
 
   const fetchFriends = async () => {
     setLoadingFriends(true)
     try {
       const res = await fetch("/api/friends")
       if (res.ok) setFriends(await res.json())
-    } catch (err) {
-      console.error("Failed to fetch friends")
+    } catch {
+      // The suggestions are optional; the email field still works without them.
     } finally {
       setLoadingFriends(false)
     }
@@ -59,35 +67,44 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
         const data = await res.json()
         setGuests((data.guests || []).map((g: any) => ({ ...g, isPlaceholder: true })))
       }
-    } catch (err) {
-      console.error("Failed to fetch guests")
+    } catch {
+      // Same as friends: guests can still be added by name.
     }
   }
 
   const handleAddGuest = async () => {
     const name = newGuestName.trim()
     if (!name) return
+    const idempotencyKey = guestGuard.start()
+    if (!idempotencyKey) return
     setIsAddingGuest(true)
     setError("")
+    let succeeded = false
+    let errorCode: string | undefined
     try {
       const res = await fetch("/api/solo/guests", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({ name }),
       })
-      const data = await res.json()
       if (res.ok) {
+        succeeded = true
+        const data = await res.json()
         const guest = { ...data.guest, isPlaceholder: true }
         setGuests((current) => [...current, guest])
         setSelectedFriend(guest)
         setNewGuestName("")
         setShowGuestInput(false)
       } else {
-        setError(data.message || "Failed to add guest")
+        const { message, code } = await readApiError(res)
+        errorCode = code
+        if (code === IDEMPOTENCY_KEY_REUSED) void fetchGuests()
+        setError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || "Failed to add guest")
       }
-    } catch (err) {
+    } catch {
       setError("Something went wrong")
     } finally {
+      guestGuard.finish(succeeded, errorCode)
       setIsAddingGuest(false)
     }
   }
@@ -99,8 +116,12 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
       return
     }
 
+    const idempotencyKey = saveGuard.start()
+    if (!idempotencyKey) return
     setIsSaving(true)
     setError("")
+    let succeeded = false
+    let errorCode: string | undefined
 
     try {
       let friendId = selectedFriend?.id
@@ -121,7 +142,7 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
 
       const res = await fetch("/api/expenses", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({
           amount: parseFloat(amount),
           description,
@@ -133,6 +154,7 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
       })
 
       if (res.ok) {
+        succeeded = true
         setAmount("")
         setDescription("")
         setCategory("OTHER")
@@ -144,12 +166,14 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
         onSuccess()
         onClose()
       } else {
-        const data = await res.json()
-        setError(data.message || "Failed to save")
+        const { message, code } = await readApiError(res)
+        errorCode = code
+        setError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || "Failed to save")
       }
-    } catch (err) {
+    } catch {
       setError("Something went wrong")
     } finally {
+      saveGuard.finish(succeeded, errorCode)
       setIsSaving(false)
     }
   }
@@ -227,7 +251,7 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
                   <Input
                     placeholder="Guest name, e.g. Rahul"
                     value={newGuestName}
-                    maxLength={60}
+                    maxLength={NAME_MAX_LENGTH}
                     autoFocus
                     onChange={(e) => { setNewGuestName(e.target.value); setError("") }}
                     onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleAddGuest() } }}
@@ -293,6 +317,7 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
                 <Input
                     placeholder="Coffee, Rent…"
                     value={description}
+                    maxLength={DESCRIPTION_MAX_LENGTH}
                     onChange={(e) => setDescription(e.target.value)}
                     onBlur={() => {
                       if (description.trim() && category === "OTHER") {
@@ -309,6 +334,8 @@ export function SoloExpenseModal({ isOpen, onClose, onSuccess }: SoloExpenseModa
                   <input
                     type="date"
                     value={transactionDate}
+                    min={TRANSACTION_DATE_MIN}
+                    max={transactionDateMax()}
                     onChange={(e) => setTransactionDate(e.target.value)}
                     className="h-full w-full bg-transparent px-3 text-sm font-bold text-slate-700 outline-none"
                   />

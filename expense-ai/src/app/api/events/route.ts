@@ -1,21 +1,46 @@
-import { NextResponse } from "next/server";
-import { getAuthSession } from "@/lib/session";
-import { createRealtimeStream } from "@/lib/realtime";
+import { NextResponse, type NextRequest } from "next/server";
+import prisma from "@/lib/prisma";
+import { getStreamAuth } from "@/lib/session";
+import { createRealtimeStream, reconnectLaterStream, type RealtimeRevalidation } from "@/lib/realtime";
+import { isMobileSessionActive } from "@/lib/mobile-auth-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
-import { errorResponse } from "@/lib/http";
+import { RequestError, errorResponse, logRouteError } from "@/lib/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
-  try {
-    const session = await getAuthSession();
+function eventStreamResponse(stream: ReadableStream<Uint8Array>) {
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    },
+  });
+}
 
-    if (!session?.user?.email) {
+function buildRevalidation(userId: string, mobileSessionId: string | null) {
+  return async (): Promise<RealtimeRevalidation> => {
+    const [user, sessionActive] = await Promise.all([
+      prisma.user.findUnique({ where: { id: userId }, select: { isPlaceholder: true } }),
+      mobileSessionId ? isMobileSessionActive(mobileSessionId, userId) : Promise.resolve(true),
+    ]);
+    // A deleted user, or one turned into a placeholder, can no longer own this stream.
+    if (!user || user.isPlaceholder) return "gone";
+    if (!sessionActive) return "revoked";
+    return null;
+  };
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const auth = await getStreamAuth(req);
+
+    if (!auth?.session.user?.email || auth.expiresAtMs <= Date.now()) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const user = await findUserByEmailWithSelect(session.user.email, {
+    const user = await findUserByEmailWithSelect(auth.session.user.email, {
       id: true,
     });
 
@@ -23,16 +48,23 @@ export async function GET(req: Request) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    const stream = await createRealtimeStream(user.id, req.signal);
+    const revalidate = buildRevalidation(user.id, auth.mobileSessionId);
+    // A revoked session's access token stays valid for REST until exp, but must not open new streams.
+    if ((await revalidate()) !== null) {
+      return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
+    }
 
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-      },
+    const stream = await createRealtimeStream(user.id, req.signal, {
+      expiresAtMs: auth.expiresAtMs,
+      revalidate,
     });
+
+    return eventStreamResponse(stream);
   } catch (error) {
-    return errorResponse("Events stream error:", error);
+    if (error instanceof RequestError) return errorResponse("Events stream error:", error);
+    // EventSource never retries after a non-200, so a transient failure (DB down, pool full)
+    // answers 200 with a backed-off retry hint; only real auth verdicts above get a 401.
+    logRouteError("Events stream error:", error);
+    return eventStreamResponse(reconnectLaterStream());
   }
 }

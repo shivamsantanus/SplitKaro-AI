@@ -1,13 +1,25 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { publishGroupEvent } from "@/lib/realtime";
-import { buildNetBalances, buildPairwiseTransfers, describeTransfers, getUserDebtSummaries, simplifyGroupDebts } from "@/lib/debts";
+import { publishUserEvent } from "@/lib/realtime";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
-import { invalidateGroupCaches } from "@/lib/cache-invalidation";
+import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import {
+  GROUP_TX_OPTIONS,
+  assertNoFormerMemberResidue,
+  buildGroupLedger,
+  buildViewerBalances,
+  groupUnsettledError,
+  isGroupSettled,
+  loadGroupLedger,
+  lockGroupForUpdate,
+} from "@/lib/group-ledger";
+import { toPaise } from "@/lib/debts";
+import { LIMITS, cleanText, parseOptionalBoolean } from "@/lib/validation";
 
+const GROUP_NOT_FOUND = "Group not found";
 const soloParticipantSelect = { id: true, name: true, isPlaceholder: true } as const;
 
 export async function GET(
@@ -104,29 +116,30 @@ export async function GET(
         });
 
         // Calculate debts logic similar to group but simplified
-        const pairwiseDebts: Record<string, { userId: string; name: string; amount: number }> = {};
+        // Summed in whole paise like the group ledger: float sums of legacy half-paisa splits leave a residue no payment can clear.
+        const pairwiseDebts: Record<string, { userId: string; name: string; paise: number }> = {};
         memberMap.forEach((m) => {
             if (m.userId !== user.id) {
-                pairwiseDebts[m.userId] = { userId: m.userId, name: displayName(m.user), amount: 0 };
+                pairwiseDebts[m.userId] = { userId: m.userId, name: displayName(m.user), paise: 0 };
             }
         });
 
         allSoloExpenses.forEach((exp) => {
             if (exp.paidById === user.id) {
                 exp.splits.forEach((split) => {
-                    if (split.userId !== user.id && pairwiseDebts[split.userId]) pairwiseDebts[split.userId].amount += split.amount;
+                    if (split.userId !== user.id && pairwiseDebts[split.userId]) pairwiseDebts[split.userId].paise += toPaise(split.amount);
                 });
             } else {
                 const mySplit = exp.splits.find((s) => s.userId === user.id);
-                if (mySplit && pairwiseDebts[exp.paidById]) pairwiseDebts[exp.paidById].amount -= mySplit.amount;
+                if (mySplit && pairwiseDebts[exp.paidById]) pairwiseDebts[exp.paidById].paise -= toPaise(mySplit.amount);
             }
         });
 
         soloSettlements.forEach((sett) => {
             if (sett.payerId === user.id) {
-                if (pairwiseDebts[sett.receiverId]) pairwiseDebts[sett.receiverId].amount += sett.amount;
+                if (pairwiseDebts[sett.receiverId]) pairwiseDebts[sett.receiverId].paise += toPaise(sett.amount);
             } else if (sett.receiverId === user.id) {
-                if (pairwiseDebts[sett.payerId]) pairwiseDebts[sett.payerId].amount -= sett.amount;
+                if (pairwiseDebts[sett.payerId]) pairwiseDebts[sett.payerId].paise -= toPaise(sett.amount);
             }
         });
 
@@ -138,7 +151,9 @@ export async function GET(
             members: Array.from(memberMap.values()),
             expenses: allSoloExpenses,
             settlements: soloSettlements,
-            debts: Object.values(pairwiseDebts).filter(d => Math.abs(d.amount) > 0.01)
+            debts: Object.values(pairwiseDebts)
+              .filter(d => d.paise !== 0)
+              .map(({ userId, name, paise }) => ({ userId, name, amount: paise / 100 }))
         };
         await setCache(cacheKey, soloResult, 300);
         return NextResponse.json(soloResult);
@@ -240,106 +255,10 @@ export async function GET(
       );
     }
 
-    const activeMemberIds = new Set(members.map((member) => member.userId));
-    activeMemberIds.add(user.id);
-    const activeMembers = members
-      .filter((member) => activeMemberIds.has(member.userId))
-      .map((member) => ({
-        userId: member.userId,
-        name: displayName(member.user),
-      }));
+    // Full ledger: rows naming a former member stay visible, flagged isFormerMember.
+    const ledger = buildGroupLedger(groupId, members, expenses, settlements);
+    const { debts, groupDebts, payeeIds } = buildViewerBalances(ledger, user.id, group.simplifyDebts);
 
-    const relevantExpenses = expenses
-      .filter((expense) => activeMemberIds.has(expense.paidById))
-      .map((expense) => ({
-        paidById: expense.paidById,
-        splits: expense.splits
-          .filter((split) => activeMemberIds.has(split.userId))
-          .map((split) => ({
-            userId: split.userId,
-            amount: split.amount,
-          })),
-      }));
-
-    const relevantSettlements = settlements
-      .filter((settlement) => activeMemberIds.has(settlement.payerId) && activeMemberIds.has(settlement.receiverId))
-      .map((settlement) => ({
-        payerId: settlement.payerId,
-        receiverId: settlement.receiverId,
-        amount: settlement.amount,
-      }));
-
-    let debtsArray: Array<{ userId: string; name: string; amount: number }>;
-    let groupTransfers: Array<{ fromUserId: string; toUserId: string; amount: number }>;
-
-    if (group.simplifyDebts) {
-      const balances = buildNetBalances(activeMembers, relevantExpenses, relevantSettlements);
-      groupTransfers = simplifyGroupDebts(balances);
-      debtsArray = getUserDebtSummaries(user.id, activeMembers, groupTransfers);
-    } else {
-      const pairwiseDebts: Record<string, { userId: string; name: string; amount: number }> = {};
-
-      members.forEach((member) => {
-        if (member.userId !== user.id) {
-          pairwiseDebts[member.userId] = {
-            userId: member.userId,
-            name: displayName(member.user),
-            amount: 0,
-          };
-        }
-      });
-
-      expenses.forEach((exp) => {
-        if (!activeMemberIds.has(exp.paidById)) {
-          return;
-        }
-
-        if (exp.paidById === user.id) {
-          exp.splits.forEach((split) => {
-            if (
-              activeMemberIds.has(split.userId) &&
-              split.userId !== user.id &&
-              pairwiseDebts[split.userId]
-            ) {
-              pairwiseDebts[split.userId].amount += split.amount;
-            }
-          });
-        } else {
-          const mySplit = exp.splits.find((split) => split.userId === user.id);
-          if (mySplit && pairwiseDebts[exp.paidById]) {
-            pairwiseDebts[exp.paidById].amount -= mySplit.amount;
-          }
-        }
-      });
-
-      settlements.forEach((settlement) => {
-        if (!activeMemberIds.has(settlement.payerId) || !activeMemberIds.has(settlement.receiverId)) {
-          return;
-        }
-
-        if (settlement.payerId === user.id) {
-          if (pairwiseDebts[settlement.receiverId]) {
-            pairwiseDebts[settlement.receiverId].amount += settlement.amount;
-          }
-        } else if (settlement.receiverId === user.id) {
-          if (pairwiseDebts[settlement.payerId]) {
-            pairwiseDebts[settlement.payerId].amount -= settlement.amount;
-          }
-        }
-      });
-
-      debtsArray = Object.values(pairwiseDebts).filter((debt) => Math.abs(debt.amount) > 0.01);
-      groupTransfers = buildPairwiseTransfers(activeMembers, relevantExpenses, relevantSettlements);
-    }
-
-    // Simplified groups settle along the suggested transfers, so there the payee is the transfer target.
-    const payeeIds = new Set(
-      group.simplifyDebts
-        ? groupTransfers
-            .filter((transfer) => transfer.fromUserId === user.id && transfer.amount > 0.01)
-            .map((transfer) => transfer.toUserId)
-        : debtsArray.filter((debt) => debt.amount < -0.01).map((debt) => debt.userId)
-    );
     const upiCandidateIds = members
       .filter((member) => !member.user.isPlaceholder && member.user.upiId && payeeIds.has(member.userId))
       .map((member) => member.userId);
@@ -361,8 +280,7 @@ export async function GET(
       return { ...member, user: { ...member.user, upiId: canSeeUpi ? member.user.upiId : null } };
     });
 
-    const groupDebts = describeTransfers(activeMembers, groupTransfers);
-    const groupResult = { ...group, members: visibleMembers, expenses, settlements, debts: debtsArray, groupDebts };
+    const groupResult = { ...group, members: visibleMembers, expenses, settlements, debts, groupDebts };
     await setCache(cacheKey, groupResult, 120);
     return NextResponse.json(groupResult);
   } catch (error) {
@@ -385,39 +303,66 @@ export async function DELETE(
     });
     if (!user) return NextResponse.json({ message: "User not found" }, { status: 404 });
 
-    const group = await prisma.group.findUnique({ where: { id: groupId }, select: { id: true } });
-    if (!group) return NextResponse.json({ message: "Group not found" }, { status: 404 });
+    const { participantIds, realMemberIds } = await prisma.$transaction(async (tx) => {
+      // Non-members get the same 404 as a missing group, so the answer reveals nothing.
+      const locked = await lockGroupForUpdate(tx, groupId);
+      if (!locked) throw new RequestError(GROUP_NOT_FOUND, 404);
 
-    const membership = await prisma.groupMember.findUnique({
-      where: {
-        groupId_userId: {
-          groupId,
-          userId: user.id,
+      const membership = await tx.groupMember.findUnique({
+        where: { groupId_userId: { groupId, userId: user.id } },
+        select: { role: true },
+      });
+      if (!membership) throw new RequestError(GROUP_NOT_FOUND, 404);
+      if (membership.role !== "ADMIN") {
+        throw new RequestError("Only group admins can delete this group", 403);
+      }
+
+      const ledger = await loadGroupLedger(tx, groupId);
+      if (!isGroupSettled(ledger)) throw groupUnsettledError();
+
+      const groupMembers = await tx.groupMember.findMany({
+        where: { groupId },
+        select: { userId: true, user: { select: { isPlaceholder: true } } },
+      });
+
+      // Guests cascade with the group; one still referenced outside it (legacy rows) is detached
+      // instead, so the RESTRICT foreign keys keep that outside history intact.
+      const outside = { OR: [{ groupId: null }, { groupId: { not: groupId } }] };
+      const detached = await tx.user.findMany({
+        where: {
+          placeholderGroupId: groupId,
+          OR: [
+            { expensesPaid: { some: outside } },
+            { expenseSplits: { some: { expense: outside } } },
+            { settlementsSent: { some: outside } },
+            { settlementsReceived: { some: outside } },
+            { memberships: { some: { groupId: { not: groupId } } } },
+          ],
         },
-      },
-      select: {
-        role: true,
-      },
-    });
+        select: { id: true },
+      });
+      if (detached.length > 0) {
+        await tx.user.updateMany({
+          where: { id: { in: detached.map((guest) => guest.id) } },
+          data: { placeholderGroupId: null },
+        });
+      }
 
-    if (!membership) {
-      return NextResponse.json({ message: "You are not a member of this group" }, { status: 403 });
-    }
-
-    if (membership.role !== "ADMIN") {
-      return NextResponse.json({ message: "Only group admins can delete this group" }, { status: 403 });
-    }
-
-    const memberIds = await prisma.$transaction(async (tx) => {
-      const groupMembers = await tx.groupMember.findMany({ where: { groupId }, select: { userId: true } });
+      // ExpenseSplit/Settlement user FKs are RESTRICT and guest users cascade from Group, so relying on cascade order breaks.
+      await tx.expense.deleteMany({ where: { groupId } });
+      await tx.settlement.deleteMany({ where: { groupId } });
       const { count } = await tx.group.deleteMany({ where: { id: groupId } });
-      // Two concurrent deletes: the loser finds nothing left to delete.
-      if (count === 0) throw new RequestError("Group not found", 404);
-      return groupMembers.map((member) => member.userId);
-    });
+      if (count === 0) throw new RequestError(GROUP_NOT_FOUND, 404);
+
+      return {
+        participantIds: Array.from(new Set([...ledger.participantIds, ...groupMembers.map((member) => member.userId)])),
+        realMemberIds: groupMembers.filter((member) => !member.user.isPlaceholder).map((member) => member.userId),
+      };
+    }, GROUP_TX_OPTIONS);
 
     // After the commit, with ids captured before the cascade, so a racing read can't re-cache the group.
-    await invalidateGroupCaches(groupId, memberIds);
+    await notifyGroupChanged(groupId, "GROUP_DELETED", { departedUserIds: participantIds });
+    await Promise.all(realMemberIds.map((memberId) => publishUserEvent(memberId, "GROUP_DELETED", { groupId })));
     return NextResponse.json({ message: "Group deleted successfully" }, { status: 200 });
   } catch (error) {
     return errorResponse("Delete group error", error);
@@ -435,12 +380,10 @@ export async function PUT(
     const body = await readJsonObject(req);
     if (!body) return invalidBody();
 
-    const { name, isArchived, simplifyDebts } = body;
-    if (name !== undefined && name !== null && typeof name !== "string") {
-      return NextResponse.json({ message: "Group name is required" }, { status: 400 });
-    }
-    // A blank name means "no rename", so a group can never be renamed to "".
-    const newName = typeof name === "string" && name.trim() ? name.trim() : null;
+    const rawName = body.name ?? undefined;
+    if (rawName !== undefined && typeof rawName !== "string") throw new RequestError("Group name must be text");
+    const isArchived = parseOptionalBoolean(body.isArchived, "isArchived");
+    const simplifyDebts = parseOptionalBoolean(body.simplifyDebts, "simplifyDebts");
 
     const { groupId } = await params;
 
@@ -450,84 +393,88 @@ export async function PUT(
     });
     if (!user) return NextResponse.json({ message: "User not found" }, { status: 404 });
 
-    const group = await prisma.group.findUnique({ where: { id: groupId } });
-    if (!group) return NextResponse.json({ message: "Group not found" }, { status: 404 });
-
-    const membership = await prisma.groupMember.findUnique({
-      where: {
-        groupId_userId: {
-          groupId,
-          userId: user.id,
-        },
-      },
-      select: {
-        role: true,
-      },
-    });
-
-    if (!membership) {
-      return NextResponse.json({ message: "You are not a member of this group" }, { status: 403 });
-    }
-
-    if (membership.role !== "ADMIN") {
-      return NextResponse.json({ message: "Only group admins can edit this group" }, { status: 403 });
-    }
-
     const actorName = displayName(user);
 
-    const updatedGroup = await prisma.$transaction(async (tx) => {
+    const { group: updatedGroup, changed } = await prisma.$transaction(async (tx) => {
+      const locked = await lockGroupForUpdate(tx, groupId);
+      if (!locked) throw new RequestError(GROUP_NOT_FOUND, 404);
+
+      const membership = await tx.groupMember.findUnique({
+        where: { groupId_userId: { groupId, userId: user.id } },
+        select: { role: true },
+      });
+      if (!membership) throw new RequestError(GROUP_NOT_FOUND, 404);
+      if (membership.role !== "ADMIN") {
+        throw new RequestError("Only group admins can edit this group", 403);
+      }
+
+      const group = await tx.group.findUnique({ where: { id: groupId } });
+      if (!group) throw new RequestError(GROUP_NOT_FOUND, 404);
+
+      // The settings form resends the stored name with every toggle; a name saved before the 100-character
+      // cap and whitespace collapsing is unchanged, not a rename. A blank (or invisible-only) name means
+      // "no rename", so a group can never be renamed to "".
+      const newName =
+        rawName === undefined || rawName.trim() === group.name.trim()
+          ? undefined
+          : cleanText(rawName, { field: "Group name", max: LIMITS.NAME_MAX });
+
       const updateData: { name?: string; isArchived?: boolean; simplifyDebts?: boolean } = {};
-      if (newName) updateData.name = newName;
-      if (typeof isArchived === "boolean") updateData.isArchived = isArchived;
-      if (typeof simplifyDebts === "boolean") updateData.simplifyDebts = simplifyDebts;
+      if (newName !== undefined && newName !== group.name) updateData.name = newName;
+      if (isArchived !== undefined && isArchived !== group.isArchived) updateData.isArchived = isArchived;
+      if (simplifyDebts !== undefined && simplifyDebts !== group.simplifyDebts) updateData.simplifyDebts = simplifyDebts;
+
+      // Same-value toggles and an empty body are a 200 no-op: nothing written, nothing published.
+      if (Object.keys(updateData).length === 0) return { group, changed: false };
+
+      if (updateData.simplifyDebts === false) {
+        await assertNoFormerMemberResidue(tx, groupId);
+      }
 
       const updated = await tx.group.update({
         where: { id: groupId },
         data: updateData,
       });
 
-      if (newName && newName !== group.name) {
+      if (updateData.name !== undefined) {
         await tx.activity.create({
           data: {
             type: "GROUP_RENAMED",
-            message: `${actorName} renamed the group to "${newName}"`,
-            groupId: groupId,
-            userId: user.id,
-            metadata: { oldName: group.name, newName }
-          }
-        });
-      }
-
-      if (isArchived === true && !group.isArchived) {
-        await tx.activity.create({
-          data: {
-            type: "GROUP_ARCHIVED",
-            message: `${actorName} archived the group "${updated.name}"`,
-            groupId: groupId,
-            userId: user.id,
-          }
-        });
-      }
-
-      if (typeof simplifyDebts === "boolean" && simplifyDebts !== group.simplifyDebts) {
-        await tx.activity.create({
-          data: {
-            type: "GROUP_SIMPLIFICATION_UPDATED",
-            message: `${actorName} ${simplifyDebts ? "enabled" : "disabled"} simplified debt view in "${updated.name}"`,
+            message: `${actorName} renamed the group to "${updateData.name}"`,
             groupId,
             userId: user.id,
-            metadata: { simplifyDebts },
+            metadata: { oldName: group.name, newName: updateData.name },
           },
         });
       }
 
-      return updated;
-    });
+      if (updateData.isArchived !== undefined) {
+        await tx.activity.create({
+          data: {
+            type: updateData.isArchived ? "GROUP_ARCHIVED" : "GROUP_UNARCHIVED",
+            message: `${actorName} ${updateData.isArchived ? "archived" : "unarchived"} the group "${updated.name}"`,
+            groupId,
+            userId: user.id,
+          },
+        });
+      }
 
-    await Promise.all([
-      publishGroupEvent(groupId, "GROUP_UPDATED"),
-      invalidateGroupCaches(groupId),
-    ]);
+      if (updateData.simplifyDebts !== undefined) {
+        await tx.activity.create({
+          data: {
+            type: "GROUP_SIMPLIFICATION_UPDATED",
+            message: `${actorName} ${updateData.simplifyDebts ? "enabled" : "disabled"} simplified debt view in "${updated.name}"`,
+            groupId,
+            userId: user.id,
+            metadata: { simplifyDebts: updateData.simplifyDebts },
+          },
+        });
+      }
+
+      return { group: updated, changed: true };
+    }, GROUP_TX_OPTIONS);
+
+    if (changed) await notifyGroupChanged(groupId, "GROUP_UPDATED");
 
     return NextResponse.json(updatedGroup, { status: 200 });
   } catch (error) {

@@ -3,9 +3,9 @@ import { randomUUID } from "crypto";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { findUserByEmailWithSelect } from "@/lib/users";
-import { invalidBody, logRouteError, readJsonObject } from "@/lib/http";
-
-const MAX_NAME_LENGTH = 60;
+import { errorResponse, invalidBody, logRouteError, readJsonObject } from "@/lib/http";
+import { beginIdempotent } from "@/lib/idempotency";
+import { LIMITS, cleanText } from "@/lib/validation";
 
 export async function GET() {
   try {
@@ -45,38 +45,38 @@ export async function POST(req: Request) {
     const body = await readJsonObject(req);
     if (!body) return invalidBody();
 
+    const name = cleanText(body.name, { field: "Name", max: LIMITS.NAME_MAX, required: true });
+
     const user = await findUserByEmailWithSelect(session.user.email, { id: true });
 
     if (!user) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
 
-    if (!name) {
-      return NextResponse.json({ message: "A name is required" }, { status: 400 });
+    let guest;
+    try {
+      guest = await prisma.user.create({
+        data: {
+          name,
+          email: `placeholder+${randomUUID()}@splitkaro.local`,
+          isPlaceholder: true,
+          placeholderOwnerId: user.id,
+        },
+        select: { id: true, name: true },
+      });
+    } catch (error) {
+      if (idem.kind === "claimed") await idem.release();
+      throw error;
     }
 
-    if (name.length > MAX_NAME_LENGTH) {
-      return NextResponse.json(
-        { message: `Name must be ${MAX_NAME_LENGTH} characters or fewer` },
-        { status: 400 }
-      );
-    }
+    const responseBody = { guest };
+    if (idem.kind === "claimed") await idem.complete(201, responseBody);
 
-    const guest = await prisma.user.create({
-      data: {
-        name,
-        email: `placeholder+${randomUUID()}@splitkaro.local`,
-        isPlaceholder: true,
-        placeholderOwnerId: user.id,
-      },
-      select: { id: true, name: true },
-    });
-
-    return NextResponse.json({ guest }, { status: 201 });
+    return NextResponse.json(responseBody, { status: 201 });
   } catch (error) {
-    logRouteError("Create solo guest error", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Create solo guest error", error);
   }
 }

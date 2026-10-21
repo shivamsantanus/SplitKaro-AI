@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
-import { groupExpenseService } from "@/lib/group-expense-service";
-import { publishGroupEvent } from "@/lib/realtime";
+import { groupExpenseService, notifyGroupExpenseCreated } from "@/lib/group-expense-service";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { beginIdempotent } from "@/lib/idempotency";
 
 export async function GET(
   req: Request,
@@ -33,6 +33,7 @@ export async function GET(
   }
 }
 
+// Legacy twin of POST /api/expenses with a groupId: same service, lock, idempotency and fan-out.
 export async function POST(
   req: Request,
   { params }: { params: Promise<{ groupId: string }> }
@@ -57,22 +58,33 @@ export async function POST(
     }
 
     const { groupId } = await params;
-    const { amount, description, paidById, splits, category } = body;
+    const { amount, description, paidById, splits, category, transactionDate } = body;
 
-    const expense = await groupExpenseService.create({
-      groupId,
-      requesterId: user.id,
-      actorName: user.name,
-      amount,
-      description,
-      paidById,
-      splits,
-      category,
-    });
+    const idem = await beginIdempotent(req, user.id, body);
+    if (idem.kind === "respond") return idem.response;
+    const claim = idem.kind === "claimed" ? idem : null;
 
-    await publishGroupEvent(groupId, "EXPENSE_ADDED");
+    try {
+      const expense = await groupExpenseService.create({
+        groupId,
+        requesterId: user.id,
+        actorName: user.name,
+        amount,
+        description,
+        paidById,
+        splits,
+        category,
+        transactionDate,
+      });
 
-    return NextResponse.json(expense, { status: 201 });
+      await claim?.complete(201, expense);
+      await notifyGroupExpenseCreated(groupId);
+
+      return NextResponse.json(expense, { status: 201 });
+    } catch (error) {
+      await claim?.release();
+      throw error;
+    }
   } catch (error) {
     return errorResponse("Group expense create error", error);
   }

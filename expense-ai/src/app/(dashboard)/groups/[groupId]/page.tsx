@@ -20,6 +20,8 @@ import { UpiPickerSheet } from "@/components/ui/UpiPickerSheet"
 import { useToast } from "@/hooks/useToast"
 import { useLanguage } from "@/contexts/LanguageContext"
 import { usePaymentReturn, savePendingPayment } from "@/hooks/usePaymentReturn"
+import { DESCRIPTION_MAX_LENGTH, IDEMPOTENCY_KEY_REUSED, NAME_MAX_LENGTH, TRANSACTION_DATE_MIN, createRequestHeaders, readApiError, transactionDateMax } from "@/lib/api-client"
+import { useSubmitGuard } from "@/hooks/useSubmitGuard"
 import type { PendingPayment } from "@/hooks/usePaymentReturn"
 import {
   ArrowLeft,
@@ -77,6 +79,8 @@ type BrowserSpeechRecognition = {
 type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
 
 const MAX_PARSE_MESSAGE_LENGTH = 1000;
+// The server rounds balances to paise, so anything from half a paisa up is a real row the user must be able to settle.
+const BALANCE_EPSILON = 0.005;
 
 type FriendOption = {
   id: string;
@@ -187,6 +191,8 @@ export default function GroupDetailPage() {
   const [settlePayerId, setSettlePayerId] = useState("")
   const [settleReceiverId, setSettleReceiverId] = useState("")
   const [settleAmount, setSettleAmount] = useState("")
+  const [settleCounterpartyName, setSettleCounterpartyName] = useState("")
+  const [settleFormerCap, setSettleFormerCap] = useState<number | null>(null)
   const [isListening, setIsListening] = useState(false)
 
   // Guest ("placeholder") members
@@ -195,7 +201,7 @@ export default function GroupDetailPage() {
   const [isAddingGuest, setIsAddingGuest] = useState(false)
   const [guestError, setGuestError] = useState("")
   const [manageGuest, setManageGuest] = useState<{ memberId: string; name: string } | null>(null)
-  const [guestBalances, setGuestBalances] = useState<{ userId: string; name: string; amount: number }[] | null>(null)
+  const [guestBalances, setGuestBalances] = useState<{ userId: string; name: string; amount: number; isFormerMember?: boolean }[] | null>(null)
   const [loadingGuestBalances, setLoadingGuestBalances] = useState(false)
   const [settlingGuestBalanceId, setSettlingGuestBalanceId] = useState<string | null>(null)
 
@@ -212,6 +218,20 @@ export default function GroupDetailPage() {
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null)
   const transcriptRef = useRef("")
   const hadErrorRef = useRef(false)
+  const expenseGuard = useSubmitGuard()
+  const settleGuard = useSubmitGuard()
+  const memberGuard = useSubmitGuard()
+  const guestGuard = useSubmitGuard()
+  const guestSettleGuard = useSubmitGuard()
+
+  // Each opening of a form is a new logical submission; retries while it stays open reuse the key.
+  useEffect(() => {
+    if (showExpenseModal) expenseGuard.reset()
+  }, [showExpenseModal, expenseGuard])
+
+  useEffect(() => {
+    if (showSettleModal) settleGuard.reset()
+  }, [showSettleModal, settleGuard])
 
   const applyParsedSuggestion = useCallback((suggestion: {
     amount: number;
@@ -259,7 +279,9 @@ export default function GroupDetailPage() {
     setTargetEmail("")
     setSelectedMemberEmails([])
     setMemberError("")
-  }, [showMemberModal])
+    memberGuard.reset()
+    guestGuard.reset()
+  }, [showMemberModal, memberGuard, guestGuard])
 
   const handleUpdateGroup = async () => {
     if (!editGroupName.trim()) return;
@@ -274,19 +296,24 @@ export default function GroupDetailPage() {
         setShowSettingsModal(false);
         invalidateGroup();
       } else {
-         setNotice({
-           title: "Couldn’t Update Group",
-           message: "You might not have permission to update this group.",
-         })
+        const { message } = await readApiError(response)
+        setNotice({ title: t("groupDetail.errors.updateGroupTitle"), message: message || t("groupDetail.errors.updateGroup") })
       }
-    } catch (err) {
-      console.error("Failed to update group", err);
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setIsSaving(false);
     }
   }
 
   const handleDeleteGroup = () => setShowDeleteGroupConfirm(true)
+
+  // A refused delete/leave/remove must leave the rows that block it on screen: refetch, and open the other-members list.
+  const revealOpenBalances = (closeSettings: boolean) => {
+    invalidateGroup()
+    setShowWhoOwes(true)
+    if (closeSettings) setShowSettingsModal(false)
+  }
 
   const confirmDeleteGroup = async () => {
     setIsSaving(true);
@@ -297,13 +324,15 @@ export default function GroupDetailPage() {
       if (response.ok) {
         router.push("/dashboard/groups");
       } else {
+        const { message, code } = await readApiError(response)
+        if (code === "GROUP_UNSETTLED") revealOpenBalances(true)
         setNotice({
-          title: "Couldn’t Delete Group",
-          message: "You might not have permission to delete this group.",
+          title: t("groupDetail.errors.deleteGroupTitle"),
+          message: code === "GROUP_UNSETTLED" ? t("groupDetail.errors.groupUnsettled") : message || t("groupDetail.errors.deleteGroup"),
         })
       }
-    } catch (err) {
-      console.error("Failed to delete group", err);
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setIsSaving(false);
       setShowDeleteGroupConfirm(false);
@@ -321,14 +350,11 @@ export default function GroupDetailPage() {
       if (response.ok) {
         router.push("/dashboard/groups");
       } else {
-        const data = await response.json()
-        setNotice({
-          title: "Couldn’t Archive Group",
-          message: data.message || "The group could not be archived right now.",
-        })
+        const { message } = await readApiError(response)
+        setNotice({ title: t("groupDetail.errors.archiveGroupTitle"), message: message || t("groupDetail.errors.archiveGroup") })
       }
-    } catch (err) {
-      console.error("Failed to archive group", err);
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setIsSaving(false);
     }
@@ -343,17 +369,14 @@ export default function GroupDetailPage() {
         body: JSON.stringify({ role: "ADMIN" }),
       })
 
-      const data = await response.json()
       if (response.ok) {
         invalidateGroup()
       } else {
-        setNotice({
-          title: "Couldn’t Update Role",
-          message: data.message || "The member role could not be updated.",
-        })
+        const { message } = await readApiError(response)
+        setNotice({ title: t("groupDetail.errors.updateRoleTitle"), message: message || t("groupDetail.errors.updateRole") })
       }
-    } catch (error) {
-      console.error("Failed to promote member", error)
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setIsSaving(false)
     }
@@ -366,17 +389,15 @@ export default function GroupDetailPage() {
         method: "DELETE",
       })
 
-      const data = await response.json()
       if (response.ok) {
         invalidateGroup()
       } else {
-        setNotice({
-          title: "Couldn’t Remove Member",
-          message: data.message || "The member could not be removed.",
-        })
+        const { message, code } = await readApiError(response)
+        if (code === "MEMBER_UNSETTLED") revealOpenBalances(false)
+        setNotice({ title: t("groupDetail.errors.removeMemberTitle"), message: message || t("groupDetail.errors.removeMember") })
       }
-    } catch (error) {
-      console.error("Failed to remove member", error)
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setIsSaving(false)
     }
@@ -389,17 +410,15 @@ export default function GroupDetailPage() {
         method: "POST",
       })
 
-      const data = await response.json()
       if (response.ok) {
         router.push("/dashboard/groups")
       } else {
-        setNotice({
-          title: "Couldn’t Leave Group",
-          message: data.message || "You couldn’t leave the group right now.",
-        })
+        const { message, code } = await readApiError(response)
+        if (code === "MEMBER_UNSETTLED") revealOpenBalances(false)
+        setNotice({ title: t("groupDetail.errors.leaveGroupTitle"), message: message || t("groupDetail.errors.leaveGroup") })
       }
-    } catch (error) {
-      console.error("Failed to leave group", error)
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setIsSaving(false)
     }
@@ -423,15 +442,26 @@ export default function GroupDetailPage() {
     }
   }
 
+  const settleErrorMessage = (code: string | undefined, message: string | undefined) => {
+    if (code === IDEMPOTENCY_KEY_REUSED) return t("common.alreadySubmitted")
+    if (code === "FORMER_MEMBER_SETTLEMENT_TOO_LARGE") return t("groupDetail.errors.formerMemberTooLarge")
+    if (code === "FORMER_MEMBER_SETTLEMENT_DIRECTION") return t("groupDetail.errors.formerMemberDirection")
+    return message || t("groupDetail.errors.settle")
+  }
+
   const handleSettleUp = async () => {
     if (!settleAmount || parseFloat(settleAmount) <= 0) return;
     const amount = parseFloat(settleAmount);
     const currentUserId = (session?.user as any)?.id as string;
+    const idempotencyKey = settleGuard.start()
+    if (!idempotencyKey) return
     setIsSaving(true);
+    let succeeded = false
+    let errorCode: string | undefined
     try {
       const response = await fetch("/api/settlements", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({
           amount,
           groupId: isSoloGroup ? null : groupId,
@@ -440,6 +470,7 @@ export default function GroupDetailPage() {
         }),
       });
       if (response.ok) {
+        succeeded = true
         const newSettlement = await response.json();
 
         // Cancel any in-flight refetches before the optimistic update
@@ -462,7 +493,7 @@ export default function GroupDetailPage() {
               }
               return debt;
             })
-            .filter((debt: any) => Math.abs(debt.amount) > 0.01);
+            .filter((debt: any) => Math.abs(debt.amount) >= BALANCE_EPSILON);
 
           return {
             ...old,
@@ -475,16 +506,25 @@ export default function GroupDetailPage() {
         setSettleAmount("");
         // Background refetch to sync debts that involve simplifyDebts recalculation
         invalidateGroup();
+      } else {
+        const { message, code } = await readApiError(response)
+        errorCode = code
+        setNotice({ title: t("groupDetail.errors.settleTitle"), message: settleErrorMessage(code, message) })
       }
-    } catch (err) {
-      console.error("Settlement failed", err);
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
+      settleGuard.finish(succeeded, errorCode)
       setIsSaving(false);
     }
   }
 
   const openSettleModal = (debt: any) => {
     const currentUserId = (session?.user as any)?.id as string
+    setSettleCounterpartyName(debt.name || t("groupDetail.someone"))
+    // Someone who left can only be settled up to the balance shown; the server enforces the same cap.
+    const isFormer = debt.isFormerMember === true && !group?.members.some((m: { userId: string }) => m.userId === debt.userId)
+    setSettleFormerCap(isFormer ? Math.abs(debt.amount) : null)
 
     if (debt.amount > 0) {
       // They owe me — I'm receiving; use the manual settle modal
@@ -503,8 +543,9 @@ export default function GroupDetailPage() {
     const receiverName   = (receiverMember?.user?.name as string | undefined) || debt.name || "them"
 
     // Guests have no account and can never receive via UPI — always settle manually.
+    // A former member has no member row, so there is no UPI ID to look up and nothing to warn about.
     if (receiverIsPlaceholder || !receiverUpiId) {
-      if (!receiverIsPlaceholder) {
+      if (!receiverIsPlaceholder && !debt.isFormerMember) {
         showToast(t("groupDetail.upiUnavailable"), "info")
       }
       // Fall back to manual settle
@@ -545,6 +586,8 @@ export default function GroupDetailPage() {
     if (!upiTarget) return
     const currentUserId = (session?.user as any)?.id as string
     setUpiPickerOpen(false)
+    setSettleFormerCap(null)
+    setSettleCounterpartyName(upiTarget.receiverName)
     setSettlePayerId(currentUserId)
     setSettleReceiverId(upiTarget.receiverId)
     setSettleAmount(upiTarget.amount.toString())
@@ -689,7 +732,8 @@ export default function GroupDetailPage() {
     if (!amount || !description) return
 
     if (activeSplitMembers.length === 0) {
-       return alert("You must select at least one person to split the expense with.");
+       setNotice({ title: t("groupDetail.errors.saveExpenseTitle"), message: t("groupDetail.errors.selectSplitMember") })
+       return
     }
 
     let splitsToSave: any[] = [];
@@ -705,12 +749,19 @@ export default function GroupDetailPage() {
        }));
        const totalCustom = splitsToSave.reduce((sum, s) => sum + s.amount, 0);
        if (Math.abs(totalCustom - parsedAmount) > 0.1) {
-          alert(`Custom split total (₹${totalCustom}) does not match the expense amount (₹${parsedAmount}). Please adjust.`);
+          setNotice({
+            title: t("groupDetail.errors.splitMismatchTitle"),
+            message: t("groupDetail.addExpenseModal.splitMismatch", { totalEntered: totalCustom.toFixed(2), amount: parsedAmount.toFixed(2) }),
+          })
           return;
        }
     }
 
+    const idempotencyKey = expenseGuard.start()
+    if (!idempotencyKey) return
     setIsSaving(true)
+    let succeeded = false
+    let errorCode: string | undefined
 
     try {
       const url = editingExpenseId ? `/api/expenses/${editingExpenseId}` : "/api/expenses"
@@ -718,7 +769,7 @@ export default function GroupDetailPage() {
 
       const response = await fetch(url, {
         method,
-        headers: { "Content-Type": "application/json" },
+        headers: editingExpenseId ? { "Content-Type": "application/json" } : createRequestHeaders(idempotencyKey),
         body: JSON.stringify({
           amount: parsedAmount,
           description,
@@ -731,6 +782,7 @@ export default function GroupDetailPage() {
       })
 
       if (response.ok) {
+        succeeded = true
         const savedExpense = await response.json();
         const currentUserId = (session?.user as any)?.id as string;
         const payerId = paidByUserId || currentUserId;
@@ -782,12 +834,16 @@ export default function GroupDetailPage() {
         // Background refetch so debts are recalculated from the real server data
         invalidateGroup()
       } else {
-        const errData = await response.json().catch(() => ({}))
-        console.error("Failed to add/update expense", response.status, errData)
+        const { message, code } = await readApiError(response)
+        errorCode = code
+        setNotice({ title: t("groupDetail.errors.saveExpenseTitle"), message: code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || t("groupDetail.errors.saveExpense") })
+        // A 409 (someone in it left) or 404 (deleted meanwhile) means the cached list is stale; a 422 means an earlier attempt was saved.
+        if (response.status === 404 || response.status === 409 || code === IDEMPOTENCY_KEY_REUSED) invalidateGroup()
       }
-    } catch (err) {
-      console.error("Expense creation failed", err)
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
+      expenseGuard.finish(succeeded, errorCode)
       setIsSaving(false)
     }
   }
@@ -814,10 +870,14 @@ export default function GroupDetailPage() {
       const response = await fetch(`/api/expenses/${expenseIdToDelete}`, { method: "DELETE" });
       // Refresh debts on success; restore list on failure — cache is cleared before this response arrives
       invalidateGroup();
-      if (!response.ok) console.error("Delete expense failed", response.status);
-    } catch (err) {
+      // 404 means a concurrent delete already removed it, which is what the user wanted.
+      if (!response.ok && response.status !== 404) {
+        const { message } = await readApiError(response)
+        setNotice({ title: t("groupDetail.errors.deleteExpenseTitle"), message: message || t("groupDetail.errors.deleteExpense") })
+      }
+    } catch {
       invalidateGroup();
-      console.error("Failed to delete expense", err);
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     }
   }
 
@@ -832,19 +892,24 @@ export default function GroupDetailPage() {
     )
 
     if (emails.length === 0) return
+    const idempotencyKey = memberGuard.start()
+    if (!idempotencyKey) return
     setIsAddingMember(true)
     setMemberError("")
+    let succeeded = false
+    let errorCode: string | undefined
 
     try {
       const response = await fetch(`/api/groups/${groupId}/members`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({ emails }),
       })
 
-      const data = await response.json()
+      const data = await response.json().catch(() => ({}))
 
       if (response.ok) {
+        succeeded = true
         setTargetEmail("")
         setSelectedMemberEmails([])
         setShowMemberModal(false)
@@ -852,12 +917,18 @@ export default function GroupDetailPage() {
       } else {
         // The server only words the error in the plural when several addresses were sent, so name the failing ones then.
         const failedEmails = emails.length > 1 && Array.isArray(data.emails) && data.emails.length > 0 ?`: ${data.emails.join(", ")}` : ""
-        setMemberError((data.message || "Failed to add member") + failedEmails)
+        errorCode = typeof data.code === "string" ? data.code : undefined
+        setMemberError(
+          errorCode === IDEMPOTENCY_KEY_REUSED
+            ? t("common.alreadySubmitted")
+            : (typeof data.message === "string" && data.message ? data.message : t("groupDetail.errors.addMember")) + failedEmails
+        )
+        if (errorCode === IDEMPOTENCY_KEY_REUSED) invalidateGroup()
       }
-    } catch (err) {
-      setMemberError("An error occurred")
-      console.error("Error adding member:", err);
+    } catch {
+      setMemberError(t("common.connectionError"))
     } finally {
+      memberGuard.finish(succeeded, errorCode)
       setIsAddingMember(false)
     }
   }
@@ -881,29 +952,35 @@ export default function GroupDetailPage() {
     // before submitting.
     const names = [...guestNames, ...(guestName.trim() ? [guestName.trim()] : [])]
     if (names.length === 0) return
+    const idempotencyKey = guestGuard.start()
+    if (!idempotencyKey) return
     setIsAddingGuest(true)
     setGuestError("")
+    let succeeded = false
+    let errorCode: string | undefined
 
     try {
       const response = await fetch(`/api/groups/${groupId}/members/placeholder`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({ names }),
       })
 
-      const data = await response.json()
-
       if (response.ok) {
+        succeeded = true
         resetGuestForm()
         setShowMemberModal(false)
         invalidateGroup()
       } else {
-        setGuestError(data.message || "Failed to add guests")
+        const { message, code } = await readApiError(response)
+        errorCode = code
+        setGuestError(code === IDEMPOTENCY_KEY_REUSED ? t("common.alreadySubmitted") : message || t("groupDetail.errors.addGuests"))
+        if (code === IDEMPOTENCY_KEY_REUSED) invalidateGroup()
       }
-    } catch (err) {
-      setGuestError("An error occurred")
-      console.error("Error adding guests:", err)
+    } catch {
+      setGuestError(t("common.connectionError"))
     } finally {
+      guestGuard.finish(succeeded, errorCode)
       setIsAddingGuest(false)
     }
   }
@@ -912,25 +989,24 @@ export default function GroupDetailPage() {
     setLoadingGuestBalances(true)
     try {
       const response = await fetch(`/api/groups/${groupId}/members/${memberId}/balances`)
-      const data = await response.json()
       if (response.ok) {
+        const data = await response.json()
         setGuestBalances(data.balances || [])
       } else {
         setGuestBalances([])
-        setNotice({
-          title: "Couldn’t Load Balances",
-          message: data.message || "The guest’s balances could not be loaded.",
-        })
+        const { message } = await readApiError(response)
+        setNotice({ title: t("groupDetail.errors.loadBalancesTitle"), message: message || t("groupDetail.errors.loadBalances") })
       }
-    } catch (error) {
+    } catch {
       setGuestBalances([])
-      console.error("Failed to load guest balances", error)
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
       setLoadingGuestBalances(false)
     }
   }
 
   const openManageGuest = (memberId: string, name: string) => {
+    guestSettleGuard.reset()
     setManageGuest({ memberId, name })
     setGuestBalances(null)
     loadGuestBalances(memberId)
@@ -946,26 +1022,32 @@ export default function GroupDetailPage() {
     const payerId = balance.amount > 0 ? balance.userId : manageGuest.memberId
     const receiverId = balance.amount > 0 ? manageGuest.memberId : balance.userId
 
+    // Each row is its own submission; a retry of the same row keeps its key.
+    const idempotencyKey = guestSettleGuard.start(balance.userId)
+    if (!idempotencyKey) return
     setSettlingGuestBalanceId(balance.userId)
+    let succeeded = false
+    let errorCode: string | undefined
     try {
       const response = await fetch(`/api/groups/${groupId}/settlements`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: createRequestHeaders(idempotencyKey),
         body: JSON.stringify({ amount, payerId, receiverId }),
       })
-      const data = await response.json()
       if (response.ok) {
+        succeeded = true
         await loadGuestBalances(manageGuest.memberId)
         invalidateGroup()
       } else {
-        setNotice({
-          title: "Couldn’t Record Settlement",
-          message: data.message || "The settlement could not be recorded.",
-        })
+        const { message, code } = await readApiError(response)
+        errorCode = code
+        setNotice({ title: t("groupDetail.errors.settleTitle"), message: settleErrorMessage(code, message) })
+        if (code === IDEMPOTENCY_KEY_REUSED) await loadGuestBalances(manageGuest.memberId)
       }
-    } catch (error) {
-      console.error("Failed to settle guest balance", error)
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
     } finally {
+      guestSettleGuard.finish(succeeded, errorCode)
       setSettlingGuestBalanceId(null)
     }
   }
@@ -1068,6 +1150,10 @@ export default function GroupDetailPage() {
   const otherMemberDebts = ((groupData?.groupDebts ?? []) as any[]).filter(
     (debt) => debt.fromUserId !== currentUserId && debt.toUserId !== currentUserId
   )
+  const currentMemberIds = new Set<string>(group.members.map((member: { userId: string }) => member.userId))
+  // Rows involving someone who left carry isFormerMember; only the side that is no longer a member gets the marker.
+  const formerMarker = (userId: string, isFormerMember: unknown) =>
+    isFormerMember === true && !currentMemberIds.has(userId) ? ` ${t("groupDetail.formerMember")}` : ""
   const currentMemberEmails = new Set(
     group.members.map((member: any) => String(member.user.email).toLowerCase())
   )
@@ -1151,7 +1237,12 @@ export default function GroupDetailPage() {
   const settledIn = (group.settlements || [])
     .filter((s: any) => s.receiverId === currentUserId)
     .reduce((sum: number, s: any) => sum + s.amount, 0)
-  const netBalance = (group.debts || []).reduce((sum: number, d: any) => sum + d.amount, 0)
+  const visibleDebts = ((group.debts || []) as any[]).filter((debt) => Math.abs(debt.amount) >= BALANCE_EPSILON)
+  const netBalance = visibleDebts.reduce((sum: number, d: any) => sum + d.amount, 0)
+  const owedToYou = netBalance >= BALANCE_EPSILON
+  const youOwe = netBalance <= -BALANCE_EPSILON
+  // Pairwise debts can cancel to a zero net while rows remain open, and those rows still block leaving.
+  const isSettled = visibleDebts.length === 0
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col overflow-x-hidden">
@@ -1203,14 +1294,13 @@ export default function GroupDetailPage() {
       </div>
 
       {/* Local Group Balance Summary */}
-      {group.debts && group.debts.length > 0 && (
+      {visibleDebts.length > 0 && (
         <div className="bg-white border-b border-slate-100 shrink-0 z-0">
           <div className="px-4 py-2 flex gap-2 items-center overflow-x-auto flex-nowrap hide-scrollbar max-w-4xl mx-auto w-full">
             <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest shrink-0">
               Balances
             </span>
-            {group.debts
-              .filter((debt: any) => Math.abs(debt.amount) > 0.01)
+            {visibleDebts
               .map((debt: any) => (
                 <div
                   key={debt.userId}
@@ -1220,7 +1310,7 @@ export default function GroupDetailPage() {
                       : "bg-rose-50 border-rose-100 text-rose-600"
                   }`}
                 >
-                  <span className="font-black">{debt.name}</span>
+                  <span className="font-black">{debt.name || t("groupDetail.someone")}{formerMarker(debt.userId, debt.isFormerMember)}</span>
                   <span className="opacity-50">
                     {debt.amount > 0
                       ? `+${formatCurrency(debt.amount)}`
@@ -1268,14 +1358,14 @@ export default function GroupDetailPage() {
                   className="flex items-center gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2.5"
                 >
                   <span className="flex-1 min-w-0 truncate text-sm font-black text-rose-600 text-left">
-                    {debt.fromName}
+                    {debt.fromName || t("groupDetail.someone")}{formerMarker(debt.fromUserId, debt.isFormerMember)}
                   </span>
                   <span className="flex items-center gap-1 shrink-0 text-[9px] font-black uppercase tracking-widest text-slate-400">
                     owes
                     <ChevronRight className="w-3.5 h-3.5 text-slate-300" />
                   </span>
                   <span className="flex-1 min-w-0 truncate text-sm font-black text-emerald-600 text-left">
-                    {debt.toName}
+                    {debt.toName || t("groupDetail.someone")}{formerMarker(debt.toUserId, debt.isFormerMember)}
                   </span>
                   <span className="shrink-0 text-sm font-black text-slate-900">
                     {formatCurrency(debt.amount)}
@@ -1299,13 +1389,13 @@ export default function GroupDetailPage() {
               <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Insights</span>
               {/* Always-visible net badge */}
               <span className={`text-[9px] font-black px-2 py-0.5 rounded-lg ${
-                netBalance > 0.01 ? "bg-emerald-50 text-emerald-600" :
-                netBalance < -0.01 ? "bg-rose-50 text-rose-600" :
+                owedToYou ? "bg-emerald-50 text-emerald-600" :
+                youOwe ? "bg-rose-50 text-rose-600" :
                 "bg-slate-100 text-slate-400"
               }`}>
-                {netBalance > 0.01 ? `+${formatCurrency(netBalance)}` :
-                 netBalance < -0.01 ? `-${formatCurrency(Math.abs(netBalance))}` :
-                 "Settled"}
+                {owedToYou ? `+${formatCurrency(netBalance)}` :
+                 youOwe ? `-${formatCurrency(Math.abs(netBalance))}` :
+                 isSettled ? "Settled" : formatCurrency(0)}
               </span>
               <span className="text-[9px] text-slate-300 font-medium">{formatCurrency(groupTotal)} total</span>
             </div>
@@ -1338,20 +1428,22 @@ export default function GroupDetailPage() {
                   </p>
                 </div>
                 <div className={`rounded-xl px-3 py-2 ${
-                  netBalance > 0.01 ? "bg-emerald-50" :
-                  netBalance < -0.01 ? "bg-rose-50" : "bg-slate-50"
+                  owedToYou ? "bg-emerald-50" :
+                  youOwe ? "bg-rose-50" : "bg-slate-50"
                 }`}>
                   <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">Net Balance</p>
                   <p className={`text-sm font-black mt-0.5 ${
-                    netBalance > 0.01 ? "text-emerald-600" :
-                    netBalance < -0.01 ? "text-rose-600" : "text-slate-400"
+                    owedToYou ? "text-emerald-600" :
+                    youOwe ? "text-rose-600" : "text-slate-400"
                   }`}>
-                    {netBalance > 0.01 ? `+${formatCurrency(netBalance)}` :
-                     netBalance < -0.01 ? `-${formatCurrency(Math.abs(netBalance))}` : "Settled"}
+                    {owedToYou ? `+${formatCurrency(netBalance)}` :
+                     youOwe ? `-${formatCurrency(Math.abs(netBalance))}` :
+                     isSettled ? "Settled" : formatCurrency(0)}
                   </p>
                   <p className="text-[9px] text-slate-400 mt-0.5">
-                    {netBalance > 0.01 ? "others owe you" :
-                     netBalance < -0.01 ? "you owe others" : "all clear"}
+                    {owedToYou ? "others owe you" :
+                     youOwe ? "you owe others" :
+                     isSettled ? "all clear" : t("groupDetail.insights.balancesOpen")}
                   </p>
                 </div>
               </div>
@@ -1499,21 +1591,23 @@ export default function GroupDetailPage() {
                     <div className="flex flex-col items-end gap-1 shrink-0">
                       <div className="flex items-center gap-0.5">
                         {(!isSoloGroup || (item.youActAsPayer ?? userPaid)) && (
-                          <button
-                            aria-label="Edit expense"
-                            onClick={(e) => { e.stopPropagation(); openExpenseModal(item) }}
-                            className="w-7 h-7 rounded-lg text-slate-400 hover:text-primary hover:bg-primary/10 flex items-center justify-center transition-colors"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
+                          <>
+                            <button
+                              aria-label="Edit expense"
+                              onClick={(e) => { e.stopPropagation(); openExpenseModal(item) }}
+                              className="w-7 h-7 rounded-lg text-slate-400 hover:text-primary hover:bg-primary/10 flex items-center justify-center transition-colors"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              aria-label="Delete expense"
+                              onClick={(e) => { e.stopPropagation(); handleDeleteExpense(item.id) }}
+                              className="w-7 h-7 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 flex items-center justify-center transition-colors dark:hover:text-rose-400 dark:hover:bg-rose-900/20"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
                         )}
-                        <button
-                          aria-label="Delete expense"
-                          onClick={(e) => { e.stopPropagation(); handleDeleteExpense(item.id) }}
-                          className="w-7 h-7 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 flex items-center justify-center transition-colors dark:hover:text-rose-400 dark:hover:bg-rose-900/20"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
                       </div>
                       <span className="text-[9px] text-slate-300 font-medium">
                         {new Date(item.transactionDate || item.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
@@ -1792,7 +1886,7 @@ export default function GroupDetailPage() {
                         placeholder="e.g. Rahul"
                         className="h-14 flex-1 rounded-2xl bg-slate-50 border-transparent focus:border-primary/20 text-base font-medium"
                         value={guestName}
-                        maxLength={60}
+                        maxLength={NAME_MAX_LENGTH}
                         onChange={(e) => { setGuestName(e.target.value); setGuestError("") }}
                         onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); queueGuestName() } }}
                       />
@@ -1868,6 +1962,7 @@ export default function GroupDetailPage() {
                       placeholder="Ex. Grocery, Dinner, Taxi"
                       className="h-14 rounded-2xl bg-slate-50 border-transparent focus:border-primary/20 text-base font-bold"
                       value={description}
+                      maxLength={DESCRIPTION_MAX_LENGTH}
                       onChange={(e) => setDescription(e.target.value)}
                     />
                   </div>
@@ -1877,6 +1972,8 @@ export default function GroupDetailPage() {
                       <input
                         type="date"
                         value={expenseDate}
+                        min={TRANSACTION_DATE_MIN}
+                        max={transactionDateMax()}
                         onChange={(e) => setExpenseDate(e.target.value)}
                         className="h-full w-full bg-transparent px-3 text-sm font-bold text-slate-700 outline-none"
                       />
@@ -2065,6 +2162,7 @@ export default function GroupDetailPage() {
                     placeholder="Enter group name"
                     className="h-14 rounded-2xl bg-slate-50 border-transparent focus:border-primary/20 text-base font-medium"
                     value={editGroupName}
+                    maxLength={NAME_MAX_LENGTH}
                     onChange={(e) => setEditGroupName(e.target.value)}
                   />
                </div>
@@ -2290,7 +2388,7 @@ export default function GroupDetailPage() {
                   className="flex items-center justify-between gap-3 rounded-2xl border border-slate-100 bg-slate-50 p-3"
                 >
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-bold text-slate-900">{balance.name}</p>
+                    <p className="truncate text-sm font-bold text-slate-900">{balance.name || t("groupDetail.someone")}{formerMarker(balance.userId, balance.isFormerMember)}</p>
                     <p className="text-[11px] font-medium text-slate-500">
                       {balance.amount > 0
                         ? `Owes ${manageGuest?.name} ${formatCurrency(Math.abs(balance.amount))}`
@@ -2307,6 +2405,11 @@ export default function GroupDetailPage() {
                   </Button>
                 </div>
               ))}
+              {guestBalances.some((balance) => balance.isFormerMember === true && !currentMemberIds.has(balance.userId)) && (
+                <p className="rounded-2xl border border-amber-100 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-700 dark:border-amber-900/40 dark:text-amber-300">
+                  {t("groupDetail.guestFormerMemberBalance")}
+                </p>
+              )}
             </div>
           ) : (
             <p className="rounded-2xl border border-dashed border-slate-200 bg-white px-4 py-4 text-center text-sm font-medium text-slate-500">
@@ -2405,8 +2508,15 @@ export default function GroupDetailPage() {
                </div>
                <h3 className="text-lg font-bold text-slate-900">Settling Up</h3>
                <p className="text-sm text-slate-500 mt-1">
-                  {settlePayerId === (session?.user as any)?.id ? `You paid ${group.members.find((m:any) => m.userId === settleReceiverId)?.user.name}` : `${group.members.find((m:any) => m.userId === settlePayerId)?.user.name} paid You`}
+                  {settlePayerId === (session?.user as any)?.id
+                    ? t("groupDetail.settleModal.youPaid", { name: group.members.find((m: any) => m.userId === settleReceiverId)?.user?.name || settleCounterpartyName })
+                    : t("groupDetail.settleModal.theyPaid", { name: group.members.find((m: any) => m.userId === settlePayerId)?.user?.name || settleCounterpartyName })}
                </p>
+               {settleFormerCap !== null && (
+                 <p className="mt-3 rounded-2xl border border-amber-100 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-700 dark:border-amber-900/40 dark:text-amber-300">
+                   {t("groupDetail.settleModal.formerMemberHint", { name: settleCounterpartyName, amount: formatCurrency(settleFormerCap) })}
+                 </p>
+               )}
             </div>
 
             <div className="space-y-4">

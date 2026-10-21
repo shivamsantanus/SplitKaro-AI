@@ -3,13 +3,21 @@ import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-ca
 import { inferIncomeCategory, normalizeIncomeCategory } from "@/lib/income-categories";
 import { Prisma, TransactionType } from "@/generated/prisma";
 import { RequestError } from "@/lib/http";
+import { parseDescription, parseEditedDescription, parseEditedTransactionDate } from "@/lib/group-expense-service";
+import {
+  LIMITS,
+  parseCategory,
+  parseMoney,
+  parseTransactionDate,
+  parseTransactionType,
+} from "@/lib/validation";
 
 // Fields are unknown because they come straight from request bodies and bot parsers.
 type PersonalTransactionFields = {
   amount: unknown;
   description: unknown;
   category?: unknown;
-  type?: TransactionType | null;
+  type?: unknown;
   transactionDate?: unknown;
 };
 
@@ -52,46 +60,34 @@ type CategoryBreakdownItem = {
   };
 };
 
-function normalizeType(type?: TransactionType | null): TransactionType {
-  return type === TransactionType.INCOME ? TransactionType.INCOME : TransactionType.EXPENSE;
+type StoredFields = {
+  description: string;
+  transactionDate: Date;
+  type: TransactionType;
+  category: string;
+};
+
+function inferCategory(type: TransactionType, description: string) {
+  return type === TransactionType.INCOME ? inferIncomeCategory(description) : inferExpenseCategory(description);
 }
 
-function resolveCategory(type: TransactionType, description: string, category: unknown) {
-  // A non-string category is treated as missing, so it is inferred instead of crashing.
-  const given = typeof category === "string" && category ? category : null;
-  if (type === TransactionType.INCOME) {
-    return given ? normalizeIncomeCategory(given) : inferIncomeCategory(description);
-  }
-  return given ? normalizeExpenseCategory(given) : inferExpenseCategory(description);
-}
-
-function validateFields(input: PersonalTransactionFields, fallbackDate: Date, fallbackType: TransactionType) {
-  const amount = Number(input.amount);
-  const description = typeof input.description === "string" ? input.description.trim() : "";
-
-  if (!Number.isFinite(amount) || amount <= 0) {
-    throw new RequestError("Amount must be greater than 0");
-  }
-
-  if (!description) {
-    throw new RequestError("Description is required");
-  }
-
-  const type = normalizeType(input.type ?? fallbackType);
-  const category = resolveCategory(type, description, input.category);
-
-  const rawDate = input.transactionDate;
-  let transactionDate = fallbackDate;
-  if (rawDate) {
-    if (typeof rawDate !== "string" && typeof rawDate !== "number" && !(rawDate instanceof Date)) {
-      throw new RequestError("Transaction date is invalid");
-    }
-    transactionDate = new Date(rawDate);
-  }
-
-  if (Number.isNaN(transactionDate.getTime())) {
-    throw new RequestError("Transaction date is invalid");
-  }
+// Create passes no stored row; update keeps the stored date, type and category unless sent, and
+// lets an unchanged description or date saved before today's caps through as stored.
+function validateFields(input: PersonalTransactionFields, stored?: StoredFields) {
+  const amount = parseMoney(input.amount);
+  const description = stored
+    ? parseEditedDescription(input.description, stored.description)
+    : parseDescription(input.description);
+  const type = parseTransactionType(input.type) ?? stored?.type ?? TransactionType.EXPENSE;
+  // A stored expense category is meaningless for income, so a type change without a category re-infers.
+  const keptCategory = stored && stored.type === type ? stored.category : undefined;
+  const category = parseCategory(input.category, type) ?? keptCategory ?? inferCategory(type, description);
+  const transactionDate =
+    (stored
+      ? parseEditedTransactionDate(input.transactionDate, stored.transactionDate)
+      : parseTransactionDate(input.transactionDate)) ??
+    stored?.transactionDate ??
+    new Date();
 
   return { amount, description, category, type, transactionDate };
 }
@@ -113,6 +109,17 @@ export function parseMonthYearParams(searchParams: URLSearchParams) {
   return {
     month: parse(searchParams.get("month"), 1, 12),
     year: parse(searchParams.get("year"), MIN_FILTER_YEAR, new Date().getUTCFullYear() + 1),
+  };
+}
+
+// Same defaulting as getSummary, so cache keys name the month that is actually computed.
+export function resolveSummaryPeriod(
+  filters: { month?: number | null; year?: number | null },
+  now: Date = new Date()
+) {
+  return {
+    month: filters.month ?? now.getMonth() + 1,
+    year: filters.year ?? now.getFullYear(),
   };
 }
 
@@ -201,17 +208,23 @@ export const personalTransactionService = {
   },
 
   async create(input: CreatePersonalTransactionInput) {
-    const data = validateFields(input, new Date(), TransactionType.EXPENSE);
+    const data = validateFields(input);
     return prisma.personalTransaction.create({
       data: { ownerId: input.ownerId, ...data },
     });
   },
 
-  // Every item is validated before the first write, so a bad item never leaves the
-  // earlier items saved.
+  // All items are validated before any write, and the array transaction commits all or none,
+  // so a DB-side failure on one item never leaves the others saved.
   async createMany(ownerId: string, inputs: PersonalTransactionFields[]) {
-    const rows = inputs.map((input) => validateFields(input, new Date(), TransactionType.EXPENSE));
-    return Promise.all(
+    if (inputs.length === 0) {
+      throw new RequestError("Add at least one transaction");
+    }
+    if (inputs.length > LIMITS.BATCH_MAX) {
+      throw new RequestError(`You can add at most ${LIMITS.BATCH_MAX} transactions at once`);
+    }
+    const rows = inputs.map((input) => validateFields(input));
+    return prisma.$transaction(
       rows.map((data) => prisma.personalTransaction.create({ data: { ownerId, ...data } }))
     );
   },
@@ -223,7 +236,7 @@ export const personalTransactionService = {
       throw new RequestError("Transaction not found", 404);
     }
 
-    const data = validateFields(input, existingTransaction.transactionDate, existingTransaction.type);
+    const data = validateFields(input, existingTransaction);
 
     try {
       return await prisma.personalTransaction.update({
@@ -294,9 +307,7 @@ export const personalTransactionService = {
   },
 
   async getSummary(ownerId: string, filters: PersonalTransactionFilters = {}) {
-    const now = new Date();
-    const targetMonth = filters.month ?? now.getMonth() + 1;
-    const targetYear = filters.year ?? now.getFullYear();
+    const { month: targetMonth, year: targetYear } = resolveSummaryPeriod(filters);
     const monthRange = buildMonthRange({ month: targetMonth, year: targetYear });
 
     const monthWhere = monthRange

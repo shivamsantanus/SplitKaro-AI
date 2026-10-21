@@ -4,6 +4,7 @@ import CredentialsProvider from "next-auth/providers/credentials";
 import prisma from "@/lib/prisma";
 import { findUserByEmail, normalizeEmail, upsertSignedInUser } from "@/lib/users";
 import { logRouteError } from "@/lib/http";
+import { isLocalDatabase } from "@/lib/local-database";
 
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60; // 30 days
 
@@ -12,24 +13,6 @@ const SESSION_MAX_AGE = 30 * 24 * 60 * 60; // 30 days
 // write "next-auth.session-token" while the middleware reads "__Secure-…".
 const useSecureCookies =
   process.env.NEXTAUTH_URL?.startsWith("https://") ?? !!process.env.VERCEL;
-
-const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
-// Prisma connects to a ?host= query parameter in preference to the URL's host, so
-// both must be local. Socket paths are refused: a proxy socket can front a remote DB.
-function isLocalDatabase() {
-  try {
-    const url = new URL(process.env.DATABASE_URL ?? "");
-    const hostParams = url.searchParams.getAll("host");
-    return (
-      LOCAL_DB_HOSTS.has(url.hostname) &&
-      hostParams.length <= 1 &&
-      hostParams.every((host) => LOCAL_DB_HOSTS.has(host))
-    );
-  } catch {
-    return false;
-  }
-}
 
 // Local-only login so Google OAuth isn't required for dev testing. A dev server
 // reachable on the LAN would otherwise let anyone sign in as any user, so it

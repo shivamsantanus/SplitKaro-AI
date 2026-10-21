@@ -1,73 +1,75 @@
 import prisma from "@/lib/prisma";
 import { RequestError } from "@/lib/http";
+import type { LedgerClient } from "@/lib/group-ledger";
+import { invalidateUserCaches } from "@/lib/cache-invalidation";
+import { publishUserEvent } from "@/lib/realtime";
+import { LIMITS, parseMoney, parseSplits, type SplitInput } from "@/lib/validation";
 
-export type SplitInput = { userId: string; amount: number };
+export type { SplitInput };
 
 export const NOT_A_PARTICIPANT =
   "You must be part of an individual payment you create or edit";
+export const ONLY_PAYER_EDIT = "Only the payer can edit this payment";
+export const ONLY_PAYER_DELETE = "Only the payer can delete this payment";
 
 type ValidateInput = {
   callerId: string;
   payerId: unknown;
   splits: unknown;
+  amount: number;
 };
+
+type SoloPayerRef = {
+  paidById: string;
+  payer: { isPlaceholder: boolean; placeholderOwnerId: string | null };
+};
+
+// A guest cannot sign in, so its owner acts as the payer of what the guest paid.
+export function actsAsSoloPayer(expense: SoloPayerRef, userId: string): boolean {
+  return (
+    expense.paidById === userId ||
+    (expense.payer.isPlaceholder && expense.payer.placeholderOwnerId === userId)
+  );
+}
 
 // Individual ("solo") payments have no group to scope participants to, so the
 // counterparty rules are enforced here instead. Adding a real account by email
 // is a supported product flow, so real users stay open; the closed parts are
 // that the caller must be in the payment, and that placeholder guests are
-// private to whoever created them.
-export async function validateSoloParticipants({
-  callerId,
-  payerId,
-  splits,
-}: ValidateInput): Promise<SplitInput[]> {
+// private to whoever created them. Inside a transaction, pass its client so the lookup
+// doesn't need a second pool connection while the transaction holds its locks.
+export async function validateSoloParticipants(
+  { callerId, payerId, splits, amount }: ValidateInput,
+  client: LedgerClient = prisma
+): Promise<SplitInput[]> {
   if (typeof payerId !== "string" || !payerId) {
     throw new RequestError("Payer is required");
   }
 
-  if (!Array.isArray(splits) || splits.length === 0) {
+  const normalized = parseSplits(splits, { amount, max: LIMITS.SPLITS_MAX, preferUserId: payerId });
+
+  if (!normalized) {
     throw new RequestError("Splits are required for individual payments");
   }
 
-  const normalized: SplitInput[] = [];
-
-  for (const split of splits) {
-    const userId = (split as SplitInput | null)?.userId;
-    const amount = Number((split as SplitInput | null)?.amount);
-
-    if (typeof userId !== "string" || !userId.trim()) {
-      throw new RequestError("Every split must name a participant");
-    }
-
-    // Reject NaN/Infinity here: parseFloat downstream would persist them as a
-    // corrupt Float and silently break every balance that sums this expense.
-    if (!Number.isFinite(amount) || amount < 0) {
-      throw new RequestError("Split amounts must be valid, non-negative numbers");
-    }
-
-    normalized.push({ userId, amount });
-  }
-
-  const splitUserIds = normalized.map((split) => split.userId);
-
-  if (new Set(splitUserIds).size !== splitUserIds.length) {
-    throw new RequestError("A participant can only appear once per payment");
-  }
-
-  const participantIds = [...new Set([payerId, ...splitUserIds])];
+  const participantIds = [...new Set([payerId, ...normalized.map((split) => split.userId)])];
 
   if (!participantIds.includes(callerId)) {
     throw new RequestError(NOT_A_PARTICIPANT, 403);
   }
 
-  await assertParticipantsUsable(callerId, participantIds);
+  // A payment with only the payer in it moves no money and shows up in nobody's balances.
+  if (participantIds.length === 1) {
+    throw new RequestError("An individual payment needs someone other than the payer");
+  }
+
+  await assertParticipantsUsable(client, callerId, participantIds);
 
   return normalized;
 }
 
-async function assertParticipantsUsable(callerId: string, participantIds: string[]) {
-  const participants = await prisma.user.findMany({
+async function assertParticipantsUsable(client: LedgerClient, callerId: string, participantIds: string[]) {
+  const participants = await client.user.findMany({
     where: { id: { in: participantIds } },
     select: { id: true, isPlaceholder: true, placeholderOwnerId: true },
   });
@@ -102,11 +104,7 @@ export async function validateSoloSettlement({
   receiverId: unknown;
   amount: unknown;
 }): Promise<number> {
-  const value = Number(amount);
-
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new RequestError("Amount must be greater than 0");
-  }
+  const value = parseMoney(amount);
 
   if (typeof payerId !== "string" || !payerId.trim() || typeof receiverId !== "string" || !receiverId.trim()) {
     throw new RequestError("Payer and receiver are required");
@@ -120,7 +118,15 @@ export async function validateSoloSettlement({
     throw new RequestError(NOT_A_PARTICIPANT, 403);
   }
 
-  await assertParticipantsUsable(callerId, [payerId, receiverId]);
+  await assertParticipantsUsable(prisma, callerId, [payerId, receiverId]);
 
   return value;
+}
+
+// Post-commit fan-out: caches are cleared before the event goes out, so a client refetching on
+// it never re-reads a stale entry. Both helpers are bounded and fail open, so this never throws.
+export async function notifySoloParticipants(userIds: Iterable<string>, eventType: string): Promise<void> {
+  const ids = [...new Set(userIds)];
+  await Promise.all(ids.map((id) => invalidateUserCaches(id)));
+  await Promise.all(ids.map((id) => publishUserEvent(id, eventType)));
 }

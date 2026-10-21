@@ -1,8 +1,10 @@
 // SplitKaro API types for the native app.
-// Source: expense-ai/ working tree, 2026-10-18 (Phase 3). Companion to docs/native-app/API_CONTRACT.md.
+// Source: expense-ai/ working tree, 2026-10-21 (Phase 4). Companion to docs/native-app/API_CONTRACT.md.
 // Self-contained (no imports). The route code is the source of truth: if a response disagrees, fix this file.
-// Dates are ISO-8601 UTC strings. Amounts are JSON numbers (Prisma Float, INR, unrounded unless noted).
+// Dates are ISO-8601 UTC strings. Amounts are JSON numbers (Prisma Float, INR). Since Phase 4 every amount is rounded
+// to paise on write (at most 100,000,000 = Rs 10 crore); rows written earlier may be unrounded.
 // Debt sign everywhere: amount > 0 = that person owes you (or the subject member); amount < 0 = you owe them.
+// A balance is settled only when it rounds to 0 paise (|x| < 0.005); every row the server sends is >= 0.01.
 
 // ---------- Primitives ----------
 
@@ -44,14 +46,38 @@ export type TransactionCategory = ExpenseCategory | IncomeCategory;
 
 // ---------- Errors and generic bodies ----------
 
-// Every app route's error body since Phase 3. Malformed, empty or non-object JSON is 400 "Invalid request body";
-// internal failures are 500 "Something went wrong".
+// Machine-readable error codes (API_CONTRACT.md §1.4). Branch on these, not on the message.
+export type ApiErrorCode =
+  // 429, AI parse (both parse routes; the bots share the budget).
+  | "rate_limited"
+  | "daily_limit"
+  // 409 + Retry-After: 1, create POSTs: the same Idempotency-Key and body is still being processed.
+  | "IDEMPOTENCY_IN_PROGRESS"
+  // 422, create POSTs: the Idempotency-Key was used with a different body.
+  | "IDEMPOTENCY_KEY_REUSED"
+  // 409, DELETE /api/groups/:id: some balance (former members included) is not settled.
+  | "GROUP_UNSETTLED"
+  // 409, PUT /api/groups/:id turning simplifyDebts off while a former member has a balance.
+  | "FORMER_MEMBER_BALANCES"
+  // 409, PUT/DELETE /api/expenses/:id: the group expense's stored or new payer/splits name a former member.
+  | "EXPENSE_HAS_FORMER_MEMBER"
+  // 400, leave / remove member: the member still has a balance (message unchanged from Phase 3).
+  | "MEMBER_UNSETTLED"
+  // 400, group settlement with a former member: larger than the shown balance (or the balance is 0).
+  | "FORMER_MEMBER_SETTLEMENT_TOO_LARGE"
+  // 400, group settlement with a former member: moves the balance away from zero.
+  | "FORMER_MEMBER_SETTLEMENT_DIRECTION";
+
+// Every app route's error body since Phase 3. Malformed, empty, non-object or over-256,000-byte JSON is
+// 400 "Invalid request body"; internal failures are 500 "Something went wrong"; a busy DB (lock wait over 5 s,
+// transaction timeout, pool exhausted, deadlock) is 503 "The server is busy, please try again" with Retry-After: 1;
+// a concurrent-delete race with no route-specific answer is 404 "Not found".
 export interface ApiErrorBody {
   message: string;
   // Add-by-email 404/400 only: the caller's own normalised inputs that failed.
   emails?: string[];
-  // AI parse 429 only. Branch on this, not on the message.
-  code?: "rate_limited" | "daily_limit";
+  // Present only on the errors listed in ApiErrorCode.
+  code?: ApiErrorCode;
 }
 
 // No app route returns this since Phase 3 (only the bot webhooks use `error`).
@@ -63,6 +89,34 @@ export type AnyErrorBody = ApiErrorBody | ParseErrorBody;
 
 export interface MessageResponse {
   message: string;
+}
+
+// ---------- Idempotency (create POSTs, API_CONTRACT.md §1.10) ----------
+
+// Request header. Optional; 8-128 chars of A-Z a-z 0-9 _ . : - (a UUID fits); anything else is 400
+// "Invalid Idempotency-Key". One key per logical submission, reused with the identical body on every retry.
+export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_.:-]{8,128}$/;
+// Response header on a replayed 2xx (value "true"). Nothing was written, cleared or published again.
+export const IDEMPOTENT_REPLAYED_HEADER = "Idempotent-Replayed";
+// Stored 2xx answers are kept this long; non-2xx answers release the key. Redis down = no dedup (fail open).
+export const IDEMPOTENCY_RETENTION_SECONDS = 86400;
+
+// The routes that honour the header; every other route ignores it.
+export type IdempotentRoute =
+  | "POST /api/groups"
+  | "POST /api/groups/:groupId/members"
+  | "POST /api/groups/:groupId/members/placeholder"
+  | "POST /api/expenses"
+  | "POST /api/groups/:groupId/expenses"
+  | "POST /api/settlements"
+  | "POST /api/groups/:groupId/settlements"
+  | "POST /api/solo/guests"
+  | "POST /api/personal/transactions"
+  | "POST /api/personal/transactions/batch";
+
+export interface IdempotencyRequestHeaders {
+  "Idempotency-Key"?: string;
 }
 
 // ---------- Shared references ----------
@@ -105,6 +159,13 @@ export interface DebtSummary {
   userId: UUID;
   name: string;
   amount: number;
+}
+
+// Real-group debt rows (list, detail): full ledger, whole paise, >= 0.01.
+export interface GroupDebtSummary extends DebtSummary {
+  // True when this person has left the group (removed guests included). Show their name with a "left" marker;
+  // a payment with them is capped at this amount.
+  isFormerMember: boolean;
 }
 
 export interface SplitInput {
@@ -235,10 +296,10 @@ export interface RealGroupSummary {
   name: string;
   // Raw sum of every expense in the group (ex-members included).
   totalSpent: number;
-  // Raw float; > 0 means you are owed overall.
+  // Your net over the full ledger (former members included), whole paise; > 0 means you are owed overall.
   yourBalance: number;
-  // Rounded when simplifyDebts is true, raw otherwise; only |amount| > 0.01.
-  debts: DebtSummary[];
+  // Simplified transfers (simplifyDebts true) or pairwise, as your slice; same rules as GroupDetail.debts.
+  debts: GroupDebtSummary[];
   // Two-letter upper-case initials ("??" when no name), guests included.
   members: string[];
   simplifyDebts: boolean;
@@ -251,8 +312,9 @@ export interface SoloGroupSummary {
   name: string;
   // Every individual expense you paid, settled ones included.
   totalSpent: number;
+  // Summed in whole paise.
   yourBalance: number;
-  // Raw floats; name falls back to "Someone".
+  // Whole paise; name falls back to "Someone". No isFormerMember.
   debts: DebtSummary[];
   // ["👤"]
   members: string[];
@@ -261,9 +323,10 @@ export interface SoloGroupSummary {
 
 export type GroupSummary = RealGroupSummary | SoloGroupSummary;
 
-// Real groups in undefined order, then the solo entry last (only while non-zero individual balances exist).
+// Real groups in undefined order, then the solo entry last (only while some individual balance is >= 0.01).
 export type GroupListResponse = GroupSummary[];
 
+// Cleaned (NFC, invisible characters stripped, whitespace collapsed, trimmed); 1-100 code points.
 export interface CreateGroupRequest {
   name: string;
 }
@@ -287,7 +350,7 @@ export interface GroupMemberUser {
   name: string | null;
   email: string;
   // PII. Your own on your entry. For another member, non-null only while you owe them and they have acted
-  // in the group; always null for guests. Treat null as "pay manually".
+  // in the group; always null for guests (former members never appear here). Treat null as "pay manually".
   upiId: string | null;
   isPlaceholder: boolean;
 }
@@ -342,8 +405,10 @@ export interface GroupDebt {
   fromName: string;
   toUserId: UUID;
   toName: string;
-  // Rounded to cents, always > 0.01.
+  // Whole paise, always >= 0.01.
   amount: number;
+  // True when either side has left the group.
+  isFormerMember: boolean;
 }
 
 export interface GroupDetail extends GroupRow {
@@ -353,8 +418,8 @@ export interface GroupDetail extends GroupRow {
   expenses: GroupDetailExpense[];
   // createdAt desc.
   settlements: GroupDetailSettlement[];
-  // Your view; raw floats when simplifyDebts is false.
-  debts: DebtSummary[];
+  // Your view over the full ledger (former members included), whole paise, >= 0.01.
+  debts: GroupDebtSummary[];
   // Everyone's view: simplified transfers, or every pair netted.
   groupDebts: GroupDebt[];
   isSolo?: undefined;
@@ -410,7 +475,7 @@ export interface SoloDebtSummary {
   userId: UUID;
   // "Someone" when the counterparty has no name.
   name: string;
-  // Raw float.
+  // Raw float sum of stored values (the only unrounded balance); rows rounding to 0 paise are omitted.
   amount: number;
 }
 
@@ -431,7 +496,9 @@ export type GroupDetailResponse = GroupDetail | SoloGroupDetail;
 
 // ---------- Groups: mutations ----------
 
-// All optional; a blank or whitespace-only name is ignored (no rename).
+// All optional. name: cleaned, at most 100 code points; blank = no rename; equal to the stored name after trimming =
+// unchanged. Non-boolean flags are 400. A no-op body returns 200 and publishes nothing.
+// Non-members get 404 "Group not found"; simplifyDebts: false can be 409 FORMER_MEMBER_BALANCES.
 export interface UpdateGroupRequest {
   name?: string | null;
   isArchived?: boolean;
@@ -439,6 +506,7 @@ export interface UpdateGroupRequest {
 }
 
 export type UpdateGroupResponse = GroupRow;
+// 409 GROUP_UNSETTLED until every balance is settled; publishes GROUP_DELETED. Non-members get 404.
 export type DeleteGroupResponse = MessageResponse;
 
 // Merged, trimmed, lower-cased and de-duplicated server-side; at most 25. All or nothing. Not on archived groups.
@@ -453,7 +521,7 @@ export interface AddMembersResponse {
   members: GroupMemberRow[];
 }
 
-// 1-25 names, each <= 60 characters after trimming.
+// 1-25 names, each cleaned and 1-100 code points; one blank or non-text entry rejects the whole request.
 export type AddGuestsRequest = { names: string[] } | { name: string };
 
 export interface GuestMemberUser {
@@ -492,8 +560,10 @@ export interface MemberBalance {
   userId: UUID;
   // name, else "Someone"; never the email.
   name: string;
-  // From the member's point of view; raw float; pairwise; |amount| > 0.01.
+  // From the member's point of view; full ledger, in the group's mode (simplified or pairwise); whole paise, >= 0.01.
   amount: number;
+  // True when the counterparty has left the group.
+  isFormerMember: boolean;
 }
 
 export interface MemberBalancesResponse {
@@ -524,16 +594,22 @@ export interface GroupParseResponse {
 
 // ---------- Expenses ----------
 
+// Field rules: API_CONTRACT.md §1.9. Non-members (and a missing group) get 404 "Group not found".
 export interface GroupExpenseInput {
   groupId: UUID;
-  // Finite, > 0, rounded to 2 dp.
+  // > 0 after rounding to paise, <= 100,000,000. A plain decimal string is also accepted.
   amount: number;
+  // Cleaned, 1-200 code points.
   description: string;
-  // Defaults to the caller.
+  // Defaults to the caller; must be a current member.
   paidById?: UUID;
-  // Omit for an equal split across ALL current members (guests included); prefer sending explicit 2-dp splits.
+  // Omit for an equal split in whole paise across ALL current members (guests included), leftover paise on the payer.
+  // Otherwise: <= 500 rows, unique current-member userIds, amounts >= 0, raw sum within 0.10 of amount; the server
+  // reconciles to an exact sum (leftover on the largest share, the payer winning ties). Prefer exact 2-dp splits.
   splits?: SplitInput[];
+  // Unknown values become OTHER; a non-string is 400.
   category?: ExpenseCategory;
+  // 2000-01-01 .. today + 366 days.
   transactionDate?: LocalDateString;
 }
 
@@ -543,7 +619,7 @@ export interface IndividualExpenseInput {
   description: string;
   // Defaults to the caller; the caller must be the payer or a split user.
   paidById?: UUID;
-  // Required; unique userIds; only your own solo guests.
+  // Required; unique userIds; only your own solo guests; someone other than the payer must be in it.
   splits: SplitInput[];
   category?: ExpenseCategory;
   transactionDate?: LocalDateString;
@@ -552,19 +628,23 @@ export interface IndividualExpenseInput {
 export type ExpenseInput = GroupExpenseInput | IndividualExpenseInput;
 export type CreateExpenseResponse = ExpenseRow;
 
-// groupId is ignored by the server. category is optional server-side but re-inferred when omitted, so this type requires it.
+// groupId is ignored by the server. No idempotency key. A group expense involving a former member is
+// 409 EXPENSE_HAS_FORMER_MEMBER; an individual payment can be edited only by its acting payer.
 export interface ExpenseUpdateInput {
   amount: number;
+  // An unchanged legacy description (equal after trimming) is kept as stored, even over 200 characters.
   description: string;
-  category: ExpenseCategory;
+  // Kept when omitted (Phase 4; it used to be re-inferred).
+  category?: ExpenseCategory;
   paidById?: UUID;
   // Required for individual payments; for groups, omit for an equal split.
   splits?: SplitInput[];
-  // Unchanged when omitted.
+  // Unchanged when omitted; an unchanged legacy date passes even if out of range.
   transactionDate?: LocalDateString;
 }
 
 export type UpdateExpenseResponse = ExpenseRow;
+// Individual payments: acting payer only (403 "Only the payer can delete this payment").
 export type DeleteExpenseResponse = MessageResponse;
 
 export interface GroupExpenseSplit {
@@ -584,18 +664,21 @@ export interface GroupExpenseListItem extends ExpenseRow {
 
 export type GroupExpensesResponse = GroupExpenseListItem[];
 
-// Avoid: POST /api/groups/:groupId/expenses drops transactionDate and skips cache invalidation.
+// POST /api/groups/:groupId/expenses: same behaviour as GroupExpenseInput on POST /api/expenses since Phase 4.
 export interface LegacyGroupExpenseInput {
   amount: number;
   description: string;
   paidById?: UUID;
   splits?: SplitInput[];
   category?: ExpenseCategory;
+  transactionDate?: LocalDateString;
 }
 
 // ---------- Settlements ----------
 
-// Any member may record a payment between any two members.
+// Any current member may record a payment between two members. At most one side may be a former member, and then
+// the amount is capped at the balance shown for them (400 FORMER_MEMBER_SETTLEMENT_TOO_LARGE / _DIRECTION).
+// Non-members get 404 "Group not found".
 export interface GroupSettlementInput {
   groupId: UUID;
   amount: number;
@@ -642,7 +725,7 @@ export type CreateSettlementResponse = GroupSettlement | SoloSettlement;
 // createdAt desc.
 export type GroupSettlementsResponse = GroupSettlement[];
 
-// Avoid: POST /api/groups/:groupId/settlements skips cache invalidation.
+// POST /api/groups/:groupId/settlements: same behaviour as GroupSettlementInput since Phase 4.
 export interface LegacyGroupSettlementInput {
   amount: number;
   payerId: UUID;
@@ -663,7 +746,7 @@ export interface SoloGuestsResponse {
 }
 
 export interface CreateSoloGuestRequest {
-  // Trimmed, <= 60 UTF-16 code units.
+  // Cleaned, 1-100 code points.
   name: string;
 }
 
@@ -716,39 +799,40 @@ export interface PersonalTransactionsQuery {
 export type PersonalTransactionsResponse = PersonalTransactionListItem[];
 
 export interface PersonalTransactionInput {
-  // Finite, > 0.
+  // > 0 after rounding to paise, <= 100,000,000.
   amount: number;
-  // Non-blank.
+  // Cleaned, 1-200 code points.
   description: string;
-  // Anything other than "INCOME"/"EXPENSE" becomes EXPENSE.
+  // Any case; omitted = EXPENSE; anything else is 400 "Transaction type is invalid" (Phase 4).
   type?: TransactionType;
-  // Normalised to the type's list; inferred from the description when omitted.
+  // Normalised to the type's list; inferred from the description when omitted; a non-string is 400.
   category?: TransactionCategory;
+  // 2000-01-01 .. today + 366 days.
   transactionDate?: LocalDateString;
 }
 
 export type CreatePersonalTransactionResponse = PersonalTransaction;
 
-// Full replace. category is optional server-side but re-inferred when omitted, so this type requires it.
+// amount and description are always required. Omitted type, category and date keep the stored values (Phase 4);
+// a type change without a category re-infers it. Unchanged legacy description/date values pass.
 export interface PersonalTransactionUpdateInput {
   amount: number;
   description: string;
-  type: TransactionType;
-  category: TransactionCategory;
-  // Unchanged when omitted.
+  type?: TransactionType;
+  category?: TransactionCategory;
   transactionDate?: LocalDateString;
 }
 
 export type UpdatePersonalTransactionResponse = PersonalTransaction;
 
-// Required in practice: without it the server skips cache invalidation.
+// Ignored since Phase 4 (DELETE always clears the caches); listed only because the web still sends it.
 export interface DeletePersonalTransactionQuery {
-  transactionDate: ISODateString | LocalDateString;
+  transactionDate?: ISODateString | LocalDateString;
 }
 
 export type DeletePersonalTransactionResponse = MessageResponse;
 
-// Every item is validated before any write (a 400 saves nothing), but a mid-batch DB failure can leave items saved.
+// 1-100 items. Every item is validated before any write and the writes are one transaction: all or nothing.
 export interface BatchCreatePersonalTransactionsRequest {
   expenses: PersonalTransactionInput[];
 }
@@ -832,14 +916,16 @@ export interface PersonalParseRequest {
 }
 
 export interface ParsedTransaction {
-  // Trimmed; may be "".
+  // Trimmed and cut to 200 code points; may be "".
   description: string;
-  // > 0.
+  // > 0, rounded to paise.
   amount: number;
   category: TransactionCategory;
   type: TransactionType;
-  // Meant to be "YYYY-MM-DD" but unvalidated; "today" is the server's UTC date.
-  transactionDate: string;
+  // Valid and in range; "today"/"yesterday" are IST (Asia/Kolkata) dates.
+  transactionDate: LocalDateString;
+  // The parsed date was invalid or out of range and was replaced by today; show a note on the row.
+  dateReplaced?: true;
 }
 
 export interface PersonalParseResponse {
@@ -959,6 +1045,7 @@ export type ActivityType =
   | "MEMBER_LEFT"
   | "GROUP_RENAMED"
   | "GROUP_ARCHIVED"
+  | "GROUP_UNARCHIVED"
   | "GROUP_SIMPLIFICATION_UPDATED";
 
 // Optional fields are missing on rows written by older code (present in live data).
@@ -971,15 +1058,22 @@ export interface ExpenseAddedMetadata {
   paidById?: UUID;
 }
 
+// participantIds is written on individual-payment rows but never returned.
 export interface ExpenseEditedMetadata {
   description: string;
   amount: number;
   category?: string;
+  // Individual payments, Phase 4 rows: the new payer and split users; split users trimmed like EXPENSE_ADDED.
+  paidById?: UUID;
+  splitUserIds?: UUID[];
 }
 
 export interface ExpenseDeletedMetadata {
   description: string;
   amount: number;
+  // Individual payments, Phase 4 rows; split users trimmed like EXPENSE_ADDED.
+  paidById?: UUID;
+  splitUserIds?: UUID[];
 }
 
 export interface SettlementAddedMetadata {
@@ -1025,8 +1119,8 @@ export interface ActivityBase {
   // localise from type + metadata where possible.
   message: string;
   createdAt: ISODateString;
-  // The actor. null when anonymised: an individual EXPENSE_ADDED you didn't pay, recorded by someone
-  // who is neither you nor the payer (then user.name is null and message starts "Someone added").
+  // The actor. null when anonymised: an individual-payment row you didn't pay, written by someone who is neither
+  // you nor the payer (then user.name is null and message starts "Someone added" / "updated" / "deleted").
   userId: UUID | null;
   // null for individual payments.
   groupId: UUID | null;
@@ -1050,6 +1144,7 @@ export type Activity =
   | (ActivityBase & { type: "MEMBER_LEFT"; metadata: null })
   | (ActivityBase & { type: "GROUP_RENAMED"; metadata: GroupRenamedMetadata | null })
   | (ActivityBase & { type: "GROUP_ARCHIVED"; metadata: null })
+  | (ActivityBase & { type: "GROUP_UNARCHIVED"; metadata: null })
   | (ActivityBase & { type: "GROUP_SIMPLIFICATION_UPDATED"; metadata: GroupSimplificationMetadata | null });
 
 // Up to 30, newest first.
@@ -1068,7 +1163,8 @@ export type RealtimeEventType =
   | "MEMBER_REMOVED"
   | "MEMBER_LEFT"
   | "MEMBER_UPDATED"
-  | "PROFILE_UPDATED";
+  | "PROFILE_UPDATED"
+  | "GROUP_DELETED";
 
 // Channel group:<groupId>.
 export interface GroupChannelEvent {
@@ -1089,9 +1185,10 @@ export interface UserChannelEvent {
 }
 
 // Channel user:<userId>, membership changes that name the group. The stream subscribes on MEMBER_ADDED
-// and unsubscribes on MEMBER_REMOVED / MEMBER_LEFT by itself.
+// and unsubscribes on MEMBER_REMOVED / MEMBER_LEFT / GROUP_DELETED by itself. GROUP_DELETED (Phase 4) is also sent
+// on group:<groupId>; remove the group's detail query instead of refetching it.
 export interface UserChannelMembershipEvent {
-  type: "MEMBER_ADDED" | "MEMBER_ROLE_UPDATED" | "MEMBER_REMOVED" | "MEMBER_LEFT";
+  type: "MEMBER_ADDED" | "MEMBER_ROLE_UPDATED" | "MEMBER_REMOVED" | "MEMBER_LEFT" | "GROUP_DELETED";
   userId: UUID;
   groupId: UUID;
   timestamp: ISODateString;
@@ -1107,11 +1204,21 @@ export interface SsePingPayload {
   timestamp: ISODateString;
 }
 
+// Phase 4: sent before the server closes the stream after a failed re-validation (about every 60 s).
+// expired / revoked: refresh the token and reconnect (sign out if the refresh is 401). gone: sign out.
+export interface SseReauthPayload {
+  reason: "expired" | "revoked" | "gone";
+}
+
 // Wire format: "event: <name>\ndata: <one-line JSON>\n\n". Nothing is sent on the default "message" event.
+// Also (Phase 4): "retry: 3000" before the connected frame, and a "reconnect later" frame
+// "retry: 15000\n: realtime unavailable\n\n" followed by a close when Redis or the DB is unavailable
+// (HTTP status still 200). Ignore lines starting with ":"; wait the retry value before reconnecting.
 export type SseMessage =
   | { event: "connected"; data: SseConnectedPayload }
   | { event: "update"; data: RealtimeUpdatePayload }
-  | { event: "ping"; data: SsePingPayload };
+  | { event: "ping"; data: SsePingPayload }
+  | { event: "reauth"; data: SseReauthPayload };
 
 // ---------- Bot linking (POST /api/telegram/link, POST /api/whatsapp/link) ----------
 
@@ -1127,6 +1234,7 @@ export interface LinkChatResponse {
 
 // ---------- Endpoint map ----------
 
+// Routes in IdempotentRoute also accept IdempotencyRequestHeaders.
 export interface ApiEndpoints {
   "POST /api/mobile/auth/google/nonce": { body: never; response: GoogleSignInNonce };
   "POST /api/mobile/auth/google": { body: GoogleSignInRequest; response: AuthTokens };
@@ -1152,19 +1260,18 @@ export interface ApiEndpoints {
   "DELETE /api/groups/:groupId/members/:memberId": { params: { groupId: UUID; memberId: UUID }; response: RemoveMemberResponse };
   "GET /api/groups/:groupId/members/:memberId/balances": { params: { groupId: UUID; memberId: UUID }; response: MemberBalancesResponse };
   "POST /api/groups/:groupId/leave": { params: { groupId: UUID }; response: LeaveGroupResponse };
-  // 400 body is ParseErrorBody.
   "POST /api/groups/:groupId/parse": { params: { groupId: UUID }; body: GroupParseRequest; response: GroupParseResponse };
 
   "POST /api/expenses": { body: ExpenseInput; response: CreateExpenseResponse };
   "PUT /api/expenses/:expenseId": { params: { expenseId: UUID }; body: ExpenseUpdateInput; response: UpdateExpenseResponse };
   "DELETE /api/expenses/:expenseId": { params: { expenseId: UUID }; response: DeleteExpenseResponse };
   "GET /api/groups/:groupId/expenses": { params: { groupId: UUID }; response: GroupExpensesResponse };
-  // Avoid; use POST /api/expenses.
+  // Legacy twin of POST /api/expenses with a group; prefer that one.
   "POST /api/groups/:groupId/expenses": { params: { groupId: UUID }; body: LegacyGroupExpenseInput; response: CreateExpenseResponse };
 
   "POST /api/settlements": { body: SettlementInput; response: CreateSettlementResponse };
   "GET /api/groups/:groupId/settlements": { params: { groupId: UUID }; response: GroupSettlementsResponse };
-  // Avoid; use POST /api/settlements with groupId.
+  // Legacy twin of POST /api/settlements with groupId; prefer that one.
   "POST /api/groups/:groupId/settlements": { params: { groupId: UUID }; body: LegacyGroupSettlementInput; response: GroupSettlement };
   "GET /api/solo/guests": { response: SoloGuestsResponse };
   "POST /api/solo/guests": { body: CreateSoloGuestRequest; response: CreateSoloGuestResponse };

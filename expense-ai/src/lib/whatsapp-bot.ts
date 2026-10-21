@@ -1,19 +1,30 @@
 import crypto from "crypto";
 import prisma from "@/lib/prisma";
-import { ensureRedis } from "@/lib/redis";
+import { withRedis, type AppRedisClient } from "@/lib/redis";
 import { RequestError, logRouteError } from "@/lib/http";
 
 const BASE = `https://graph.facebook.com/v20.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}`;
 
+// Webhooks answer synchronously, so a slow Graph API must not hold the request. Never throws:
+// a failed reply must not undo or repeat the work it reports.
+const OUTBOUND_TIMEOUT_MS = 5000;
+
 async function call(body: object): Promise<void> {
-  const res = await fetch(`${BASE}/messages`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
-    },
-    body: JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
+    });
+  } catch (error) {
+    logRouteError("WhatsApp API error", error);
+    return;
+  }
 
   if (!res.ok) {
     // Meta's error text can quote the recipient number, so only the numeric code is logged.
@@ -24,6 +35,8 @@ async function call(body: object): Promise<void> {
 }
 
 const LINK_TTL_SECONDS = 900;
+// Fits a cold TLS round trip to the cloud Redis.
+const LINK_REDIS_TIMEOUT_MS = 2000;
 const LINK_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_IDENTITY_LENGTH = 64;
 const linkKey = (token: string) => `wa:link:${token}`;
@@ -61,29 +74,31 @@ function parseLinkRequest(raw: string | null): WhatsAppLinkRequest | null {
   return { phone: fields.phone, name: name || null };
 }
 
+// Fails closed (503) within the bound: without the token store there is nothing to link.
+async function withLinkRedis<T>(op: (redis: AppRedisClient) => Promise<T>): Promise<T> {
+  try {
+    return await withRedis(op, { timeoutMs: LINK_REDIS_TIMEOUT_MS });
+  } catch (error) {
+    logRouteError("WhatsApp link token error", error);
+    throw new RequestError(WHATSAPP_LINK_UNAVAILABLE, 503);
+  }
+}
+
 export async function createWhatsAppLinkToken(request: WhatsAppLinkRequest): Promise<string> {
-  const redis = await ensureRedis();
   const token = crypto.randomBytes(16).toString("hex");
-  await redis.setEx(linkKey(token), LINK_TTL_SECONDS, JSON.stringify(request));
+  await withLinkRedis((redis) => redis.setEx(linkKey(token), LINK_TTL_SECONDS, JSON.stringify(request)));
   return token;
 }
 
 export async function peekWhatsAppLinkToken(token: string): Promise<WhatsAppLinkRequest | null> {
-  const redis = await ensureRedis();
-  return parseLinkRequest(await redis.get(linkKey(token)));
+  return parseLinkRequest(await withLinkRedis((redis) => redis.get(linkKey(token))));
 }
 
 // GET and DEL in one MULTI, so a double click or two accounts racing on one token
 // can never both receive the phone number.
 async function consumeWhatsAppLinkToken(token: string): Promise<WhatsAppLinkRequest | null> {
-  let raw: unknown;
-  try {
-    const redis = await ensureRedis();
-    [raw] = await redis.multi().get(linkKey(token)).del(linkKey(token)).exec();
-  } catch (error) {
-    logRouteError("WhatsApp link token error", error);
-    throw new RequestError(WHATSAPP_LINK_UNAVAILABLE, 503);
-  }
+  // A timed-out MULTI may still have deleted the token; the user then re-sends /start.
+  const [raw] = await withLinkRedis((redis) => redis.multi().get(linkKey(token)).del(linkKey(token)).exec());
   return parseLinkRequest(typeof raw === "string" ? raw : null);
 }
 

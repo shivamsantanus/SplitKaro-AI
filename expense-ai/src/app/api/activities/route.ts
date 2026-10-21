@@ -3,8 +3,10 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
-import { logRouteError } from "@/lib/http";
+import { errorResponse } from "@/lib/http";
 import type { Prisma } from "@/generated/prisma";
+
+const FEED_SIZE = 30;
 
 // Stored messages written before the email fallback was removed can embed an email; the
 // feed reaches members who never shared a group with that person, so redact on read.
@@ -26,41 +28,60 @@ function redactEmails(message: string) {
 
 type FeedActivity = { type: string; groupId: string | null; userId: string; metadata: Prisma.JsonValue };
 
+function metadataObject(metadata: Prisma.JsonValue) {
+  // Json metadata may be null, an array or a primitive on old rows.
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : null;
+}
+
+// An individual payment row: legacy EXPENSE_ADDED rows carry splitUserIds; newer added/edited/deleted
+// rows also carry participantIds. Legacy edited/deleted rows carry neither and stay actor-only.
 function soloSplit(activity: FeedActivity) {
-  const { metadata } = activity;
-  if (activity.groupId !== null || !metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+  const metadata = metadataObject(activity.metadata);
+  if (activity.groupId !== null || !metadata) {
     return null;
   }
-  return Array.isArray(metadata.splitUserIds) ? { splitUserIds: metadata.splitUserIds, paidById: metadata.paidById } : null;
-}
-
-function metadataPaidById(metadata: Prisma.JsonValue) {
-  return metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata.paidById : undefined;
-}
-
-function anonymiseActor(message: string, actorName: string | null) {
-  const verb = ' added "';
-  const ownPrefix = `${displayName({ name: actorName })}${verb}`;
-  if (message.startsWith(ownPrefix)) {
-    return `Someone${message.slice(ownPrefix.length - verb.length)}`;
+  const splitUserIds = Array.isArray(metadata.splitUserIds) ? metadata.splitUserIds : null;
+  if (!splitUserIds && !Array.isArray(metadata.participantIds)) {
+    return null;
   }
-  // The actor may have been renamed since the row was written.
-  const verbIndex = message.indexOf(verb);
-  return verbIndex === -1 ? "Someone added an expense" : `Someone${message.slice(verbIndex)}`;
+  return { splitUserIds, paidById: metadata.paidById };
+}
+
+const ACTOR_VERBS = [' added "', ' updated "', ' deleted "'];
+
+const ANONYMOUS_FALLBACK: Record<string, string> = {
+  EXPENSE_EDITED: "Someone updated an expense",
+  EXPENSE_DELETED: "Someone deleted an expense",
+};
+
+function anonymiseActor(message: string, actorName: string | null, type: string) {
+  const actor = displayName({ name: actorName });
+  if (ACTOR_VERBS.some((verb) => message.startsWith(`${actor}${verb}`))) {
+    return `Someone${message.slice(actor.length)}`;
+  }
+  // The actor may have been renamed since the row was written; the first verb follows the name.
+  const verbIndexes = ACTOR_VERBS.map((verb) => message.indexOf(verb)).filter((index) => index !== -1);
+  if (verbIndexes.length > 0) {
+    return `Someone${message.slice(Math.min(...verbIndexes))}`;
+  }
+  return ANONYMOUS_FALLBACK[type] ?? "Someone added an expense";
 }
 
 function sanitizeMetadata(activity: FeedActivity, viewerId: string, viewerActsAsPayer: boolean) {
-  const { metadata } = activity;
-  // Json metadata may be null, an array or a primitive on old rows; only objects carry emails.
-  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
-    return metadata;
+  const metadata = metadataObject(activity.metadata);
+  if (!metadata) {
+    return activity.metadata;
   }
 
+  // participantIds exists only for the server-side feed filter; it names co-participants, so no viewer gets it.
   const { addedUserEmails, addedUserEmail, ...rest } = metadata;
+  delete rest.participantIds;
   const solo = soloSplit(activity);
   // A solo non-payer may know only their own part (PRIV-5); co-participant ids can be turned into names.
   if (solo && !viewerActsAsPayer) {
-    return { ...rest, splitUserIds: solo.splitUserIds.includes(viewerId) ? [viewerId] : [] };
+    return solo.splitUserIds
+      ? { ...rest, splitUserIds: solo.splitUserIds.includes(viewerId) ? [viewerId] : [] }
+      : rest;
   }
   if (activity.type !== "MEMBER_ADDED") {
     return rest;
@@ -102,7 +123,21 @@ export async function GET() {
 
     const groupIds = memberships.map((membership) => membership.groupId);
 
-    const [groupActivities, recentSoloActivities] = await Promise.all([
+    // Filtered in the DB, so the viewer's rows never fall outside a platform-wide window of
+    // newer solo rows. A guest's payments are recorded by its owner, so userId covers them.
+    const soloWhere: Prisma.ActivityWhereInput = {
+      groupId: null,
+      OR: [
+        { userId: user.id },
+        { metadata: { path: ["splitUserIds"], array_contains: [user.id] } },
+        { metadata: { path: ["participantIds"], array_contains: [user.id] } },
+        { metadata: { path: ["paidById"], equals: user.id } },
+        { metadata: { path: ["payerId"], equals: user.id } },
+        { metadata: { path: ["receiverId"], equals: user.id } },
+      ],
+    };
+
+    const [groupActivities, soloActivities] = await Promise.all([
       groupIds.length > 0
         ? prisma.activity.findMany({
             where: {
@@ -115,13 +150,11 @@ export async function GET() {
               user: { select: { name: true } },
               group: { select: { name: true } },
             },
-            take: 30,
+            take: FEED_SIZE,
           })
         : Promise.resolve([]),
       prisma.activity.findMany({
-        where: {
-          groupId: null,
-        },
+        where: soloWhere,
         orderBy: {
           createdAt: "desc",
         },
@@ -129,12 +162,13 @@ export async function GET() {
           user: { select: { name: true } },
           group: { select: { name: true } },
         },
-        take: 50,
+        take: FEED_SIZE,
       }),
     ]);
 
-    const soloPayerIds = [...new Set(recentSoloActivities.map((activity) => metadataPaidById(activity.metadata)))]
-      .filter((id): id is string => typeof id === "string" && id !== user.id);
+    const soloPayerIds = [
+      ...new Set(soloActivities.map((activity) => metadataObject(activity.metadata)?.paidById)),
+    ].filter((id): id is string => typeof id === "string" && id !== user.id);
     // A guest cannot sign in, so its owner acts as the payer of what the guest paid.
     const ownGuestPayerIds = new Set(
       soloPayerIds.length > 0
@@ -149,38 +183,9 @@ export async function GET() {
     const actsAsPayer = (paidById: unknown) =>
       paidById === user.id || (typeof paidById === "string" && ownGuestPayerIds.has(paidById));
 
-    const soloActivities = recentSoloActivities.filter((activity) => {
-      if (activity.userId === user.id) {
-        return true;
-      }
-
-      const metadata =
-        activity.metadata && typeof activity.metadata === "object"
-          ? (activity.metadata as {
-              splitUserIds?: unknown;
-              paidById?: unknown;
-              payerId?: unknown;
-              receiverId?: unknown;
-            })
-          : null;
-
-      if (!metadata) {
-        return false;
-      }
-
-      if (Array.isArray(metadata.splitUserIds) && metadata.splitUserIds.includes(user.id)) {
-        return true;
-      }
-
-      return actsAsPayer(metadata.paidById) || metadata.payerId === user.id || metadata.receiverId === user.id;
-    });
-
-    const dedupedActivities = [...groupActivities, ...soloActivities]
+    const feed = [...groupActivities, ...soloActivities]
       .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime())
-      .filter((activity, index, allActivities) => {
-        return allActivities.findIndex((candidate) => candidate.id === activity.id) === index;
-      })
-      .slice(0, 30)
+      .slice(0, FEED_SIZE)
       .map((activity) => {
         const solo = soloSplit(activity);
         const viewerActsAsPayer = solo !== null && actsAsPayer(solo.paidById);
@@ -190,20 +195,16 @@ export async function GET() {
             ...activity,
             userId: null,
             user: { name: null },
-            message: redactEmails(anonymiseActor(activity.message, activity.user.name)),
+            message: redactEmails(anonymiseActor(activity.message, activity.user.name, activity.type)),
             metadata,
           };
         }
         return { ...activity, message: redactEmails(activity.message), metadata };
       });
 
-    await setCache(cacheKey, dedupedActivities, 60);
-    return NextResponse.json(dedupedActivities);
+    await setCache(cacheKey, feed, 60);
+    return NextResponse.json(feed);
   } catch (error) {
-    logRouteError("Activities fetch error", error);
-    return NextResponse.json(
-      { message: "Something went wrong" },
-      { status: 500 }
-    );
+    return errorResponse("Activities fetch error", error);
   }
 }
