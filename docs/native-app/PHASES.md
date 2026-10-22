@@ -817,7 +817,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
     - group cards sorted by name, Individual Payments last;
     - collapsible Spending Overview, which loads analytics only when opened.
   - **Group detail:**
-    - `useGroupSummary` + `useGroupFeed` (infinite, 30 a page, prefetch 1.5 screens ahead);
+    - `useGroupSummary` + `useGroupFeed` (infinite, 30 a page, prefetch 1.5 screens ahead), rendered with **FlashList** (`@shopify/flash-list` 2.3.2, JS-only; added after the phone test, below);
     - members row, balances strip (with "(left)" markers), simplify switch, Who Owes Whom, Insights, and the feed (expense cards that expand to splits; settlement pills);
     - "Group not available" on 403/404;
     - a pull to refresh trims the feed to page 1 first.
@@ -841,10 +841,35 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
     - `e2e-security.mjs` 532/532 and `e2e-correctness.mjs` 1564/1564 (1481 + 83 `feed`), run after the refactor.
     - The auth routes weren't touched, so the auth e2e suites weren't rerun.
   - **Review:** one independent review of the diff found no serious defects and 2 minor ones, both fixed: the feed's check-order comment in `api-types.ts`, and the Me tab's testIDs clashing with Home's.
+- **Follow-up run on the user's phone** (2026-10-23, Redmi 9 M2004J19C, Android 12/MIUI; same fixtures on a rebuilt test DB):
+  - **Numbers vs the web: 29/29.** Everything in the 19 above, plus Home's Groups activity view for all four users, the archived lists, and the archived Manali Trip group page.
+  - **Scrolling (the acceptance item):**
+    - Method: frame stats (`dumpsys gfxinfo`) with a production JS bundle; 60 flings through the 1,500-expense group, 3 trials per configuration.
+    - The emulator couldn't judge it, but the phone could. **The committed FlatList was not smooth**, so the feed moved to **FlashList**.
+
+    | Config (3 trials each) | Janky frames | Median | 95th pct | 99th pct |
+    |---|---|---|---|---|
+    | FlatList, stress flings (1,600 px in 150 ms) | 21-26% | 20-21 ms | 97-133 ms | 125-250 ms |
+    | FlashList, stress flings | 8-15% | 15-17 ms | 44-61 ms | 57-113 ms |
+    | FlashList, normal flicks (1,600 px in 400 ms) | 2-10% | 17-18 ms | 26-34 ms | 34-48 ms |
+    | Phone's Settings app, normal flicks (baseline) | 8% | 16 ms | 34 ms | 38 ms |
+    | Phone's Settings app, stress flings (baseline) | 0% | 6 ms | 8 ms | 9 ms |
+
+    - At a normal flick speed the feed matches the phone's own Settings app. Only extreme flings still drop frames.
+    - What it isn't: bare one-line rows give about 2% jank, so the list and paging aren't the cost. Removing the icons changed nothing measurable, and removing the card's clipping and ripple didn't help. The remaining cost is the card's general weight (about 13 native views per row).
+    - If it matters later: flatten the expense card (fewer views and text blocks).
+  - **Screen-reader labels:** an automated check of the accessibility tree found 0 unlabeled tappable elements on Home, Groups (Spending Overview open), the group header, the feed (expanded card), Personal and Me. It checks labels only; it isn't a TalkBack listening pass.
+  - **Auth suites** rerun for completeness: `e2e-mobile-auth.mjs` 45/45, `e2e-google-auth.mjs` 72/72.
+  - FlashList feed checked on the phone: order, tap-to-expand splits, colours (light theme), paging (16-18 pages fetched per stress run).
+  - **Testing on this phone (MIUI), for future phases:**
+    - adb taps and typing need **Developer options > "USB debugging (Security settings)"**, which needs a Mi account.
+    - MIUI kills the app when you leave it, and ignores `svc power stayon`. Set Sleep to "Never" while testing, and set it back afterwards.
+    - A local build won't install over the EAS build (signature mismatch); uninstall first.
+    - The dev build still has to be opened by intent, not the launcher icon.
+    - **Never type through adb without checking focus first.** Once, with the app killed in the background, a script's taps and typing (dev-login credentials included) went into the home screen's Google search box. It was cleared and nothing was submitted, but Google's suggestion service may have received the typed text. The scratchpad scripts now type only when `com.splitkaro.app` is in front and the focused field is `login-email` / `login-password` (secure).
 - **Not verified:**
-  - **"Scrolls smoothly" on real hardware.** This emulator can't render smoothly for any app. With the same 60 flings, frame stats with a production JS bundle (`expo start --no-dev --minify`) were a median of 44 ms for the 1,500-expense feed against 42 ms for Android's own Settings app (both about 33-44% janky). SplitKaro had a heavier tail (p99 300 ms vs 85 ms) when pages mount. **Check on the Redmi 9 (or another phone) before release**, and consider FlashList if it stutters there.
   - iOS (no Mac; Apple deferred): native tabs and SF Symbol names are type-checked only.
-  - TalkBack on the new screens.
+  - A real TalkBack listening pass (labels were checked automatically, above).
 - **Leftovers / notes for later phases:**
   - **Phase 7:** Settle buttons on the balance chips, the add-expense bar, add member, settings, and edit/delete on expense cards are not built. The web shows edit/delete to everyone in real groups and payer-only in Individual Payments.
   - **Phase 8:** the Groups tab's **Activity** and **People** segments, and the Personal tab.

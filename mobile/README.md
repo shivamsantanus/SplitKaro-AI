@@ -329,6 +329,10 @@ from outside the app with `splitkaroai://group/<id>` (`solo-transactions` is Ind
 | Group | `useGroupSummary(id)` (`["group",id,"summary"]`) | `/api/groups/:id/summary` |
 | Group feed | `useGroupFeed(id)` (`["group",id,"feed"]`, infinite, 30 a page) | `/api/groups/:id/feed` |
 
+The feed is a **FlashList** (`@shopify/flash-list`), not a FlatList: on a Redmi 9 the FlatList dropped 21-26%
+of frames on fast flings, FlashList 8-15%, and at normal speed it matches the phone's own Settings app
+(numbers in PHASES.md, Phase 6). Keep long lists on FlashList, and keep rows light.
+
 The group screen never loads the full detail: the summary carries the Insights numbers
 (computed by the server over every expense), and the feed pages in with `onEndReached`.
 Both keys sit under `["group", id]`, so `invalidateAfter()` covers them. A pull to refresh
