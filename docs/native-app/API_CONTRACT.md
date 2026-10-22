@@ -308,6 +308,8 @@ One set of rules for every expense, settlement, personal-transaction, group-name
 | GET | `/api/groups[?archived=true]` | Group list with your balances | 200 `GroupSummary[]` | Cached 120 s; solo entry last |
 | POST | `/api/groups` | Create a group | 201 `GroupRow` | No event; idempotency key |
 | GET | `/api/groups/:groupId` | Group detail, or `solo-transactions` | 200 `GroupDetailResponse` | Cached 120 s / 300 s; membership checked before the cache |
+| GET | `/api/groups/:groupId/summary` | Detail without expenses and settlements, plus Insights stats (Phase 6) | 200 `GroupSummaryResponse` | Same checks and cache entry as the detail |
+| GET | `/api/groups/:groupId/feed[?limit=&cursor=]` | Expenses and settlements merged, one page (Phase 6) | 200 `GroupFeedPage` | Same checks and cache entry as the detail; keyset paging |
 | PUT | `/api/groups/:groupId` | Rename, archive, simplify (admin) | 200 `GroupRow` | `GROUP_UPDATED` only when something changed |
 | DELETE | `/api/groups/:groupId` | Delete a group (admin) | 200 message | `GROUP_DELETED`; **409 `GROUP_UNSETTLED` until every balance is settled** |
 | POST | `/api/groups/:groupId/members` | Add registered users by email (any member) | 201 `AddMembersResponse` | `MEMBER_ADDED`; at most 25; 30/h/user; not on archived groups; idempotency key |
@@ -557,6 +559,19 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 - **Cache:** `group:<gid>:<uid>`, 120 s; `group:solo-transactions:<uid>`, 300 s.
 - **Web behaviour:** the web hook throws `NOT_FOUND` on 403 or 404 and navigates away (`src/hooks/queries/useGroupDetail.ts:5`).
 - **Still 403 for a missing group** (Phase 3 behaviour kept): unlike PUT and DELETE on the same path, which answer 404 `Group not found`.
+
+**`GET /api/groups/:groupId/summary`** (Phase 6, Q20; `groups/[groupId]/summary/route.ts`, `src/lib/group-detail-service.ts`)
+- Reads the **same detail** as `GET /api/groups/:groupId`: the same check order (401, 404 `User not found`, 403 for a non-member or a missing group), the same cache entry `group:<gid>:<uid>`, so cache clears and realtime rules need nothing new. Works for `solo-transactions`.
+- **200:** the detail without `expenses` and `settlements`, plus `stats` (`GroupStats`): `expenseCount`, `settlementCount`, `total` (sum of every expense), `myShare` (sum of your splits), `iPaid` (expenses whose `paidById` is you), `settledOut` (settlements you paid), and `categories` (`{ category, total, count }` by total desc; empty category = `OTHER`).
+- These are the web's group Insights (`groups/[groupId]/page.tsx`), computed with the same raw float sums in the same order, so they equal what the web shows. Round with `roundCurrencyAmount` before display. Net balance is still the sum of `debts`.
+
+**`GET /api/groups/:groupId/feed[?limit=&cursor=]`** (Phase 6, Q20; `groups/[groupId]/feed/route.ts`)
+- Same checks and cache entry as the detail. A bad `limit` or `cursor` is checked after auth: 400 `Invalid limit` (not an integer 1-100) or 400 `Invalid cursor`.
+- **200:** `{ items, nextCursor }`. Items are the detail's expenses and settlements, each with `kind: "expense" | "settlement"` and otherwise exactly the detail's fields (solo items keep `youActAsPayer` and the trimmed splits).
+- **Order:** the web's merged feed, newest first by `transactionDate` (settlements: `createdAt`), ties broken by id descending.
+- **Paging:** `limit` defaults to 30. `nextCursor` is opaque (base64url of the last row's sort key) and `null` on the last page. Keyset paging means a row added or deleted between pages never makes the next page repeat or skip older rows; a refetch of page 1 shows new rows.
+- **Cost:** the server still loads the full ledger for balances, so paging saves payload and client memory, not DB work. Each page re-reads the cached detail (one Redis GET of the whole group); fine at today's sizes, and Q28 caps would bound it.
+- The web keeps using the full detail. Old app versions are unaffected (both routes are new).
 
 **`PUT /api/groups/:groupId`** (`[groupId]/route.ts`)
 - **Body (every field optional):**
@@ -1289,6 +1304,7 @@ On mobile:
 - `["me"]` for `GET /api/me`
 - `["soloGuests"]` for `GET /api/solo/guests`
 - `["group", gid, "balances", memberId]` for the member-balances endpoint
+- `["group", gid, "summary"]` for `/summary` and `["group", gid, "feed"]` (infinite) for `/feed` (Phase 6). The app uses these instead of the full detail; both sit under `["group", gid]`, so every rule below that refreshes or removes the group covers them.
 - `["userLookup", email]` for `/api/users/find`; no caching needed
 
 **What to invalidate after each mutation** (one helper; the web invalidates inconsistently):
@@ -1359,6 +1375,7 @@ The web route is in brackets after each screen.
 - A name field and a Trip/Home/Lunch/Other type picker. The type is UI only.
 
 **Group detail** [`/groups/[groupId]`]
+- **Mobile (Phase 6)** loads `/summary` for everything above the feed and `/feed` page by page for the list; the numbers below are the same either way.
 - **Header** in the primary colour: back, name, 3 initials, "N members". For real groups only: "+ add member" and settings.
 - **Balances strip:** one chip per debt the server sends (the web filters `|amount| < 0.005`, which drops nothing). Emerald means they owe you, rose means you owe them. Each chip has **Settle**.
   - A row with `isFormerMember` gets a "(left)" marker on the side that is no longer in `members`. Its Settle opens "Record Payment" prefilled with the shown amount and the note "{name} has left the group. You can record up to {amount}." (§2.2E caps it).
@@ -1668,7 +1685,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q19.** Realtime transport. Should the server add `id:` fields (for replay) and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect, and since Phase 4 GROUP_DELETED, sends `retry:` lines, re-validates every 60 s and picks up a group you create at the next tick.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
 
-**Q20.** No endpoint paginates (group detail returns every expense, the transactions list without a month returns all history). Acceptable for launch, or should cursor pagination be added (additive and non-breaking) before Phase 6?
+**Q20. Resolved in Phase 6 (2026-10-22, user: add cursor pagination):** `GET /api/groups/:id/summary` and `GET /api/groups/:id/feed` (§2.2C), read from the cached detail; the web is unchanged. The personal transactions list is still unpaged (Phase 8 sends month and year anyway). Original question: No endpoint paginates (group detail returns every expense, the transactions list without a month returns all history). Acceptable for launch, or should cursor pagination be added (additive and non-breaking) before Phase 6?
 
 **Q21.** Should preferences (language, theme, accent, include-group toggle) stay device-local, which needs no DB change, or sync to the account, which needs an additive migration on live data?
 

@@ -44,6 +44,31 @@
     "a11y": {
       "loading": "लोड हो रहा है",
       "closeSheet": "बंद करें"
+    },
+    "dashboard": {
+      "fallbackName": "दोस्त",
+      "groupFallback": "ग्रुप"
+    },
+    "feed": {
+      "paid": "{payer} ने {receiver} को भुगतान किया"
+    },
+    "groups": {
+      "individualPayments": "व्यक्तिगत भुगतान"
+    },
+    "comingSoon": {
+      "title": "जल्द आ रहा है",
+      "personal": "निजी आय और खर्च अगले अपडेट में आएंगे। तब तक आप इन्हें वेबसाइट पर इस्तेमाल कर सकते हैं।"
+    },
+    "groupDetail": {
+      "archived": "यह ग्रुप आर्काइव किया गया है।",
+      "adminOnly": "इसे सिर्फ़ ग्रुप एडमिन बदल सकते हैं।",
+      "whoOwesWhom": "किसका किस पर बकाया",
+      "owes": "को देना है",
+      "expenseCount": "{count} खर्च",
+      "settledAmount": "{amount} चुकाया",
+      "goneTitle": "ग्रुप उपलब्ध नहीं है",
+      "goneDescription": "हो सकता है इसे हटा दिया गया हो, या आप अब इसके सदस्य नहीं हैं।",
+      "loadMoreFailed": "पुरानी एंट्री लोड नहीं हो सकीं।"
     }
   }
 }

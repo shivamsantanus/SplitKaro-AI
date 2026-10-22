@@ -64,6 +64,31 @@
       "missingGoogleClientId": "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID is not set or is not a web client ID. Add it to mobile/.env.local (see mobile/README.md) and reload the app.",
       "googleMisconfigured": "Google rejected this build's configuration. Check that an Android OAuth client exists for this package and signing SHA-1, in the same project as the web client ID. Never register the public React Native debug key (SHA-1 5E:8F:16…); see mobile/README.md, \"Google sign-in\".",
       "googleReauthFailed": "Google reported \"account reauth failed\". Offline, that's expected; online, it usually means this build's signing SHA-1 isn't registered (see mobile/README.md)."
+    },
+    "dashboard": {
+      "fallbackName": "there",
+      "groupFallback": "Group"
+    },
+    "feed": {
+      "paid": "{payer} paid {receiver}"
+    },
+    "groups": {
+      "individualPayments": "Individual Payments"
+    },
+    "comingSoon": {
+      "title": "Coming soon",
+      "personal": "Personal income and expenses arrive in the next update. You can use them on the website meanwhile."
+    },
+    "groupDetail": {
+      "archived": "This group is archived.",
+      "adminOnly": "Only group admins can change this.",
+      "whoOwesWhom": "Who Owes Whom",
+      "owes": "owes",
+      "expenseCount": "{count} expenses",
+      "settledAmount": "{amount} settled",
+      "goneTitle": "Group not available",
+      "goneDescription": "It may have been deleted, or you're no longer a member.",
+      "loadMoreFailed": "Couldn't load older entries."
     }
   }
 }

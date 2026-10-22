@@ -19,7 +19,7 @@ import { formatDate } from '@/lib/dates';
 import { useTheme } from '@/theme/theme-context';
 import { Spacing } from '@/theme/tokens';
 
-export default function HomeScreen() {
+export default function MeScreen() {
   const { colors } = useTheme();
   const { t } = useLanguage();
   const online = useOnline();
@@ -40,19 +40,20 @@ export default function HomeScreen() {
   }
 
   return (
-    <Screen onRefresh={() => me.refetch()}>
-      {banner && <Banner testID="home-banner" text={banner.text} tone={banner.tone} />}
+    <Screen edges={['top']} onRefresh={() => me.refetch()}>
+      <Text variant="title">{t('nav.me')}</Text>
+      {banner && <Banner testID="me-banner" text={banner.text} tone={banner.tone} />}
 
       {me.data ? (
         <Profile profile={me.data} />
       ) : me.isError ? (
-        <ErrorState testID="home-error" error={me.error} onRetry={() => me.refetch()} />
+        <ErrorState testID="me-error" error={me.error} onRetry={() => me.refetch()} />
       ) : online ? (
-        <ActivityIndicator testID="home-loading" style={styles.loading} color={colors.primary} />
+        <ActivityIndicator testID="me-loading" style={styles.loading} color={colors.primary} />
       ) : null}
 
       <Button
-        testID="home-sign-out"
+        testID="me-sign-out"
         title={signingOut ? t('mobile.home.signingOut') : t('profile.logout')}
         variant="secondary"
         onPress={onSignOut}
@@ -73,7 +74,7 @@ function Profile({ profile }: { profile: MeProfile }) {
   ];
 
   return (
-    <Card testID="home-profile">
+    <Card testID="me-profile">
       <Text variant="label" tone="secondary">
         {t('mobile.home.signedInAs')}
       </Text>

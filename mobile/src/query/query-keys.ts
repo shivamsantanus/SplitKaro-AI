@@ -8,6 +8,9 @@ export const queryKeys = {
   allGroups: ['groups'] as const,
   group: (groupId: string) => ['group', groupId] as const,
   soloGroup: ['group', 'solo-transactions'] as const,
+  // Under ['group', id], so every rule that refreshes the group refreshes these too.
+  groupSummary: (groupId: string) => ['group', groupId, 'summary'] as const,
+  groupFeed: (groupId: string) => ['group', groupId, 'feed'] as const,
   memberBalances: (groupId: string, memberId: string) => ['group', groupId, 'balances', memberId] as const,
   activities: ['activities'] as const,
   friends: ['friends'] as const,

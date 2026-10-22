@@ -44,6 +44,31 @@
     "a11y": {
       "loading": "ଲୋଡ୍ ହେଉଛି",
       "closeSheet": "ବନ୍ଦ କରନ୍ତୁ"
+    },
+    "dashboard": {
+      "fallbackName": "ବନ୍ଧୁ",
+      "groupFallback": "ଗ୍ରୁପ୍"
+    },
+    "feed": {
+      "paid": "{payer} {receiver}ଙ୍କୁ ପେମେଣ୍ଟ କଲେ"
+    },
+    "groups": {
+      "individualPayments": "ବ୍ୟକ୍ତିଗତ ପେମେଣ୍ଟ"
+    },
+    "comingSoon": {
+      "title": "ଶୀଘ୍ର ଆସୁଛି",
+      "personal": "ବ୍ୟକ୍ତିଗତ ଆୟ ଓ ଖର୍ଚ୍ଚ ପରବର୍ତ୍ତୀ ଅପଡେଟରେ ଆସିବ। ସେତେବେଳ ପର୍ଯ୍ୟନ୍ତ ଆପଣ ୱେବସାଇଟରେ ବ୍ୟବହାର କରିପାରିବେ।"
+    },
+    "groupDetail": {
+      "archived": "ଏହି ଗ୍ରୁପ୍ ଆର୍କାଇଭ୍ କରାଯାଇଛି।",
+      "adminOnly": "କେବଳ ଗ୍ରୁପ୍ ଆଡମିନ୍ ଏହା ବଦଳାଇପାରିବେ।",
+      "whoOwesWhom": "କିଏ କାହାକୁ ଦେବେ",
+      "owes": "ଦେବେ",
+      "expenseCount": "{count}ଟି ଖର୍ଚ୍ଚ",
+      "settledAmount": "{amount} ପରିଶୋଧ",
+      "goneTitle": "ଗ୍ରୁପ୍ ଉପଲବ୍ଧ ନାହିଁ",
+      "goneDescription": "ଏହାକୁ ହୁଏତ ଡିଲିଟ୍ କରାଯାଇଛି, କିମ୍ବା ଆପଣ ଆଉ ସଦସ୍ୟ ନାହାଁନ୍ତି।",
+      "loadMoreFailed": "ପୁରୁଣା ଏଣ୍ଟ୍ରି ଲୋଡ୍ ହୋଇପାରିଲା ନାହିଁ।"
     }
   }
 }

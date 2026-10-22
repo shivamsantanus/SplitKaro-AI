@@ -13,11 +13,11 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 1 | App shell, auth flow (dev login), API client | ✅ Done (2026-10-17) |
 | 2 | Google sign-in, Android (iOS + Sign in with Apple deferred) | ✅ Done (2026-10-17): code and backend tests; the real-account check moved to 2A |
 | 2A | Accounts & credentials, guided one at a time: Google OAuth clients, Expo/EAS, real Google sign-in | ✅ Done (2026-10-18) |
-| 2B | Remaining accounts, guided: Google Cloud Owner check, Play Console, Apple Developer, Firebase (FCM), crash reporting. Checklist: `ACCOUNTS.md` | ✅ Done for now (2026-10-18): Owner check done; Play, Apple, Firebase, crash reporting deferred by choice (free tier). Apple at start of Phase 6, Firebase before Phase 9, Play and crash reporting before Phase 11 |
+| 2B | Remaining accounts, guided: Google Cloud Owner check, Play Console, Apple Developer, Firebase (FCM), crash reporting. Checklist: `ACCOUNTS.md` | ✅ Done for now (2026-10-18): Owner check done; Play, Apple, Firebase, crash reporting deferred by choice (free tier). Apple re-deferred at the start of Phase 6 (2026-10-22): revisit before Phase 9/11; Firebase before Phase 9, Play and crash reporting before Phase 11 |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ✅ Done (2026-10-18) on this branch only; the live site gets it when the branch ships. Live-data audit SQL is waiting for the user |
 | 4 | Backend hardening II: correctness & validation | ✅ Done (2026-10-21) on this branch only, like Phase 3. Live-data audit SQL is waiting for the user |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ✅ Done (2026-10-21) |
-| 6 | Groups (read): dashboard, groups list, group detail | ⬜ |
+| 6 | Groups (read): dashboard, groups list, group detail | ✅ Done (2026-10-22), plus cursor pagination (Q20) on the backend, this branch only |
 | 7 | Money (write): expenses, splits, settle up, individual payments | ⬜ |
 | 8 | Personal finance, activity, friends, profile | ⬜ |
 | 9 | Realtime (SSE) + push notifications + deep links | ⬜ |
@@ -765,7 +765,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 
 ---
 
-## Phase 6 — Groups (read)
+## Phase 6 — Groups (read) ✅
 
 **Decision to ask up front:** **Q20**, pagination. No endpoint paginates today, and group detail returns every expense. Adding cursor pagination is additive and non-breaking.
 
@@ -780,6 +780,80 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 **Acceptance:**
 - With seeded test users, numbers match the web app exactly for every group.
 - A group with many members and expenses scrolls smoothly (use `FlatList`/`FlashList`, not `ScrollView` maps).
+
+**Decisions (user, 2026-10-22):**
+- **Q20: add cursor pagination** (backend, additive).
+- **Apple Developer: keep deferring** (free tier). Revisit before Phase 9 (iOS push) or Phase 11.
+- **Icons: `expo-symbols`** (already installed): SF Symbols on iOS, Material Symbols on Android. No new native module.
+- **Commits:** Phase 5 was committed first (`808a6aa`), then Phase 6 as its own commit. Both are local only.
+
+**Handoff:**
+- **Backend** (`expense-ai/`; no schema change, no migration; the web is unchanged):
+  - **New `src/lib/group-detail-service.ts`:** `getGroupDetail()` is the old `GET /api/groups/:id` body, moved without behaviour changes: same check order, the 403 before the cache, the same cache key and TTLs, the solo branch and the UPI rule. That route now calls it.
+  - **`GET /api/groups/:id/summary`:** the detail without `expenses`/`settlements`, plus `stats` (`expenseCount`, `settlementCount`, `total`, `myShare`, `iPaid`, `settledOut`, `categories`). These are the web's Insights arithmetic over every expense: the same float sums in the same order.
+  - **`GET /api/groups/:id/feed?limit=&cursor=`:** expenses and settlements merged, newest first by `transactionDate` (settlements: `createdAt`), ties by id desc.
+    - Keyset cursor (base64url `{t,id}`); `limit` 1-100, default 30.
+    - 400 `Invalid limit` / `Invalid cursor` (checked right after 401).
+    - Each item is the detail row plus `kind`.
+  - **Both read the same cached detail**, so the checks, invalidation and realtime rules needed nothing new. Paging saves payload and client memory, not DB work: balances still need the full ledger. Each page re-reads the cached detail (one Redis GET of the whole group).
+  - **Tests:** new `feed` area in `scripts/e2e-correctness.mjs`, 83 checks:
+    - page walks at 6 sizes, ties, insert between pages;
+    - every bad limit/cursor form;
+    - 401/403/former member/unknown group;
+    - summary vs the web's arithmetic for 3 viewers;
+    - empty group;
+    - solo paging and the non-payer trim;
+    - no emails.
+  - Docs: `API_CONTRACT.md` §2.1, §2.2C, §4, §5 and Q20 (resolved); `api-types.ts` (`GroupStats`, `GroupSummaryResponse`, `GroupFeedPage`, `GroupFeedItem`, `SoloFeedItem`).
+- **App** (`mobile/`; `mobile/README.md` §9 has the map):
+  - **Navigation:**
+    - `(app)/_layout.tsx` is a stack: `(tabs)`, `group/[groupId]` (on top, so the tab bar hides) and the dev kitchen sink.
+    - `(tabs)/_layout.tsx` uses Expo Router **native tabs** (`expo-router/native-tabs`, SDK 58) with all labels shown: Home, Groups, Personal (placeholder until Phase 8) and Me (the old home: profile, sign out, dev diagnostics; testIDs now `me-*`).
+    - Deep link: `splitkaroai://group/<id>`.
+  - **Home:** greeting, month, Net Savings and Group Total cards, and Recent Activity (Personal/Groups) from `["analytics","overview"]`.
+  - **Groups:**
+    - balance card (sums the list shown, archived included when toggled, as the web does);
+    - Show Archived;
+    - group cards sorted by name, Individual Payments last;
+    - collapsible Spending Overview, which loads analytics only when opened.
+  - **Group detail:**
+    - `useGroupSummary` + `useGroupFeed` (infinite, 30 a page, prefetch 1.5 screens ahead);
+    - members row, balances strip (with "(left)" markers), simplify switch, Who Owes Whom, Insights, and the feed (expense cards that expand to splits; settlement pills);
+    - "Group not available" on 403/404;
+    - a pull to refresh trims the feed to page 1 first.
+  - **Simplify switch:** live for admins (PUT, then `invalidateAfter(groupUpdated)`). It is dimmed with a note for others, and a refusal (409 `FORMER_MEMBER_BALANCES`) shows the translated message.
+  - **New pieces:** `components/ui/icon.tsx`, `components/category-icon.tsx`, `components/groups/{feed-items,group-summary}.tsx`, `hooks/use-pull-refresh.ts`, `lib/groups.ts` (`groupDisplayName`; the server's "Individual Payments" is English), `formatShortDate` in `lib/dates.ts`, and query keys `["group",id,"summary"|"feed"]` (under `["group",id]`, so every invalidation rule covers them).
+  - **Strings:** 15 new `mobile.*` keys in en/hi/or (Hindi and Odia drafted by Claude; add them to the native-speaker review).
+  - `npx expo install --fix` (Phase 5 leftover) bumped `expo` 58.0.17, `expo-router` 58.0.25, `@expo/ui` and others, and added the `expo-status-bar` plugin. `expo-doctor` is 20/20. A new local dev build was made.
+- **Acceptance run** (2026-10-22, `Pixel_6_API_36_Play`, local test DB):
+  - **Fixtures** (local DB only; script in the session scratchpad):
+    - seeded users plus extra Goa/Flat expenses (custom splits, a guest payer, odd paise);
+    - a **former member with an open balance** in Flat 402;
+    - individual payments;
+    - **Big Group (test)**: 40 members (10 guests), 1,500 expenses, 40 settlements.
+  - **Numbers vs the web: 19/19.** The web text came from headless Chrome over CDP; the app text from `uiautomator dump`, with the Insights and Who Owes Whom sections expanded and the balance strip swiped. For aarav, diya, rohan and meera, every ₹ amount on Home, the Groups list and every group header (all groups, including Individual Payments and the 1,500-expense group) is identical both ways, ignoring grouping commas.
+  - **Paging on device:** cursor pages loaded while scrolling (37-63 ms each from the cache). A pull to refresh with about 13 pages loaded made exactly 1 feed request and 1 summary request.
+  - **Simplify:** admin on → off (PUT 200, DB confirmed, balances refetched); non-admin switch is inert (no PUT); 409 shows "Someone who left this group still has balances…" and the switch stays on.
+  - **States:** "Group not available" for a non-member's deep link; the offline banner keeps the last data and clears on reconnect; light theme + Hindi checked visually.
+  - **Checks:**
+    - `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` are clean;
+    - backend `tsc` and eslint on the changed files are clean;
+    - `e2e-security.mjs` 532/532 and `e2e-correctness.mjs` 1564/1564 (1481 + 83 `feed`), run after the refactor.
+    - The auth routes weren't touched, so the auth e2e suites weren't rerun.
+  - **Review:** one independent review of the diff found no serious defects and 2 minor ones, both fixed: the feed's check-order comment in `api-types.ts`, and the Me tab's testIDs clashing with Home's.
+- **Not verified:**
+  - **"Scrolls smoothly" on real hardware.** This emulator can't render smoothly for any app. With the same 60 flings, frame stats with a production JS bundle (`expo start --no-dev --minify`) were a median of 44 ms for the 1,500-expense feed against 42 ms for Android's own Settings app (both about 33-44% janky). SplitKaro had a heavier tail (p99 300 ms vs 85 ms) when pages mount. **Check on the Redmi 9 (or another phone) before release**, and consider FlashList if it stutters there.
+  - iOS (no Mac; Apple deferred): native tabs and SF Symbol names are type-checked only.
+  - TalkBack on the new screens.
+- **Leftovers / notes for later phases:**
+  - **Phase 7:** Settle buttons on the balance chips, the add-expense bar, add member, settings, and edit/delete on expense cards are not built. The web shows edit/delete to everyone in real groups and payer-only in Individual Payments.
+  - **Phase 8:** the Groups tab's **Activity** and **People** segments, and the Personal tab.
+  - **Phase 9:** realtime should invalidate `["group",id]` (covers summary and feed). `GROUP_DELETED` already lands on "Group not available" after a refetch.
+  - An app-foreground refetch of a group refetches every loaded feed page in sequence (TanStack's infinite refetch). It's fine at a few pages; if it matters, trim pages on background or use `maxPages`.
+  - The web's groups page shows amounts with the browser's grouping (`₹432,135`); the app always uses lakh grouping (`₹4,32,135`). Same values.
+  - The web shows a feed date in local time; the app shows a `transactionDate` in UTC (§1.5). They differ only for users west of UTC.
+  - Q28 (size caps) now matters for feed cost: each page reads the whole cached group.
+  - Hot reload stayed reliable this phase, with `npx expo start --dev-client --clear` after the rebuild.
 
 ---
 

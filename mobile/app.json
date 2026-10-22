@@ -34,7 +34,8 @@
       ],
       "expo-secure-store",
       "./plugins/with-local-debug-keystore",
-      "./plugins/with-windows-cmake-object-path"
+      "./plugins/with-windows-cmake-object-path",
+      "expo-status-bar"
     ],
     "experiments": {
       "typedRoutes": true,

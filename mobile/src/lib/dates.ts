@@ -18,6 +18,15 @@ export function formatDate(iso: string, t: Translate, { utc = false }: { utc?: b
   return `${day} ${monthName(month, t, 'short')} ${year}`;
 }
 
+// "21 Oct", for feed rows where the year is implied; same utc rule as formatDate.
+export function formatShortDate(iso: string, t: Translate, { utc = false }: { utc?: boolean } = {}) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const day = utc ? date.getUTCDate() : date.getDate();
+  const month = (utc ? date.getUTCMonth() : date.getMonth()) + 1;
+  return `${day} ${monthName(month, t, 'short')}`;
+}
+
 // "October 2026", for month steppers and headers; month is 1-12.
 export function formatMonthYear(month: number, year: number, t: Translate) {
   return `${monthName(month, t)} ${year}`;

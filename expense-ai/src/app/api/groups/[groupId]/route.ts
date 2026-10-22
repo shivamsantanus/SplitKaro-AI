@@ -3,24 +3,20 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { publishUserEvent } from "@/lib/realtime";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
-import { getCache, setCache } from "@/lib/cache";
+import { getGroupDetail } from "@/lib/group-detail-service";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import {
   GROUP_TX_OPTIONS,
   assertNoFormerMemberResidue,
-  buildGroupLedger,
-  buildViewerBalances,
   groupUnsettledError,
   isGroupSettled,
   loadGroupLedger,
   lockGroupForUpdate,
 } from "@/lib/group-ledger";
-import { toPaise } from "@/lib/debts";
 import { LIMITS, cleanText, parseOptionalBoolean } from "@/lib/validation";
 
 const GROUP_NOT_FOUND = "Group not found";
-const soloParticipantSelect = { id: true, name: true, isPlaceholder: true } as const;
 
 export async function GET(
   req: Request,
@@ -47,242 +43,12 @@ export async function GET(
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    // Before the cache read so a departed member's live entry is never served; a deleted group is a 403 too.
-    if (groupId !== "solo-transactions") {
-      const membership = await prisma.groupMember.findUnique({
-        where: { groupId_userId: { groupId, userId: user.id } },
-        select: { id: true },
-      });
-
-      if (!membership) {
-        return NextResponse.json(
-          { message: "You are not a member of this group" },
-          { status: 403 }
-        );
-      }
-    }
-
-    const cacheKey = `group:${groupId}:${user.id}`;
-    const cached = await getCache(cacheKey);
-    if (cached) return NextResponse.json(cached);
-
-    if (groupId === "solo-transactions") {
-        const [soloExpensesPaid, soloExpensesOwed, soloSettlements] = await Promise.all([
-          // A guest cannot sign in, so its owner acts as the payer of what the guest paid.
-          prisma.expense.findMany({
-            where: {
-              groupId: null,
-              OR: [{ paidById: user.id }, { payer: { isPlaceholder: true, placeholderOwnerId: user.id } }],
-            },
-            include: {
-              payer: { select: soloParticipantSelect },
-              splits: { include: { user: { select: soloParticipantSelect } } }
-            }
-          }),
-          // A non-payer sees only the payer and their own share, never the other participants.
-          prisma.expenseSplit.findMany({
-            where: { userId: user.id, expense: { groupId: null, paidById: { not: user.id } } },
-            include: { expense: { include: {
-              payer: { select: soloParticipantSelect },
-              splits: { where: { userId: user.id }, include: { user: { select: soloParticipantSelect } } }
-            } } }
-          }),
-          prisma.settlement.findMany({
-            where: { groupId: null, OR: [{ payerId: user.id }, { receiverId: user.id }] },
-            include: { payer: { select: soloParticipantSelect }, receiver: { select: soloParticipantSelect } }
-          })
-        ]);
-
-        const actingPayerExpenseIds = new Set(soloExpensesPaid.map((exp) => exp.id));
-        const allSoloExpenses = [
-          ...soloExpensesPaid.map((exp) => ({ ...exp, youActAsPayer: true })),
-          ...soloExpensesOwed
-            .filter((split) => !actingPayerExpenseIds.has(split.expenseId))
-            .map((split) => ({ ...split.expense, youActAsPayer: false }))
-        ].sort((a,b) => b.createdAt.getTime() - a.createdAt.getTime());
-
-        // Construct unique members
-        const memberMap = new Map<string, { userId: string; user: { name: string | null; email?: string } }>();
-        memberMap.set(user.id, { userId: user.id, user: { name: session.user.name || "You", email: session.user.email } });
-        allSoloExpenses.forEach(exp => {
-            memberMap.set(exp.paidById, { userId: exp.paidById, user: exp.payer });
-            exp.splits.forEach((split) => {
-                memberMap.set(split.userId, { userId: split.userId, user: split.user });
-            });
-        });
-        soloSettlements.forEach((sett) => {
-            memberMap.set(sett.payerId, { userId: sett.payerId, user: sett.payer });
-            memberMap.set(sett.receiverId, { userId: sett.receiverId, user: sett.receiver });
-        });
-
-        // Calculate debts logic similar to group but simplified
-        // Summed in whole paise like the group ledger: float sums of legacy half-paisa splits leave a residue no payment can clear.
-        const pairwiseDebts: Record<string, { userId: string; name: string; paise: number }> = {};
-        memberMap.forEach((m) => {
-            if (m.userId !== user.id) {
-                pairwiseDebts[m.userId] = { userId: m.userId, name: displayName(m.user), paise: 0 };
-            }
-        });
-
-        allSoloExpenses.forEach((exp) => {
-            if (exp.paidById === user.id) {
-                exp.splits.forEach((split) => {
-                    if (split.userId !== user.id && pairwiseDebts[split.userId]) pairwiseDebts[split.userId].paise += toPaise(split.amount);
-                });
-            } else {
-                const mySplit = exp.splits.find((s) => s.userId === user.id);
-                if (mySplit && pairwiseDebts[exp.paidById]) pairwiseDebts[exp.paidById].paise -= toPaise(mySplit.amount);
-            }
-        });
-
-        soloSettlements.forEach((sett) => {
-            if (sett.payerId === user.id) {
-                if (pairwiseDebts[sett.receiverId]) pairwiseDebts[sett.receiverId].paise += toPaise(sett.amount);
-            } else if (sett.receiverId === user.id) {
-                if (pairwiseDebts[sett.payerId]) pairwiseDebts[sett.payerId].paise -= toPaise(sett.amount);
-            }
-        });
-
-        const soloResult = {
-            id: "solo-transactions",
-            name: "Individual Payments",
-            isSolo: true,
-            simplifyDebts: false,
-            members: Array.from(memberMap.values()),
-            expenses: allSoloExpenses,
-            settlements: soloSettlements,
-            debts: Object.values(pairwiseDebts)
-              .filter(d => d.paise !== 0)
-              .map(({ userId, name, paise }) => ({ userId, name, amount: paise / 100 }))
-        };
-        await setCache(cacheKey, soloResult, 300);
-        return NextResponse.json(soloResult);
-    }
-
-    const [group, members, expenses, settlements] = await Promise.all([
-      prisma.group.findUnique({
-        where: { id: groupId },
-        select: {
-          id: true,
-          name: true,
-          isArchived: true,
-          simplifyDebts: true,
-          createdAt: true,
-          updatedAt: true,
-          createdById: true,
-        },
-      }),
-      prisma.groupMember.findMany({
-        where: {
-          groupId,
-        },
-        select: {
-          id: true,
-          role: true,
-          createdAt: true,
-          groupId: true,
-          userId: true,
-          user: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              upiId: true,
-              isPlaceholder: true,
-            },
-          },
-        },
-      }),
-      prisma.expense.findMany({
-        where: { groupId },
-        orderBy: { transactionDate: "desc" },
-        select: {
-          id: true,
-          description: true,
-          category: true,
-          amount: true,
-          transactionDate: true,
-          createdAt: true,
-          updatedAt: true,
-          groupId: true,
-          paidById: true,
-          payer: { select: { name: true } },
-          splits: {
-            select: {
-              id: true,
-              amount: true,
-              expenseId: true,
-              userId: true,
-              user: { select: { name: true } },
-            },
-          },
-        },
-      }),
-      prisma.settlement.findMany({
-        where: {
-          groupId,
-        },
-        orderBy: {
-          createdAt: "desc",
-        },
-        select: {
-          id: true,
-          amount: true,
-          createdAt: true,
-          groupId: true,
-          payerId: true,
-          receiverId: true,
-          payer: {
-            select: {
-              id: true,
-              name: true,
-            },
-          },
-          receiver: {
-            select: {
-              id: true,
-              name: true,
-            },
-          },
-        },
-      }),
-    ]);
-
-    if (!group) {
-      return NextResponse.json(
-        { message: "Group not found" },
-        { status: 404 }
-      );
-    }
-
-    // Full ledger: rows naming a former member stay visible, flagged isFormerMember.
-    const ledger = buildGroupLedger(groupId, members, expenses, settlements);
-    const { debts, groupDebts, payeeIds } = buildViewerBalances(ledger, user.id, group.simplifyDebts);
-
-    const upiCandidateIds = members
-      .filter((member) => !member.user.isPlaceholder && member.user.upiId && payeeIds.has(member.userId))
-      .map((member) => member.userId);
-    // Only payees who have acted in the group, so a fabricated "paid by" expense can't unlock a UPI ID.
-    const actedIds = new Set<string>([group.createdById]);
-    if (upiCandidateIds.some((id) => !actedIds.has(id))) {
-      const acted = await prisma.activity.findMany({
-        where: { groupId, userId: { in: upiCandidateIds } },
-        distinct: ["userId"],
-        select: { userId: true },
-      });
-      acted.forEach((activity) => actedIds.add(activity.userId));
-    }
-
-    const visibleMembers = members.map((member) => {
-      const canSeeUpi =
-        member.userId === user.id ||
-        (!member.user.isPlaceholder && payeeIds.has(member.userId) && actedIds.has(member.userId));
-      return { ...member, user: { ...member.user, upiId: canSeeUpi ? member.user.upiId : null } };
+    const detail = await getGroupDetail(groupId, {
+      id: user.id,
+      name: session.user.name,
+      email: session.user.email,
     });
-
-    const groupResult = { ...group, members: visibleMembers, expenses, settlements, debts, groupDebts };
-    await setCache(cacheKey, groupResult, 120);
-    return NextResponse.json(groupResult);
+    return NextResponse.json(detail);
   } catch (error) {
     return errorResponse("Group fetch error", error);
   }

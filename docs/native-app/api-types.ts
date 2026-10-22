@@ -1,5 +1,5 @@
 // SplitKaro API types for the native app.
-// Source: expense-ai/ working tree, 2026-10-21 (Phase 4). Companion to docs/native-app/API_CONTRACT.md.
+// Source: expense-ai/ working tree, 2026-10-22 (Phase 6). Companion to docs/native-app/API_CONTRACT.md.
 // Self-contained (no imports). The route code is the source of truth: if a response disagrees, fix this file.
 // Dates are ISO-8601 UTC strings. Amounts are JSON numbers (Prisma Float, INR). Since Phase 4 every amount is rounded
 // to paise on write (at most 100,000,000 = Rs 10 crore); rows written earlier may be unrounded.
@@ -493,6 +493,64 @@ export interface SoloGroupDetail {
 }
 
 export type GroupDetailResponse = GroupDetail | SoloGroupDetail;
+
+// ---------- Groups: summary and feed (Phase 6, Q20) ----------
+
+// Both read the same cached detail as GET /api/groups/:groupId (same checks: 401, 404 user, 403 non-member
+// or missing group; the feed checks limit and cursor right after 401, so a bad one is 400 first), so they
+// are always consistent with it and with each other.
+
+export interface GroupCategoryTotal {
+  // Raw stored value; "OTHER" when empty.
+  category: string;
+  // Raw float sum, as the web's Insights.
+  total: number;
+  count: number;
+}
+
+// The web's group Insights over every expense, so a paged client shows the same numbers.
+// Raw float sums (not paise): format with roundCurrencyAmount before display.
+export interface GroupStats {
+  expenseCount: number;
+  settlementCount: number;
+  // Sum of every expense amount.
+  total: number;
+  // Sum of your splits.
+  myShare: number;
+  // Sum of expenses where paidById is you (a guest you own paying doesn't count).
+  iPaid: number;
+  // Sum of settlements you paid.
+  settledOut: number;
+  // Sorted by total desc.
+  categories: GroupCategoryTotal[];
+}
+
+// GET /api/groups/:groupId/summary: the detail without expenses and settlements, plus stats.
+export type GroupSummaryView = Omit<GroupDetail, "expenses" | "settlements"> & { stats: GroupStats };
+export type SoloGroupSummaryView = Omit<SoloGroupDetail, "expenses" | "settlements"> & { stats: GroupStats };
+export type GroupSummaryResponse = GroupSummaryView | SoloGroupSummaryView;
+
+export interface GroupFeedQuery {
+  // 1-100, default 30. Anything else is 400 "Invalid limit".
+  limit?: number;
+  // nextCursor from the previous page; opaque. A malformed one is 400 "Invalid cursor".
+  cursor?: string;
+}
+
+export type GroupFeedItem =
+  | ({ kind: "expense" } & GroupDetailExpense)
+  | ({ kind: "settlement" } & GroupDetailSettlement);
+export type SoloFeedItem =
+  | ({ kind: "expense" } & SoloDetailExpense)
+  | ({ kind: "settlement" } & SoloDetailSettlement);
+
+// GET /api/groups/:groupId/feed: expenses and settlements merged, newest first by transactionDate
+// (settlements: createdAt), ties broken by id desc. Keyset paging: a row added or removed between pages
+// never makes the next page repeat or skip older rows. nextCursor is null on the last page.
+export interface GroupFeedPage<Item = GroupFeedItem | SoloFeedItem> {
+  items: Item[];
+  nextCursor: string | null;
+}
 
 // ---------- Groups: mutations ----------
 

@@ -6,7 +6,7 @@
 //   node scripts/e2e-correctness.mjs resilience      # needs dev-redis started with --chaos; disrupts Redis
 import { assertLocalTestServer, closeRedis, setSection, summary } from "./e2e-security/lib.mjs";
 
-const AREAS = ["validation", "lifecycle", "solo", "personal", "concurrency", "realtime", "bots", "resilience"];
+const AREAS = ["validation", "lifecycle", "solo", "personal", "concurrency", "realtime", "bots", "feed", "resilience"];
 const DEFAULT_AREAS = AREAS.filter((a) => a !== "resilience");
 
 const wanted = process.argv.slice(2);

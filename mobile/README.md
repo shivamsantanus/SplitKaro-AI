@@ -246,7 +246,7 @@ npx eas-cli@latest build -p android --profile development
 
 ## 7. Dev diagnostics
 
-Dev builds (`__DEV__`) show a diagnostics card on the home screen:
+Dev builds (`__DEV__`) show a diagnostics card on the Me tab:
 
 - **Expire access token (local):** the next request refreshes first.
 - **Corrupt access token (local):** the next request gets a 401, refreshes, and retries.
@@ -306,3 +306,51 @@ languages, except `mobile.dev.*` (developer text, English only); the check enfor
 - **Sheets** use Expo UI's native `BottomSheet` (`<Sheet>`), with React Native content inside.
 - Long lists render a `FlatList` of `ListItem`s, not a mapped `ScrollView`
   (`<Screen scroll={false}>`).
+
+## 9. Groups screens (Phase 6)
+
+### Navigation
+
+`src/app/(app)/_layout.tsx` is a stack: the tabs, then `group/[groupId]` pushed on top (so the
+tab bar hides on a group), then the dev-only kitchen sink. `src/app/(app)/(tabs)/_layout.tsx`
+uses Expo Router's **native tabs** (`expo-router/native-tabs`, SDK 58): Home (`index`),
+Groups, Personal (a placeholder until Phase 8) and Me (profile, sign out, dev diagnostics).
+Tabs have no stack header; each screen draws its own title under the status bar.
+
+A group opens with `router.push({ pathname: '/group/[groupId]', params: { groupId } })`, or
+from outside the app with `splitkaroai://group/<id>` (`solo-transactions` is Individual Payments).
+
+### Data
+
+| Screen | Query (key) | Endpoint |
+|---|---|---|
+| Home | `useOverview()` (`["analytics","overview"]`), `useMe()` | `/api/analytics/overview`, `/api/me` |
+| Groups | `useGroups(archived)`, `useGroupAnalytics(open)` | `/api/groups`, `/api/analytics/groups` |
+| Group | `useGroupSummary(id)` (`["group",id,"summary"]`) | `/api/groups/:id/summary` |
+| Group feed | `useGroupFeed(id)` (`["group",id,"feed"]`, infinite, 30 a page) | `/api/groups/:id/feed` |
+
+The group screen never loads the full detail: the summary carries the Insights numbers
+(computed by the server over every expense), and the feed pages in with `onEndReached`.
+Both keys sit under `["group", id]`, so `invalidateAfter()` covers them. A pull to refresh
+trims the feed to its first page before refetching, so it doesn't replay every page already
+scrolled through. A 403/404 shows "Group not available" (deleted, left or not yours).
+
+### Pieces
+
+| Piece | File |
+|---|---|
+| Icons (SF Symbols on iOS, Material Symbols on Android, via `expo-symbols`) | `src/components/ui/icon.tsx` |
+| Category icons (the web's lucide choices mapped to both sets) | `src/components/category-icon.tsx` |
+| Expense card, settlement pill | `src/components/groups/feed-items.tsx` |
+| Members, balances, simplify switch, Who Owes Whom, Insights | `src/components/groups/group-summary.tsx` |
+| Pull to refresh for `FlatList` screens (ignored offline) | `src/hooks/use-pull-refresh.ts` |
+| "Individual Payments" translated (the server sends English) | `groupDisplayName()` in `src/lib/groups.ts` |
+
+### Differences from the web, on purpose
+
+- Money colours follow Q24: what you owe is rose, never orange, and owed is emerald, never the accent.
+- Amounts use lakh grouping everywhere (`₹4,32,135`); the web's groups page uses the browser's grouping.
+- Groups are sorted by name, with Individual Payments last; the server's order is undefined.
+- Settle buttons, add member, settings and the add-expense bar arrive with Phase 7. The
+  simplify switch is live (admins only), because the plan puts it with the balances.
+- The Groups tab's Activity and People segments arrive with Phase 8 (activity feed, friends).

@@ -9,7 +9,9 @@ export default function AppLayout() {
 
   return (
     <Stack screenOptions={{ headerTitleStyle: { ...font, fontWeight: '800' } }}>
-      <Stack.Screen name="index" options={{ title: t('app.name') }} />
+      <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+      {/* Above the tabs, so the tab bar is hidden on a group. */}
+      <Stack.Screen name="group/[groupId]" options={{ title: '' }} />
       {/* Dev builds only: every UI primitive in both themes and all languages. */}
       <Stack.Protected guard={__DEV__}>
         <Stack.Screen name="kitchen-sink" options={{ title: t('mobile.dev.kitchenSink') }} />
