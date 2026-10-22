@@ -1,40 +1,74 @@
 import { QueryClientProvider } from '@tanstack/react-query';
+import { useFonts } from 'expo-font';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect } from 'react';
-import { useColorScheme } from 'react-native';
+import { useEffect, useState, type ReactNode } from 'react';
 
 import { AuthProvider, useAuth } from '@/auth/auth-context';
-import { Colors } from '@/constants/theme';
+import { LanguageProvider } from '@/i18n/language-context';
+import { loadPreferences, type Preferences } from '@/preferences/preferences';
 import { queryClient } from '@/query/query-client';
+import { INTER_FAMILY } from '@/theme/fonts';
+import { AppThemeProvider, useTheme } from '@/theme/theme-context';
 
-// Keep the native splash up until stored tokens have been read, so a signed-in
-// user never sees the login screen flash.
+// Keep the native splash up until stored tokens, preferences and fonts are read, so a
+// signed-in user never sees the login screen, the wrong language or the wrong theme flash.
 SplashScreen.preventAutoHideAsync();
 
-const lightTheme = {
-  ...DefaultTheme,
-  colors: { ...DefaultTheme.colors, primary: Colors.light.primary, background: Colors.light.background },
-};
-const darkTheme = {
-  ...DarkTheme,
-  colors: { ...DarkTheme.colors, primary: Colors.dark.primary, background: Colors.dark.background },
-};
-
 export default function RootLayout() {
-  const scheme = useColorScheme();
-
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
-        <ThemeProvider value={scheme === 'dark' ? darkTheme : lightTheme}>
-          <SplashScreenController />
-          <RootNavigator />
-          <StatusBar style="auto" />
-        </ThemeProvider>
+        <AppShell />
       </AuthProvider>
     </QueryClientProvider>
+  );
+}
+
+function AppShell() {
+  const [preferences, setPreferences] = useState<Preferences | null>(null);
+  const [interLoaded, fontError] = useFonts(INTER_FAMILY);
+
+  useEffect(() => {
+    loadPreferences().then(setPreferences);
+  }, []);
+
+  // A font that fails to load falls back to the system font rather than holding the splash.
+  if (!preferences || (!interLoaded && !fontError)) return null;
+
+  return (
+    <LanguageProvider initialLanguage={preferences.language}>
+      <AppThemeProvider initialMode={preferences.themeMode} initialAccent={preferences.accent} interLoaded={interLoaded}>
+        <NavigationTheme>
+          <SplashScreenController />
+          <RootNavigator />
+        </NavigationTheme>
+      </AppThemeProvider>
+    </LanguageProvider>
+  );
+}
+
+function NavigationTheme({ children }: { children: ReactNode }) {
+  const { colors, scheme } = useTheme();
+  const base = scheme === 'dark' ? DarkTheme : DefaultTheme;
+  const theme = {
+    ...base,
+    colors: {
+      ...base.colors,
+      primary: colors.primary,
+      background: colors.background,
+      card: colors.surface,
+      text: colors.text,
+      border: colors.borderStrong,
+    },
+  };
+
+  return (
+    <ThemeProvider value={theme}>
+      {children}
+      <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
+    </ThemeProvider>
   );
 }
 

@@ -1,11 +1,19 @@
 import { Stack } from 'expo-router';
 
-import { strings } from '@/constants/strings';
+import { useLanguage } from '@/i18n/language-context';
+import { useTheme } from '@/theme/theme-context';
 
 export default function AppLayout() {
+  const { t } = useLanguage();
+  const { font } = useTheme();
+
   return (
-    <Stack>
-      <Stack.Screen name="index" options={{ title: strings.appName }} />
+    <Stack screenOptions={{ headerTitleStyle: { ...font, fontWeight: '800' } }}>
+      <Stack.Screen name="index" options={{ title: t('app.name') }} />
+      {/* Dev builds only: every UI primitive in both themes and all languages. */}
+      <Stack.Protected guard={__DEV__}>
+        <Stack.Screen name="kitchen-sink" options={{ title: t('mobile.dev.kitchenSink') }} />
+      </Stack.Protected>
     </Stack>
   );
 }

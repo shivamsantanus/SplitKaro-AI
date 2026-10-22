@@ -3,10 +3,13 @@
   "version": "1.0.0",
   "main": "expo-router/entry",
   "dependencies": {
+    "@expo-google-fonts/inter": "^0.4.2",
     "@expo/ui": "~58.0.19",
+    "@react-native-async-storage/async-storage": "2.2.0",
     "@tanstack/react-query": "^5.104.3",
     "expo": "~58.0.14",
     "expo-constants": "~58.0.12",
+    "expo-crypto": "~58.0.7",
     "expo-dev-client": "~58.0.14",
     "expo-device": "~58.0.5",
     "expo-font": "~58.0.8",
@@ -35,10 +38,14 @@
   },
   "scripts": {
     "start": "expo start",
+    "prestart": "node scripts/sync-shared.mjs",
     "android": "expo run:android",
+    "preandroid": "node scripts/sync-shared.mjs",
     "ios": "expo run:ios",
+    "preios": "node scripts/sync-shared.mjs",
+    "sync-shared": "node scripts/sync-shared.mjs",
     "lint": "expo lint",
-    "typecheck": "expo customize tsconfig.json && tsc --noEmit"
+    "typecheck": "node scripts/sync-shared.mjs --check && expo customize tsconfig.json && tsc --noEmit"
   },
   "private": true
 }

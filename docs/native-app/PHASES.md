@@ -16,7 +16,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 2B | Remaining accounts, guided: Google Cloud Owner check, Play Console, Apple Developer, Firebase (FCM), crash reporting. Checklist: `ACCOUNTS.md` | ✅ Done for now (2026-10-18): Owner check done; Play, Apple, Firebase, crash reporting deferred by choice (free tier). Apple at start of Phase 6, Firebase before Phase 9, Play and crash reporting before Phase 11 |
 | 3 | Backend hardening I: security & privacy (also fixes the live web app) | ✅ Done (2026-10-18) on this branch only; the live site gets it when the branch ships. Live-data audit SQL is waiting for the user |
 | 4 | Backend hardening II: correctness & validation | ✅ Done (2026-10-21) on this branch only, like Phase 3. Live-data audit SQL is waiting for the user |
-| 5 | Shared foundations: types, i18n, theme, UI primitives | ⬜ |
+| 5 | Shared foundations: types, i18n, theme, UI primitives | ✅ Done (2026-10-21) |
 | 6 | Groups (read): dashboard, groups list, group detail | ⬜ |
 | 7 | Money (write): expenses, splits, settle up, individual payments | ⬜ |
 | 8 | Personal finance, activity, friends, profile | ⬜ |
@@ -696,6 +696,72 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - **UI primitives:** Screen, Text, Button, Input, Card, ListItem, AmountText (INR formatting, port `currency.ts`), Avatar, EmptyState, ErrorState, Skeleton, BottomSheet if the SDK docs recommend one.
 
 **Acceptance:** a hidden dev "kitchen sink" screen renders every primitive in light and dark mode and in both languages. Typecheck and lint clean.
+
+**Decisions (user, 2026-10-21):**
+- **Q23: translate everything.** Every user-visible string in the app goes through the locale files, including the screens the web hard-codes in English. Hindi and Odia were drafted by Claude: **have a native speaker review them** before release.
+- **Q24: fix in the app only.** Owed to you is always emerald and what you owe is always rose, never the accent colour or orange. The web keeps its current colours.
+- **Locales: copy with a sync script**, not a shared package. The web's files stay the source of truth: you only ever edit `expense-ai/src/locales/*.json`, and the app re-copies them.
+- **Font: Inter**, as on the web.
+
+**Handoff:**
+- **Sharing with the rest of the repo** (`mobile/scripts/sync-shared.mjs`):
+  - It copies `expense-ai/src/locales/{en,hi,or}.json` → `mobile/src/locales/web/`, and `docs/native-app/api-types.ts` → `mobile/src/api/types.ts` (with a "generated" banner). **Edit the sources, never the copies.**
+  - `npm start`, `npm run android` and `npm run ios` run it first (`pre*` scripts); `npm run sync-shared` runs it by hand. `npm run typecheck` runs it with `--check` and fails on drift. `npx expo start` on its own skips it.
+  - The copies are committed because EAS uploads only `mobile/` (see `.easignore`). Without the sources (an EAS build), the script keeps the committed copies.
+  - The check also enforces the app-only overlay (`mobile/src/locales/app/{en,hi,or}.json`, namespace `mobile`): every key in all three languages, except `mobile.dev.*`, which is developer text and English only.
+- **Web locale changes** (JSON only, no web code; the web doesn't use these namespaces yet, and web `tsc` is clean):
+  - `categories` is now one key per enum in camelCase (`bills`, `otherIncome`, …, 19 keys); the unused `utilities` key is gone.
+  - New `months.long.*` / `months.short.*` and `apiErrors.*` (every server error `code` and user-facing message, with field names).
+  - `or` gained the missing `personal.categoryEntries`. All three files have 573 keys, and every `{placeholder}` matches English.
+- **API types:** a background check of `docs/native-app/api-types.ts` against the route code (about 150 types) found only two wrong comments, both fixed along with `API_CONTRACT.md`. The solo detail `debts` are whole paise, not raw sums, and the group list `members` are the first 2 characters of the name, not initials.
+- **App** (`mobile/`; `mobile/README.md` §8 has the map):
+  - **i18n:** `src/i18n/` has `LanguageProvider`/`useLanguage()` with the web's API (`language`, `setLanguage`, `t`). Keys are typed (`TranslationKey`), so a missing key fails `tsc`. Lookup: current language, then English, then the key. `src/constants/strings.ts` is gone.
+  - **Errors:** `src/api/error-message.ts` maps server errors to translations by `code`, then exact message (76 messages, each checked verbatim against `expense-ai/src`), then the §1.9 and limit patterns (with translated field names), then status. Raw server text is never shown. `errorMessage(error, t, { userLookup })` now takes `t`, and `ApiError` gained `code`.
+    - "User not found" means the caller's account is gone (shown as "session ended"), except on the email lookup: pass `{ userLookup: true }` there to get "No one has signed up with that email yet".
+    - Not mapped on purpose: bot-linking messages (Phase 8, Q25) and auth-internal 400s (`idToken is required` and the like), which fall back to generic text.
+  - **Theme:** `src/theme/palette.ts` holds the web's surfaces, dark overrides and 6 accent ramps, plus the semantic colours; `src/theme/tokens.ts` holds spacing, radius and typography. `useTheme()` gives `colors`, `font`, `scheme`, `mode` (system/light/dark), `setMode`, `accent` and `setAccent`. The mode is applied with `Appearance.setColorScheme`, so native UI (sheets, the keyboard) follows it.
+  - **Font:** Inter 400-900 as one family (`src/theme/fonts.ts`, expo-font `FontFamilyDefinition`), loaded at runtime. If it fails to load, text uses the system font. Devanagari and Odia fall back to the system fonts on Android, which looks right.
+  - **Preferences:** language, theme mode and accent live in AsyncStorage (`src/preferences/preferences.ts`). They are read before the splash hides, and an unknown or unreadable value falls back to its default.
+  - **Primitives** in `src/components/ui/`: Text, Screen, Button, Input (label, error, hint, code-point counter), Card, ListItem, AmountText (`tone="balance"`), Avatar (Indic-aware initials), Badge, Chip, Segmented, Banner, EmptyState, ErrorState, Skeleton (respects reduced motion) and Sheet (Expo UI's native `BottomSheet`, from the SDK 58 docs, hosting React Native content). The old `components/button.tsx`, `constants/theme.ts` and `hooks/use-theme.ts` are gone.
+  - **Helpers:**
+    - `src/lib/currency.ts`: lakh grouping by hand; `scripts/check-currency.mjs` shows it matches the web's Intl output on 400,035 values.
+    - `src/lib/categories.ts`: enums to keys, plus category inference.
+    - `src/lib/dates.ts`: `formatDate` (with `utc` for `transactionDate`), `localDateString` and `transactionDateBounds`.
+  - **Queries:**
+    - `src/query/query-keys.ts` uses the web's keys.
+    - Hooks in `src/hooks/queries/` cover me, groups, group detail (`isGroupGone`), member balances, activities, friends, solo guests, overview, group analytics, and personal summary/transactions/insights.
+    - `invalidateAfter(queryClient, mutation)` in `src/query/invalidate.ts` implements the §4 table. A removed group is dropped from the cache, not refetched.
+  - **Idempotency:** `apiRequest(path, { idempotencyKey })` sends the header, and `newIdempotencyKey()` uses `expo-crypto`.
+  - **Screens:** login and home use the primitives and `t()`. The dev-only `/kitchen-sink` (guarded by `__DEV__`, opened from the dev card) shows every primitive, with switches for mode, language and accent.
+  - **Packages added:** `@react-native-async-storage/async-storage`, `expo-crypto` and `@expo-google-fonts/inter`. The first two are native, so **a new dev build is needed**; an older dev client fails on launch.
+- **Acceptance run** (2026-10-21), on a fresh local dev build on `Pixel_6_API_36_Play` against the local test DB server:
+  - The kitchen sink renders every primitive in English/light, Hindi/dark, Odia/light (rose accent) and English/dark.
+  - Under the rose accent, owed amounts stay emerald while brand spots turn rose (Q24).
+  - Amounts show lakh grouping (₹12,34,567.5, −₹9,99,99,999.99), and ₹0.004 shows as a neutral ₹0.
+  - Avatar initials first showed a half letter for "प्रिया". That was fixed and rechecked on the device.
+  - The sheet sizes to its content and rises above the keyboard. Taps and text reach JS inside it (the counter read 6/200), and it closes both by swipe and from code.
+  - Language, mode and accent survived a JS reload and a force-stop.
+  - Phase 1 regression: still signed in after a cold start, and expiring the token then firing 3 parallel `/api/me` gave 3 × ok with exactly 1 refresh.
+  - `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` are clean; web `tsc` is clean.
+  - No backend route or auth code changed, so the e2e suites were not rerun.
+  - **Review:** one independent review of the diff found 5 defects, all fixed after the on-device run:
+    - "User not found" was shown as an email-lookup miss everywhere;
+    - 27 rule messages (last member, last admin, payer/receiver and so on) fell through to "try again";
+    - pull-to-refresh could spin while offline;
+    - an empty `error` hid the Input hint;
+    - the native `maxLength` counted UTF-16 units, not code points.
+
+    The fixes were re-checked with typecheck and lint only, not on the device.
+- **Not verified:**
+  - **iOS** (no Mac): fonts (iOS reads the weight from each Inter file, not the family definition), the sheet, and `Appearance` overrides.
+  - **The Input counter on an uncontrolled field, on a device.** Only the controlled path was seen working; the uncontrolled path shares its code.
+  - **Screen readers** (TalkBack) on the new primitives.
+- **Leftovers / notes:**
+  - **Hot reload is unreliable on this PC:** edits sometimes didn't reach the app, even after a cold start. Restarting Metro with `npx expo start --dev-client --clear` always worked.
+  - `npx expo-doctor` now fails one check: `expo`, `expo-router`, `expo-font` and `@expo/ui` are one patch release behind (`expo` 58.0.16 etc.), all released after Phase 2. Run `npx expo install --fix` and rebuild at the start of Phase 6.
+  - Category icons aren't chosen yet (the web uses its own icon names). Pick an icon set in Phase 6.
+  - The reused web keys in `groupDetail`, `groups` and `soloExpenseModal` may have drifted from the web's UI. Check each one as its screen is built (Phases 6-8).
+  - The hardcoded English in the web's `PaymentConfirmModal` (Phase 4 note) is still there. The app has its own strings; fix the web when someone touches it.
 
 ---
 

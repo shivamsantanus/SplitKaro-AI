@@ -1,7 +1,8 @@
+import * as Crypto from 'expo-crypto';
 import * as Device from 'expo-device';
 import { Platform } from 'react-native';
 
-import type { AuthTokens, AuthUser } from '@/api/types';
+import { IDEMPOTENCY_KEY_HEADER, type AuthTokens, type AuthUser } from '@/api/types';
 import {
   clearStoredSession,
   readStoredSession,
@@ -17,11 +18,14 @@ const REFRESH_MARGIN_MS = 60_000;
 
 export class ApiError extends Error {
   readonly status: number;
+  // Machine-readable reason some errors carry (API_CONTRACT §1.4); branch on it before the message.
+  readonly code: string | undefined;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -83,14 +87,19 @@ type SendOptions = {
   token?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  idempotencyKey?: string;
 };
 
-async function send(path: string, { method = 'GET', body, token, signal, timeoutMs = REQUEST_TIMEOUT_MS }: SendOptions) {
+async function send(
+  path: string,
+  { method = 'GET', body, token, signal, timeoutMs = REQUEST_TIMEOUT_MS, idempotencyKey }: SendOptions,
+) {
   // Native fetch has no default timeout, so a black-holed server would hang forever.
   const timeout = AbortSignal.timeout(timeoutMs);
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (idempotencyKey) headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
 
   try {
     return await fetch(`${API_URL}${path}`, {
@@ -111,16 +120,18 @@ async function send(path: string, { method = 'GET', body, token, signal, timeout
 
 async function readError(res: Response) {
   let message = '';
+  let code: string | undefined;
   try {
     const body: unknown = await res.json();
     if (body && typeof body === 'object') {
-      const { message: m, error: e } = body as Record<string, unknown>;
+      const { message: m, error: e, code: c } = body as Record<string, unknown>;
       message = typeof m === 'string' ? m : typeof e === 'string' ? e : '';
+      code = typeof c === 'string' ? c : undefined;
     }
   } catch {
     // Non-JSON error body (e.g. a proxy page): fall back to the status text below.
   }
-  return new ApiError(res.status, message || `Request failed with status ${res.status}`);
+  return new ApiError(res.status, message || `Request failed with status ${res.status}`, code);
 }
 
 // A 2xx that isn't JSON means EXPO_PUBLIC_API_URL points at something other than the API.
@@ -234,16 +245,19 @@ export type RequestOptions = {
   // GET /api/me answers 404 "User not found" when the account was deleted. Other
   // routes use the same text for unrelated lookups, so this is opt-in per call.
   signOutIfUserMissing?: boolean;
+  // Create POSTs only (API_CONTRACT §1.10): one key per logical submission, reused with the same
+  // body on every retry, so a retry after a lost response can't save a second copy.
+  idempotencyKey?: string;
 };
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method, body, signal, signOutIfUserMissing } = options;
+  const { method, body, signal, signOutIfUserMissing, idempotencyKey } = options;
   const startedIn = generation;
 
   let current = await sessionForRequest();
   // Requests never cross a sign-out or sign-in: they would run as whoever is signed in now.
   if (generation !== startedIn) throw new SessionEndedError();
-  let res = await send(path, { method, body, signal, token: current.accessToken });
+  let res = await send(path, { method, body, signal, idempotencyKey, token: current.accessToken });
 
   if (res.status === 401) {
     // Retry once: with the token another caller already refreshed, or after our own refresh.
@@ -251,7 +265,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     if (generation !== startedIn || !latest) throw new SessionEndedError();
     current = latest.accessToken !== current.accessToken ? latest : await refreshSession();
     if (generation !== startedIn) throw new SessionEndedError();
-    res = await send(path, { method, body, signal, token: current.accessToken });
+    res = await send(path, { method, body, signal, idempotencyKey, token: current.accessToken });
   }
 
   if (!res.ok) {
@@ -265,6 +279,11 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (res.status === 204) return undefined as T;
   return readJson<T>(res);
+}
+
+// A fresh key for one logical create; keep it until that submission succeeds or is abandoned.
+export function newIdempotencyKey() {
+  return Crypto.randomUUID();
 }
 
 export async function restoreSession() {

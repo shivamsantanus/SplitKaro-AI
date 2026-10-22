@@ -131,7 +131,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 
 - **Type:** every amount is a Prisma `Float` (double precision) and arrives as a JSON number. INR is implied; there is no currency field.
 - **Storage (Phase 4):** every amount is rounded to paise on the way in (§1.9) and stored rounded, at most ₹10 crore. Equal splits the server generates are whole paise and sum exactly to the amount. Rows written before Phase 4 can still hold unrounded values (`33.333333333333336`, `12.125`).
-- **Rounding in balances:** every group balance (`debts`, `groupDebts`, `yourBalance`, member balances, the solo entry of the group list) is computed in whole paise and returned as a 2-dp number (§1.11). Only the `solo-transactions` detail `debts` are raw float sums.
+- **Rounding in balances:** every group balance (`debts`, `groupDebts`, `yourBalance`, member balances, the solo entry of the group list, the `solo-transactions` detail `debts`) is computed in whole paise and returned as a 2-dp number (§1.11).
 - **Settled:** a balance is settled when it rounds to 0 paise (`|x| < 0.005`). Anything that rounds to ₹0.01 or more is real: the server shows it, it blocks leave, removal and group delete, and it can be settled. Before Phase 4 the rule was `|x| <= 0.01`.
 - **Display:** round as `roundCurrencyAmount`: `Math.round((v + Number.EPSILON) * 100) / 100`, then turn `-0` into `0`. Format as `₹` with `en-IN` grouping and 0-2 decimals (`src/lib/currency.ts`).
 - **Sending:**
@@ -496,7 +496,7 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
     - `simplifyDebts` false: pairwise.
     - 2-dp amounts; only entries of at least ₹0.01. `name` falls back to `"Someone"`, never the email.
     - Each entry has `isFormerMember: boolean` (Phase 4): true when that person has left the group.
-  - `members`: **2-letter upper-case initials strings**, guests included; `"??"` when there is no name.
+  - `members`: **the first 2 characters of each name, upper-cased** (`"RA"` for "Rahul Sharma", not initials), guests included; `"??"` when there is no name.
   - `simplifyDebts`.
 
   Solo entry (`id: "solo-transactions"`, `name: "Individual Payments"`, `members: ["👤"]`, `isSolo: true`, no `simplifyDebts`):
@@ -552,7 +552,7 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   - **When `youActAsPayer` is false, `splits` holds only your own split**; `amount` is still the full total. Offer editing only when `youActAsPayer` is true (`PUT` rejects anyone else).
   - `settlements` are unordered. Payer and receiver are `{ id, name, isPlaceholder }`.
   - `members[]` lists only you, the payers of expenses you owe on, the split users of expenses you paid, and settlement counterparties. Entries are `{ userId, user: { id, name, isPlaceholder } }`. Your own entry is the fallback `{ name: tokenName || "You", email }` only while you appear in no individual expense or settlement; after that it is overwritten like the others.
-  - `debts` are raw float sums, filtered to amounts that round to at least ₹0.01. `name` falls back to `"Someone"`. No `isFormerMember`.
+  - `debts` are summed in whole paise; rows that net to 0 paise are omitted, so every amount is at least ₹0.01. `name` falls back to `"Someone"`. No `isFormerMember`.
   - There is no `groupDebts`, `createdAt`, `isArchived`, `createdById`, `member.id` or `member.role`.
 - **Cache:** `group:<gid>:<uid>`, 120 s; `group:solo-transactions:<uid>`, 300 s.
 - **Web behaviour:** the web hook throws `NOT_FOUND` on 403 or 404 and navigates away (`src/hooks/queries/useGroupDetail.ts:5`).
@@ -1474,8 +1474,8 @@ The web route is in brackets after each screen.
 
 **Files**
 - Plain nested JSON with camelCase keys in dotted namespaces.
-- Leaf key counts: `en` 384, `hi` 384, `or` 383. `or` is missing `personal.categoryEntries`.
-- Namespace sizes: `app` 2, `nav` 4, `common` 26, `auth` 11, `about` 12, `dashboard` 16, `groups` 41, `createGroup` 12, `groupDetail` 103, `personal` 42, `personalModal` 19, `soloExpenseModal` 16, `voiceModal` 23, `messageModal` 18, `profile` 28, `header` 1, `categories` 10.
+- Leaf key counts (Phase 5): 573 in each of `en`, `hi` and `or`. (Phase 5 added the missing `or` `personal.categoryEntries`.)
+- Namespace sizes: `app` 2, `nav` 4, `common` 28, `auth` 12, `about` 12, `dashboard` 16, `groups` 41, `createGroup` 12, `groupDetail` 137, `personal` 42, `personalModal` 19, `soloExpenseModal` 16, `voiceModal` 23, `aiParse` 9, `messageModal` 18, `profile` 28, `header` 1, `categories` 19, `months` 24, `apiErrors` 90, `linkChat` 20.
 
 **How `t(key, vars)` works**
 - It looks the key up in the current language, then in English, then returns the key itself.
@@ -1485,12 +1485,12 @@ The web route is in brackets after each screen.
 - The default language is `en`, stored on the device (`localStorage["language"]` on the web). The device locale is not detected.
 
 **Coverage gaps**
-- These namespaces exist but the web **never uses** them: `groupDetail`, `groups`, `soloExpenseModal`, `about`, `categories`.
+- These namespaces exist but the web **never uses** them: `groups`, `soloExpenseModal`, `about`, `categories`, and (Phase 5) `months` and `apiErrors`. `groupDetail` is partly used since Phase 4. The app uses all of them (Q23).
 - These screens are hard-coded in English on the web: the Groups tab, group detail, the individual-payment sheet, the UPI sheet, the payment confirmation, login, and the toasts on `/me`.
-- Category labels come from the English constants in `src/lib/*-categories.ts`. The `categories` namespace has `utilities` where the code has `bills`, and has no income categories. Add keys for every `ExpenseCategory` and `IncomeCategory`.
-- Month names are an English array.
+- Category labels on the web come from the English constants in `src/lib/*-categories.ts`. Since Phase 5 the `categories` namespace has one key per `ExpenseCategory` and `IncomeCategory`, named after the enum in camelCase (`BILLS` → `bills`, `OTHER_INCOME` → `otherIncome`); the old `utilities` key is gone.
+- Month names are an English array on the web. Since Phase 5 the locale files have `months.long.*` and `months.short.*` (`jan` … `dec`).
 - Speech recognition is fixed to `en-IN`.
-- **Server text is English:** error messages, Activity `message`, category `label`, AI insights and parse descriptions. Localise from enums and metadata where you can.
+- **Server text is English:** error messages, Activity `message`, category `label`, AI insights and parse descriptions. Localise from enums and metadata where you can. Since Phase 5 the `apiErrors` namespace translates every error `code` and known message in §1.4, §1.9 and §7 #16; the app maps them in `mobile/src/api/error-message.ts`.
 
 ### 6.2 Theme (`src/app/globals.css`, `src/components/providers/ThemeProvider.tsx`)
 
@@ -1529,11 +1529,11 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 **Semantic colours, which never follow the accent** (project rule `theme-semantic-green-invariant`)
 - **Emerald/green:** money in or positive. Income, positive net or savings rate, "owed to you", "+₹", "you paid / you lent", settlement pills, the success toast. Typically `emerald-600`, `emerald-400` in dark mode, `emerald-500` for bars and dots.
 - **Rose:** expense, negative, you owe, destructive.
-- **Orange:** "you owe" in the Groups list badges and group-detail rows only. Native may standardise on rose (open question).
+- **Orange:** "you owe" in the Groups list badges and group-detail rows only, on the web. The app uses rose everywhere (Q24).
 - **Amber:** guests, uncertain AI rows, UPI hints.
 - **Slate:** neutral or settled.
 - **`primary`** (follows the accent): buttons, active tabs, the floating button, headers, the active nav tab, category icons, spending bars.
-- **Web bug:** "You are owed" uses `text-primary` (`dashboard/groups/page.tsx:186`), so it turns red in the rose and sunset themes. Use emerald.
+- **Web bug:** "You are owed" uses `text-primary` (`dashboard/groups/page.tsx:186`), so it turns red in the rose and sunset themes. The app uses emerald (Q24); the web is unchanged.
 
 **Type and shape**
 - Radius base 12 px; cards about 32 px; sheets about 40 px at the top.
@@ -1582,7 +1582,7 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 ### Money
 
 17. Round to 2 decimals for display. A balance is settled only when it rounds to 0 paise (`|x| < 0.005`); show every row the server sends, ₹0.01 included.
-18. Group balances come back in whole paise; only the `solo-transactions` detail `debts` are raw sums (§1.6).
+18. Group and individual-payment balances, the `solo-transactions` detail `debts` included, come back in whole paise (§1.6).
 19. `savingsRate` is a fraction.
 20. `analytics.groups.netBalance` ignores settlements: don't label it a balance.
 21. Overview personal totals leave out group shares, the summary includes them by default, and insights always include them.
@@ -1591,7 +1591,7 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 
 22. `:memberId` is a userId.
 23. **For a missing or deleted group, `GET /api/groups/:id` (and group parse, the group lists, member balances) return 403, while PUT/DELETE of the group, expense and settlement create, add member and add guest return 404 `Group not found`.** Treat both as "group gone or not yours".
-24. `members` in the list is an array of initials strings, not objects.
+24. `members` in the list is an array of 2-character name strings, not objects.
 25. List and member order is undefined; sort on the client.
 26. Group detail returns every expense with no pagination. Render with a virtualised list.
 27. **The simplified-debts trap is fixed (Phase 4, Q7):** with `simplifyDebts` on, leave and remove check the net balance, matching what the UI shows. With it off, every pairwise balance must be settled. The member-balances endpoint follows the group's mode, so use it to explain a `MEMBER_UNSETTLED` refusal.
@@ -1674,9 +1674,9 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q22.** Android UPI: keep the web's bare `upi://pay`, or use the existing but unused generateUpiLink with pa/pn/am/cu/tn pre-filled, as PHASES.md Phase 10 plans?
 
-**Q23.** Translations: should native translate the screens the web hard-codes in English (groups, group detail, individual payment, UPI sheet, payment confirmation) using the unused groupDetail/groups/soloExpenseModal keys, which may have drifted from the UI? The `categories` namespace also has `utilities` instead of `bills` and no income categories.
+**Q23. Resolved in Phase 5 (decided: translate everything):** the app sends every user-visible string through the locale files, reusing the web's unused keys where they fit (drift is reviewed as each screen is built in Phases 6-8). `categories` now covers every expense and income enum. Original question: Translations: should native translate the screens the web hard-codes in English (groups, group detail, individual payment, UPI sheet, payment confirmation) using the unused groupDetail/groups/soloExpenseModal keys, which may have drifted from the UI? The `categories` namespace also has `utilities` instead of `bills` and no income categories.
 
-**Q24.** Colours: fix the web inconsistencies in native ('You are owed' in emerald instead of text-primary; 'you owe' always rose instead of orange in two places), or match the web exactly?
+**Q24. Resolved in Phase 5 (decided: fix in the app only):** owed to you is always emerald and what you owe is always rose in the app, never the accent or orange; the web keeps its current colours. Original question: Colours: fix the web inconsistencies in native ('You are owed' in emerald instead of text-primary; 'you owe' always rose instead of orange in two places), or match the web exactly?
 
 **Q25.** Bot linking. Since Phase 3 the /link-telegram and /link-whatsapp pages are cookie-only confirmation pages, and the actual link is `POST /api/telegram/link` / `POST /api/whatsapp/link`, which accept a bearer token. Open the links in the system browser, or have the app handle the bot link with its own confirmation screen?
 

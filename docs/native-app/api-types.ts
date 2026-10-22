@@ -300,7 +300,7 @@ export interface RealGroupSummary {
   yourBalance: number;
   // Simplified transfers (simplifyDebts true) or pairwise, as your slice; same rules as GroupDetail.debts.
   debts: GroupDebtSummary[];
-  // Two-letter upper-case initials ("??" when no name), guests included.
+  // First two characters of each name, upper-cased ("RA" for "Rahul Sharma"; "??" when no name), guests included.
   members: string[];
   simplifyDebts: boolean;
   isSolo?: undefined;
@@ -475,7 +475,7 @@ export interface SoloDebtSummary {
   userId: UUID;
   // "Someone" when the counterparty has no name.
   name: string;
-  // Raw float sum of stored values (the only unrounded balance); rows rounding to 0 paise are omitted.
+  // Summed in whole paise, >= 0.01 in magnitude; rows netting to 0 paise are omitted.
   amount: number;
 }
 

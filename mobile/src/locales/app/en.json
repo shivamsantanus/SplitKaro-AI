@@ -1,0 +1,69 @@
+{
+  "mobile": {
+    "login": {
+      "title": "Welcome to SplitKaro AI",
+      "iosComingSoon": "Sign-in on iPhone is coming soon.",
+      "password": "Password",
+      "submit": "Sign in"
+    },
+    "home": {
+      "signedInAs": "Signed in as",
+      "nameNotSet": "—",
+      "upiNotSet": "Not set",
+      "signingOut": "Signing out…",
+      "offlineNoData": "You're offline. Your profile will load when you reconnect.",
+      "offlineStale": "You're offline. Showing the last loaded profile.",
+      "refreshFailed": "Couldn't refresh your profile."
+    },
+    "errors": {
+      "invalidCredentials": "Invalid email or password.",
+      "storage": "Couldn't save your sign-in on this device. Please try again.",
+      "googleRejected": "Google couldn't confirm this account. Make sure its email is verified, or try another account.",
+      "googleUnavailable": "Google sign-in is temporarily unavailable. Try again in a few minutes.",
+      "googleExpired": "Sign-in took too long. Try again.",
+      "googleNetwork": "Couldn't reach Google. Check your connection and try again.",
+      "googlePlayServices": "Google Play services is missing or out of date on this device. Update it and try again.",
+      "googleNoAccount": "Google sign-in isn't available on this device yet. Make sure a Google account is added and Google Play services is up to date, then try again.",
+      "googleFailed": "Google sign-in didn't complete. Try again.",
+      "googleReauthFailed": "Google couldn't sign in with this account. Check your connection and try again, or pick another account."
+    },
+    "offline": {
+      "banner": "You're offline. Changes will load when you reconnect."
+    },
+    "states": {
+      "loadFailed": "Couldn't load this.",
+      "emptyTitle": "Nothing here yet"
+    },
+    "appearance": {
+      "mode": "Theme",
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark",
+      "language": "Language"
+    },
+    "a11y": {
+      "loading": "Loading",
+      "closeSheet": "Close"
+    },
+    "dev": {
+      "title": "Dev diagnostics",
+      "expireToken": "Expire access token (local)",
+      "corruptToken": "Corrupt access token (local)",
+      "parallel": "Fire 3 parallel /api/me",
+      "ok": "ok",
+      "refreshCount": "Refresh calls this run: {count}",
+      "parallelResult": "3 parallel requests: {results} · refresh calls during burst: {refreshes}",
+      "kitchenSink": "Kitchen sink",
+      "openKitchenSink": "Open kitchen sink",
+      "devSubtitle": "Dev login (local test server only)",
+      "server": "Server: {url}",
+      "unreachable": "Can't reach the server at {url}. Check that it's running and that you're online.",
+      "devLoginDisabled": "Dev login is turned off on this server. Start it with ALLOW_DEV_LOGIN=1 and a local DATABASE_URL.",
+      "missingApiUrl": "EXPO_PUBLIC_API_URL is not set or is not a valid http(s) URL. Add it to mobile/.env.local (see mobile/README.md) and reload the app.",
+      "googleNeedsDevBuild": "Google sign-in needs a development build (npx expo run:android), not Expo Go.",
+      "missingGoogleClientId": "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID is not set or is not a web client ID. Add it to mobile/.env.local (see mobile/README.md) and reload the app.",
+      "googleMisconfigured": "Google rejected this build's configuration. Check that an Android OAuth client exists for this package and signing SHA-1, in the same project as the web client ID. Never register the public React Native debug key (SHA-1 5E:8F:16…); see mobile/README.md, \"Google sign-in\".",
+      "googleReauthFailed": "Google reported \"account reauth failed\". Offline, that's expected; online, it usually means this build's signing SHA-1 isn't registered (see mobile/README.md)."
+    }
+  }
+}

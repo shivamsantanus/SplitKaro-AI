@@ -2,16 +2,14 @@ import { useQuery } from '@tanstack/react-query';
 
 import { apiRequest } from '@/api/client';
 import type { MeProfile } from '@/api/types';
-import { useAuth } from '@/auth/auth-context';
-
-export const meQueryKey = ['me'] as const;
+import { useSignedIn } from '@/hooks/queries/use-signed-in';
+import { queryKeys } from '@/query/query-keys';
 
 export function useMe() {
-  const { status } = useAuth();
+  const signedIn = useSignedIn();
   return useQuery({
-    queryKey: meQueryKey,
+    queryKey: queryKeys.me,
     queryFn: ({ signal }) => apiRequest<MeProfile>('/api/me', { signal, signOutIfUserMissing: true }),
-    // The screen stays mounted for a frame after sign-out; don't refetch into a dead session.
-    enabled: status === 'signedIn',
+    enabled: signedIn,
   });
 }

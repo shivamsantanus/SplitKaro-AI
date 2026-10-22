@@ -7,10 +7,12 @@ The work is planned phase by phase in [`../docs/native-app/PHASES.md`](../docs/n
 Endpoint shapes are in [`../docs/native-app/API_CONTRACT.md`](../docs/native-app/API_CONTRACT.md).
 Read `AGENTS.md` before touching any Expo API: SDK 58 changed many of them.
 
-Current state (Phase 2): Google sign-in on Android, dev login, a home screen showing
-`GET /api/me`, and sign-out, with the full token lifecycle. Google sign-in works once the
-Google Cloud OAuth clients exist (Phase 2A). iOS shows "coming soon" until Sign in with
-Apple is decided. The app targets Android and iOS only; the web client is the PWA in `expense-ai`.
+Current state (Phase 5): Google sign-in on Android, dev login, a home screen showing
+`GET /api/me`, and sign-out, with the full token lifecycle. On top of that, the shared
+foundations for the real screens: translations in English, Hindi and Odia, light/dark plus
+6 accent colours, UI primitives, typed query hooks for every read endpoint, and one
+invalidation helper (§8). iOS shows "coming soon" until Sign in with Apple is decided.
+The app targets Android and iOS only; the web client is the PWA in `expense-ai`.
 
 ## 1. Run a local API server
 
@@ -111,13 +113,16 @@ adb shell cmd connectivity airplane-mode enable    # disable to go back online
 ## 4. Checks
 
 ```bash
-npm run typecheck                     # regenerates typed routes, then tsc --noEmit
+npm run typecheck                     # checks the shared copies, regenerates typed routes, then tsc --noEmit
 CI=1 npx expo lint --max-warnings 0
 npx expo-doctor
+node scripts/check-currency.mjs       # the INR formatter against the web's Intl output (400k values)
 ```
 
 `npm run typecheck` runs `expo customize tsconfig.json` first, because `expo-env.d.ts`
 and `.expo/types` are generated and gitignored. Plain `tsc` fails on a fresh clone.
+It also runs `scripts/sync-shared.mjs --check`, which fails if a shared copy has drifted
+or the app-only translations are missing a Hindi or Odia key (see §8).
 
 ## 5. How auth works
 
@@ -249,3 +254,55 @@ Dev builds (`__DEV__`) show a diagnostics card on the home screen:
   It should always be 1 after either of the buttons above.
 
 The token changes are in memory only. Release builds hide the card and the dev-login form.
+
+The card also opens the **kitchen sink** (`/kitchen-sink`, dev builds only): every UI
+primitive, with switches for theme mode, accent colour and language.
+
+## 8. Shared foundations (Phase 5)
+
+### Files shared with the rest of the repo
+
+Two kinds of file are **copied in** from elsewhere in the repo. Edit the source, never the copy:
+
+| Source (edit this) | Copy (generated, committed) |
+|---|---|
+| `expense-ai/src/locales/{en,hi,or}.json` | `src/locales/web/{en,hi,or}.json` |
+| `docs/native-app/api-types.ts` | `src/api/types.ts` |
+
+`npm start`, `npm run android` and `npm run ios` re-copy them first; `npm run sync-shared`
+does it by hand. The copies are committed because EAS uploads only `mobile/`, so a cloud
+build can't read the sources. `npx expo start` on its own skips the copy, and
+`npm run typecheck` fails until you sync.
+
+App-only text (sign-in errors, offline notices, dev tools) lives in
+`src/locales/app/{en,hi,or}.json` under the `mobile` namespace. Every key needs all three
+languages, except `mobile.dev.*` (developer text, English only); the check enforces both.
+
+### Where things live
+
+| Piece | File |
+|---|---|
+| `t(key, vars)`, language switch (same API as the web's `LanguageContext`) | `src/i18n/language-context.tsx`, `src/i18n/translations.ts` |
+| Keys are typed: a key that doesn't exist fails `tsc` | `TranslationKey` in `src/i18n/translations.ts` |
+| Server error → localised message (by `code`, then known message, then status) | `src/api/error-message.ts` |
+| Colours: light/dark, 6 accents, semantic money colours | `src/theme/palette.ts` |
+| Spacing, radius, typography; Inter weights 400-900 | `src/theme/tokens.ts`, `src/theme/fonts.ts` |
+| Theme mode and accent (`useTheme()`) | `src/theme/theme-context.tsx` |
+| Language, theme mode, accent kept on the device (AsyncStorage) | `src/preferences/preferences.ts` |
+| UI primitives | `src/components/ui/` |
+| INR formatting, categories, dates | `src/lib/currency.ts`, `src/lib/categories.ts`, `src/lib/dates.ts` |
+| Query keys (the web's) and read hooks | `src/query/query-keys.ts`, `src/hooks/queries/` |
+| What to refetch after each mutation | `invalidateAfter()` in `src/query/invalidate.ts` |
+| `Idempotency-Key` for create POSTs | `newIdempotencyKey()` and the `idempotencyKey` option in `src/api/client.ts` |
+
+### Rules the primitives encode
+
+- **Money colours never follow the accent.** Owed to you is emerald (`positive`), what you
+  owe is rose (`negative`), settled is neutral. Use `<AmountText tone="balance">`. Only
+  buttons, tabs, headers and similar brand spots use `primary`.
+- **Settled** means it rounds to 0 paise (`isSettled`, `|x| < 0.005`).
+- **Dates:** show a `transactionDate` with `formatDate(iso, t, { utc: true })`; send
+  `localDateString()`; limit pickers with `transactionDateBounds()`.
+- **Sheets** use Expo UI's native `BottomSheet` (`<Sheet>`), with React Native content inside.
+- Long lists render a `FlatList` of `ListItem`s, not a mapped `ScrollView`
+  (`<Screen scroll={false}>`).
