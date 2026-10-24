@@ -903,6 +903,21 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - Zero, negative and huge amounts are rejected cleanly.
 - Two devices editing the same group concurrently end up consistent.
 
+**Decisions (user, 2026-10-24, before Phase 7 started):**
+- **Q33: only the person who added an expense may edit or delete it.** This is a fixed rule (not the configurable setting once considered) with no admin override (user, 2026-10-18). It applies to group expenses and individual payments, in the app and on the web.
+- **Old rows:** expenses and payments saved before "added by" is tracked are treated as added by **the payer**.
+- **Q29: a payment can be recorded only by its payer or its receiver**, never by a third member. Each debt is settled on its own.
+- **Q31: add payment undo** (delete a settlement). Allowed for **the recorder, the payer or the receiver**. Balances are recomputed from the ledger, so deleting a payment restores the dues automatically.
+- **Implementation consequences** (plan these at the start of Phase 7; confirm the open ones with the user):
+  - **Schema:** nothing records who added an expense or a settlement today (Activity rows name the actor but don't reference the row). Needs an additive, nullable `createdById` on `Expense` and `Settlement`, plus its migration. Local test DB only (see the live-data rules); it reaches Supabase only when the branch ships.
+  - Every create path sets it: both expense routes, both settlement routes, individual payments and the Telegram/WhatsApp bots.
+  - **New route** `DELETE /api/settlements/:id`, with an Activity row, a realtime event and cache clears, mirroring expense delete. Decide: what happens when the settlement involves someone who has left, and whether deleting it may make a balance non-zero again that blocked an exit (it can't affect a past exit).
+  - **Open: guests can't sign in.** Under payer-or-receiver, nobody could record a payment to or from a guest, which today is how admins clear a guest's balance ("Mark settled" in Manage Guest). Needs an exception, for example: admins (or any member) may record a payment for a guest, and the recorder may undo it.
+  - **Open: old expenses paid by a guest.** "The payer" can't act. Needs a fallback: group admins, or the guest's owner for individual-payment guests (today's rule).
+  - **Open: individual payments recorded by someone other than the payer.** Non-payers see only their own split, so a recorder who isn't the payer would edit without seeing the other shares. Keep payer-only edit for individual payments, or show the recorder the full split.
+  - **Phase 4 rule to revisit:** "any current member may settle with someone who left" becomes "only the current member who is the payer or receiver".
+  - **The web changes too:** hide Edit/Delete and Settle where the new rules forbid them; the server enforces them either way. The live site gets it only when the branch ships.
+
 ---
 
 ## Phase 8 — Personal finance, activity, friends, profile
