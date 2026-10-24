@@ -1,13 +1,17 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import { findUserByEmailWithSelect } from "@/lib/users";
-import { personalTransactionService } from "@/lib/personal-transaction-service";
+import {
+  parseMonthYearParams,
+  personalTransactionService,
+  resolveSummaryPeriod,
+} from "@/lib/personal-transaction-service";
 import { groupAnalyticsService } from "@/lib/group-analytics-service";
 import { getExpenseCategoryLabel } from "@/lib/expense-categories";
 import { getCache, setCache } from "@/lib/cache";
-import { logRouteError } from "@/lib/http";
+import { errorResponse } from "@/lib/http";
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
     const session = await getAuthSession();
 
@@ -21,16 +25,22 @@ export async function GET() {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
 
-    const cacheKey = `analytics:overview:${user.id}`;
-    const cached = await getCache(cacheKey);
-    if (cached) return NextResponse.json(cached);
+    // Q15: the app sends its local month, which can differ from the server's around midnight on the 1st. Only the
+    // server's current month is cached, so the one key every invalidation deletes still covers it. The entry names
+    // its month, so one written just before the server's month turned over is a miss, not last month's numbers.
+    const { searchParams } = new URL(req.url);
+    const { month, year } = resolveSummaryPeriod(parseMonthYearParams(searchParams));
+    const current = resolveSummaryPeriod({});
+    const period = `${year}-${month}`;
+    const cacheKey =
+      month === current.month && year === current.year ? `analytics:overview:${user.id}` : null;
+    if (cacheKey) {
+      const cached = await getCache<{ period?: unknown; overview?: unknown }>(cacheKey);
+      if (cached?.period === period && cached.overview) return NextResponse.json(cached.overview);
+    }
 
-    const now = new Date();
     const [personalSummary, groupSummary] = await Promise.all([
-      personalTransactionService.getSummary(user.id, {
-        month: now.getMonth() + 1,
-        year: now.getFullYear(),
-      }),
+      personalTransactionService.getSummary(user.id, { month, year }),
       groupAnalyticsService.getSummary(user.id),
     ]);
 
@@ -61,10 +71,9 @@ export async function GET() {
         recentActivity: groupSummary.recentActivity.slice(0, 5),
       },
     };
-    await setCache(cacheKey, result, 180);
+    if (cacheKey) await setCache(cacheKey, { period, overview: result }, 180);
     return NextResponse.json(result);
   } catch (error) {
-    logRouteError("Overview analytics error", error);
-    return NextResponse.json({ message: "Something went wrong" }, { status: 500 });
+    return errorResponse("Overview analytics error", error);
   }
 }

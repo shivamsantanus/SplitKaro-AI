@@ -1,23 +1,38 @@
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
 
 import { apiRequest, devSessionTools } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
 import type { MeProfile } from '@/api/types';
 import { useAuth } from '@/auth/auth-context';
+import { Avatar } from '@/components/ui/avatar';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { ErrorState } from '@/components/ui/error-state';
+import { Icon } from '@/components/ui/icon';
+import { Input } from '@/components/ui/input';
+import { ListItem } from '@/components/ui/list-item';
 import { Screen } from '@/components/ui/screen';
+import { Segmented } from '@/components/ui/segmented';
 import { Text } from '@/components/ui/text';
+import { useSignOutEverywhere, useUpdateMe } from '@/hooks/mutations/use-account-mutations';
+import { useGroups } from '@/hooks/queries/use-groups';
 import { useMe } from '@/hooks/queries/use-me';
 import { useOnline } from '@/hooks/use-online';
 import { useLanguage } from '@/i18n/language-context';
-import { formatDate } from '@/lib/dates';
+import { LANGUAGE_NAMES, LANGUAGES, type TranslationKey } from '@/i18n/translations';
+import { formatMonthYear } from '@/lib/dates';
+import { NAME_MAX } from '@/lib/money';
+import { maskUpi } from '@/lib/upi';
+import { ACCENT_NAMES, ACCENTS, type ThemeMode } from '@/theme/palette';
 import { useTheme } from '@/theme/theme-context';
-import { Spacing } from '@/theme/tokens';
+import { Radius, Spacing } from '@/theme/tokens';
+
+// The web's check (src/app/(dashboard)/me/page.tsx); the server applies the same one.
+const UPI_REGEX = /^[\w.-]+@[\w.-]+$/;
+const UPI_MAX = 100;
 
 export default function MeScreen() {
   const { colors } = useTheme();
@@ -25,6 +40,7 @@ export default function MeScreen() {
   const online = useOnline();
   const me = useMe();
   const { signOut } = useAuth();
+  const everywhere = useSignOutEverywhere();
   const [signingOut, setSigningOut] = useState(false);
 
   const onSignOut = async () => {
@@ -32,6 +48,12 @@ export default function MeScreen() {
     // Local state clears first, so this never strands the user even when offline.
     await signOut();
   };
+
+  const confirmEverywhere = () =>
+    Alert.alert(t('mobile.profile.signOutAllTitle'), t('mobile.profile.signOutAllMessage'), [
+      { text: t('common.cancel'), style: 'cancel' },
+      { text: t('mobile.profile.signOutAll'), style: 'destructive', onPress: () => everywhere.mutate() },
+    ]);
 
   let banner: { text: string; tone: 'warning' | 'danger' } | null = null;
   if (!online) banner = { text: t(me.data ? 'mobile.home.offlineStale' : 'mobile.home.offlineNoData'), tone: 'warning' };
@@ -41,7 +63,7 @@ export default function MeScreen() {
 
   return (
     <Screen edges={['top']} onRefresh={() => me.refetch()}>
-      <Text variant="title">{t('nav.me')}</Text>
+      <Text variant="title">{t('profile.title')}</Text>
       {banner && <Banner testID="me-banner" text={banner.text} tone={banner.tone} />}
 
       {me.data ? (
@@ -52,6 +74,10 @@ export default function MeScreen() {
         <ActivityIndicator testID="me-loading" style={styles.loading} color={colors.primary} />
       ) : null}
 
+      <LanguageCard />
+      <AppearanceCard />
+      <ActiveGroups />
+
       <Button
         testID="me-sign-out"
         title={signingOut ? t('mobile.home.signingOut') : t('profile.logout')}
@@ -59,6 +85,18 @@ export default function MeScreen() {
         onPress={onSignOut}
         loading={signingOut}
       />
+      <Button
+        testID="me-sign-out-all"
+        title={t('mobile.profile.signOutAll')}
+        variant="dangerGhost"
+        loading={everywhere.isPending}
+        onPress={confirmEverywhere}
+      />
+      {everywhere.isError ? (
+        <Text variant="caption" tone="danger" testID="me-sign-out-all-error">
+          {errorMessage(everywhere.error, t)}
+        </Text>
+      ) : null}
 
       {__DEV__ && <DevDiagnostics />}
     </Screen>
@@ -67,28 +105,271 @@ export default function MeScreen() {
 
 function Profile({ profile }: { profile: MeProfile }) {
   const { t } = useLanguage();
-  const rows: [string, string][] = [
-    [t('profile.name'), profile.name ?? t('mobile.home.nameNotSet')],
-    [t('profile.email'), profile.email],
-    [t('profile.upiId'), profile.upiId ?? t('mobile.home.upiNotSet')],
-  ];
+  const { colors } = useTheme();
+  const created = new Date(profile.createdAt);
 
   return (
     <Card testID="me-profile">
-      <Text variant="label" tone="secondary">
-        {t('mobile.home.signedInAs')}
-      </Text>
-      {rows.map(([label, value]) => (
-        <View key={label} style={styles.row}>
-          <Text variant="caption" tone="secondary">
-            {label}
-          </Text>
-          <Text numberOfLines={2}>{value}</Text>
+      <View style={styles.profileHead}>
+        <Avatar name={profile.name} size={56} />
+        <View style={styles.flex}>
+          <NameField profile={profile} />
+          <View style={styles.infoRow}>
+            <Icon sf="envelope" md="mail" size={14} color={colors.textMuted} />
+            <Text variant="caption" tone="secondary" numberOfLines={1} style={styles.flex}>
+              {profile.email}
+            </Text>
+          </View>
+          {!Number.isNaN(created.getTime()) && (
+            <View style={styles.infoRow}>
+              <Icon sf="calendar" md="calendar_today" size={14} color={colors.textMuted} />
+              <Text variant="caption" tone="muted">
+                {t('profile.memberSince', { date: formatMonthYear(created.getMonth() + 1, created.getFullYear(), t) })}
+              </Text>
+            </View>
+          )}
         </View>
-      ))}
-      <Text variant="caption" tone="secondary">
-        {t('profile.memberSince', { date: formatDate(profile.createdAt, t) })}
+      </View>
+      <UpiField profile={profile} />
+    </Card>
+  );
+}
+
+function NameField({ profile }: { profile: MeProfile }) {
+  const { t } = useLanguage();
+  const { colors } = useTheme();
+  const update = useUpdateMe();
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState('');
+  const [error, setError] = useState<string | undefined>();
+
+  const start = () => {
+    setName(profile.name ?? '');
+    setError(undefined);
+    setEditing(true);
+  };
+  const save = () => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError(t('apiErrors.fieldRequired', { field: t('apiErrors.fields.name') }));
+      return;
+    }
+    if (update.isPending) return;
+    update.mutate({ name: trimmed }, { onSuccess: () => setEditing(false), onError: (e) => setError(errorMessage(e, t)) });
+  };
+
+  if (!editing) {
+    return (
+      <Pressable
+        testID="me-name"
+        accessibilityRole="button"
+        accessibilityLabel={`${t('profile.name')}: ${profile.name ?? t('mobile.home.nameNotSet')}. ${t('common.edit')}`}
+        onPress={start}
+        style={styles.infoRow}>
+        <Text variant="heading" numberOfLines={2} style={styles.shrink}>
+          {profile.name || t('mobile.profile.noName')}
+        </Text>
+        <Icon sf="pencil" md="edit" size={14} color={colors.textMuted} />
+      </Pressable>
+    );
+  }
+  return (
+    <View style={styles.editor}>
+      <Input
+        testID="me-name-input"
+        label={t('profile.name')}
+        placeholder={t('profile.namePlaceholder')}
+        value={name}
+        onChangeText={(text) => {
+          setName(text);
+          setError(undefined);
+        }}
+        maxLength={NAME_MAX}
+        autoFocus
+        onSubmitEditing={save}
+        error={error}
+      />
+      <View style={styles.editorActions}>
+        <Button testID="me-name-cancel" title={t('common.cancel')} size="sm" variant="ghost" onPress={() => setEditing(false)} />
+        <Button testID="me-name-save" title={t('profile.saveName')} size="sm" loading={update.isPending} onPress={save} />
+      </View>
+    </View>
+  );
+}
+
+function UpiField({ profile }: { profile: MeProfile }) {
+  const { t } = useLanguage();
+  const { colors } = useTheme();
+  const update = useUpdateMe();
+  const [editing, setEditing] = useState(false);
+  const [upi, setUpi] = useState('');
+  const [error, setError] = useState<string | undefined>();
+
+  const start = () => {
+    setUpi(profile.upiId ?? '');
+    setError(undefined);
+    setEditing(true);
+  };
+  // An empty value removes the UPI ID (API_CONTRACT §2.2B).
+  const save = () => {
+    const trimmed = upi.trim();
+    if (trimmed && !UPI_REGEX.test(trimmed)) {
+      setError(t('profile.upiError'));
+      return;
+    }
+    if (update.isPending) return;
+    update.mutate({ upiId: trimmed }, { onSuccess: () => setEditing(false), onError: (e) => setError(errorMessage(e, t)) });
+  };
+
+  if (!editing) {
+    return (
+      <Pressable
+        testID="me-upi"
+        accessibilityRole="button"
+        accessibilityLabel={`${t('profile.upiId')}: ${profile.upiId ? maskUpi(profile.upiId) : t('mobile.home.upiNotSet')}. ${t('common.edit')}`}
+        onPress={start}
+        style={[styles.upiRow, { borderColor: colors.border }]}>
+        <Icon sf="iphone" md="smartphone" size={16} color={colors.textMuted} />
+        <View style={styles.flex}>
+          <Text variant="label" tone="secondary">
+            {t('profile.upiId')}
+          </Text>
+          <Text tone={profile.upiId ? 'default' : 'muted'}>{profile.upiId ? maskUpi(profile.upiId) : t('mobile.profile.addUpi')}</Text>
+        </View>
+        <Icon sf="pencil" md="edit" size={14} color={colors.textMuted} />
+      </Pressable>
+    );
+  }
+  return (
+    <View style={styles.editor}>
+      <Input
+        testID="me-upi-input"
+        label={t('profile.upiId')}
+        placeholder={t('profile.upiPlaceholder')}
+        value={upi}
+        onChangeText={(text) => {
+          setUpi(text);
+          setError(undefined);
+        }}
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoComplete="off"
+        keyboardType="email-address"
+        maxLength={UPI_MAX}
+        autoFocus
+        onSubmitEditing={save}
+        error={error}
+        hint={t('profile.upiDescription')}
+      />
+      <View style={styles.editorActions}>
+        <Button testID="me-upi-cancel" title={t('common.cancel')} size="sm" variant="ghost" onPress={() => setEditing(false)} />
+        <Button testID="me-upi-save" title={t('profile.saveUpi')} size="sm" loading={update.isPending} onPress={save} />
+      </View>
+    </View>
+  );
+}
+
+function LanguageCard() {
+  const { t, language, setLanguage } = useLanguage();
+  return (
+    <Card>
+      <Text variant="label" tone="secondary">
+        {t('mobile.appearance.language')}
       </Text>
+      <Segmented
+        testID="me-language"
+        value={language}
+        onChange={setLanguage}
+        options={LANGUAGES.map((value) => ({ value, label: LANGUAGE_NAMES[value] }))}
+      />
+    </Card>
+  );
+}
+
+function AppearanceCard() {
+  const { t } = useLanguage();
+  const { colors, mode, setMode, accent, setAccent } = useTheme();
+  const modes: { value: ThemeMode; label: string }[] = [
+    { value: 'system', label: t('mobile.appearance.system') },
+    { value: 'light', label: t('mobile.appearance.light') },
+    { value: 'dark', label: t('mobile.appearance.dark') },
+  ];
+
+  return (
+    <Card>
+      <Text variant="label" tone="secondary">
+        {t('profile.appearance')}
+      </Text>
+      <Segmented testID="me-theme-mode" value={mode} onChange={setMode} options={modes} />
+      <Text variant="caption" tone="secondary">
+        {t('profile.themeColor')}
+      </Text>
+      <View style={styles.swatches}>
+        {ACCENT_NAMES.map((name) => {
+          const label = t(`profile.theme${name.charAt(0).toUpperCase()}${name.slice(1)}` as TranslationKey);
+          const selected = accent === name;
+          return (
+            <Pressable
+              key={name}
+              testID={`me-accent-${name}`}
+              accessibilityRole="radio"
+              accessibilityLabel={label}
+              accessibilityState={{ selected }}
+              onPress={() => setAccent(name)}
+              style={[
+                styles.swatch,
+                // The swatch is the accent's own colour, the one value here that can't be a theme token.
+                { backgroundColor: ACCENTS[name].primary, borderColor: selected ? colors.text : 'transparent' },
+              ]}>
+              {selected && <Icon sf="checkmark" md="check" size={16} color={colors.onPrimary} />}
+            </Pressable>
+          );
+        })}
+      </View>
+    </Card>
+  );
+}
+
+function ActiveGroups() {
+  const { t } = useLanguage();
+  const groups = useGroups(false);
+  const real = (groups.data ?? []).filter((group) => !group.isSolo);
+
+  return (
+    <Card testID="me-groups">
+      <View style={styles.infoRow}>
+        <Text variant="label" tone="secondary" style={styles.flex}>
+          {t('profile.activeGroups')}
+        </Text>
+        <Text variant="bodyStrong" tone="primary">
+          {String(real.length)}
+        </Text>
+      </View>
+      {groups.isError ? (
+        <ErrorState error={groups.error} onRetry={() => groups.refetch()} />
+      ) : !groups.data ? (
+        <Text variant="caption" tone="secondary">
+          {t('profile.loadingGroups')}
+        </Text>
+      ) : real.length === 0 ? (
+        <Text variant="caption" tone="secondary">
+          {t('profile.noGroups')}
+        </Text>
+      ) : (
+        real.map((group) => (
+          <ListItem
+            key={group.id}
+            testID={`me-group-${group.id}`}
+            title={group.name}
+            onPress={() => router.push({ pathname: '/group/[groupId]', params: { groupId: group.id } })}
+            trailing={
+              <Text variant="label" tone="primary">
+                {t('common.open')}
+              </Text>
+            }
+          />
+        ))
+      )}
     </Card>
   );
 }
@@ -130,6 +411,20 @@ function DevDiagnostics() {
 }
 
 const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  shrink: { flexShrink: 1 },
   loading: { paddingVertical: Spacing.five },
-  row: { gap: Spacing.half },
+  profileHead: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.three },
+  infoRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
+  upiRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+    paddingTop: Spacing.two,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  editor: { gap: Spacing.two },
+  editorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
+  swatches: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.three },
+  swatch: { width: 40, height: 40, borderRadius: Radius.pill, borderWidth: 3, alignItems: 'center', justifyContent: 'center' },
 });

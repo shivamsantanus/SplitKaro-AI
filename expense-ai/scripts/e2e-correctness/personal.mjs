@@ -438,8 +438,59 @@ async function legacyValueChecks() {
     res.status === 200 && stored() === "48|fresh text|2024-03-10 00:00:00", `${res.status} ${stored()}`);
 }
 
+// Q15 (Phase 8): the app sends its local month to the overview; only the server's current month is cached.
+async function overviewMonthChecks(r) {
+  const u = await makeUser("p-overview");
+  const key = `analytics:overview:${u.id}`;
+  const overview = (qs = "") => call(`/api/analytics/overview${qs}`, { bearer: u.token });
+  const now = new Date();
+  const past = new Date(now.getFullYear(), now.getMonth() - 2, 15);
+  const pastQs = `?month=${past.getMonth() + 1}&year=${past.getFullYear()}`;
+  const pastDate = `${past.getFullYear()}-${String(past.getMonth() + 1).padStart(2, "0")}-15`;
+
+  const unauth = await call(`/api/analytics/overview?month=13`);
+  check("overview: no session with a bad month -> 401 first", unauth.status === 401, `got ${unauth.status}`);
+
+  for (const qs of ["?month=13&year=2026", "?month=0&year=2026", "?month=abc&year=2026", "?month=5&year=1999", `?month=5&year=${now.getFullYear() + 2}`]) {
+    const res = await overview(qs);
+    check(`overview ${qs} -> 400 Invalid month or year`, res.status === 400 && res.json?.message === "Invalid month or year", `${res.status} ${res.json?.message}`);
+  }
+
+  const created = await call(TX, { method: "POST", bearer: u.token, body: { amount: 123.45, description: `overview past ${RUN}`, transactionDate: pastDate } });
+  check("overview setup: past-month personal POST -> 201", created.status === 201, `got ${created.status}`);
+
+  let res = await overview();
+  check("overview without params -> 200, current month (past row not counted)", res.status === 200 && res.json?.personal?.thisMonthAmount === 0, `${res.status} ${res.json?.personal?.thisMonthAmount}`);
+  check("overview without params is cached under analytics:overview:<uid>", (await r.exists(key)) === 1);
+
+  check("overview cache entry names its month", JSON.parse((await r.get(key)) ?? "{}").period === `${now.getFullYear()}-${now.getMonth() + 1}`);
+
+  // Written just before the server's month turned over: the same key, last month's numbers.
+  await r.set(key, JSON.stringify({ period: `${past.getFullYear()}-${past.getMonth() + 1}`, overview: { seeded: "stale" } }), { EX: 600 });
+  res = await overview();
+  check("overview ignores a cached entry for another month (month turnover) and recomputes",
+    res.status === 200 && res.json?.seeded === undefined && res.json?.personal?.thisMonthAmount === 0, JSON.stringify(res.json).slice(0, 80));
+
+  await r.set(key, JSON.stringify({ period: `${now.getFullYear()}-${now.getMonth() + 1}`, overview: { seeded: true } }), { EX: 600 });
+  res = await overview(pastQs);
+  check("overview for a past month -> computed, not the cached current month",
+    res.status === 200 && res.json?.seeded !== true && res.json?.personal?.thisMonthAmount === 123.45,
+    `${res.status} ${JSON.stringify(res.json?.personal?.thisMonthAmount ?? res.json)}`);
+  check("overview for a past month leaves the current-month cache entry alone", JSON.parse((await r.get(key)) ?? "{}").overview?.seeded === true);
+
+  res = await overview(`?month=${now.getMonth() + 1}&year=${now.getFullYear()}`);
+  check("overview with the server's current month explicitly -> the same cache entry", res.status === 200 && res.json?.seeded === true, JSON.stringify(res.json).slice(0, 80));
+  res = await overview(`?month=${now.getMonth() + 1}`);
+  check("overview with month only -> year defaults, same cache entry", res.status === 200 && res.json?.seeded === true, JSON.stringify(res.json).slice(0, 80));
+
+  await r.del(key);
+  res = await overview(pastQs);
+  check("overview for a past month writes no cache entry", res.status === 200 && (await r.exists(key)) === 0);
+}
+
 export default async function run() {
   const r = await redis();
+  await overviewMonthChecks(r);
   await deleteCacheChecks();
   await batchChecks();
   await invalidationChecks(r);

@@ -16,6 +16,10 @@ export default function AppLayout() {
       <Stack.Screen name="expense" options={{ title: '', presentation: 'modal' }} />
       <Stack.Screen name="settle" options={{ title: t('groupDetail.settleModal.title'), presentation: 'modal' }} />
       <Stack.Screen name="group-members" options={{ title: '' }} />
+      <Stack.Screen name="group-settings" options={{ title: '' }} />
+      <Stack.Screen name="transactions" options={{ title: '' }} />
+      <Stack.Screen name="transaction" options={{ title: '', presentation: 'modal' }} />
+      <Stack.Screen name="personal-parse" options={{ title: '', presentation: 'modal' }} />
       {/* Dev builds only: every UI primitive in both themes and all languages. */}
       <Stack.Protected guard={__DEV__}>
         <Stack.Screen name="kitchen-sink" options={{ title: t('mobile.dev.kitchenSink') }} />

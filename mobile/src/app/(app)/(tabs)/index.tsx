@@ -84,6 +84,10 @@ function Overview({ overview }: { overview: AnalyticsOverview }) {
           <Text variant="caption" tone="secondary">
             {`${Math.round(personal.savingsRate * 100)}% · ${t('personal.stats.savingsRate')}`}
           </Text>
+          {/* Q14: the overview leaves group shares out (unlike the Personal tab's default), so say so. */}
+          <Text variant="caption" tone="muted" testID="home-net-scope">
+            {t('mobile.personal.personalOnly')}
+          </Text>
         </Card>
 
         <Card

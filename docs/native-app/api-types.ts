@@ -1225,6 +1225,8 @@ export type Activity =
   | (ActivityBase & { type: "EXPENSE_EDITED"; metadata: ExpenseEditedMetadata | null })
   | (ActivityBase & { type: "EXPENSE_DELETED"; metadata: ExpenseDeletedMetadata | null })
   | (ActivityBase & { type: "SETTLEMENT_ADDED"; metadata: SettlementAddedMetadata | null })
+  // Phase 7 (undo); same metadata as SETTLEMENT_ADDED.
+  | (ActivityBase & { type: "SETTLEMENT_DELETED"; metadata: SettlementAddedMetadata | null })
   | (ActivityBase & { type: "MEMBER_ADDED"; metadata: MemberAddedMetadata | null })
   | (ActivityBase & { type: "MEMBER_REMOVED"; metadata: MemberRemovedMetadata | null })
   | (ActivityBase & { type: "MEMBER_ROLE_UPDATED"; metadata: MemberRoleUpdatedMetadata | null })
@@ -1374,7 +1376,9 @@ export interface ApiEndpoints {
   // 422 ApiErrorBody when nothing is detected.
   "POST /api/personal/parse": { body: PersonalParseRequest; response: PersonalParseResponse };
 
-  "GET /api/analytics/overview": { response: AnalyticsOverview };
+  // Q15 (Phase 8): optional month (1-12) and year, each defaulting to the server's; same 400 rules as the summary.
+  // Only the server's current month is cached.
+  "GET /api/analytics/overview": { query: { month?: number; year?: number }; response: AnalyticsOverview };
   "GET /api/analytics/groups": { response: GroupAnalytics };
   "GET /api/activities": { response: ActivitiesResponse };
 

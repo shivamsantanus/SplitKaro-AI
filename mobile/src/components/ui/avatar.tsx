@@ -21,7 +21,12 @@ function firstLetter(word: string) {
 // Initials of the first two words. A single Latin word gives its first two letters, as the
 // web's group list does ("Ravi" -> "RA"); a single word in another script gives one letter.
 export function initials(name: string | null | undefined) {
-  const words = (name ?? '').trim().split(/\s+/).filter(Boolean);
+  // Punctuation is not a letter: "Vikram (guest)" is "VG", not "V(".
+  const words = (name ?? '')
+    .trim()
+    .split(/\s+/)
+    .map((word) => word.replace(/^[^\p{L}\p{N}]+/u, ''))
+    .filter(Boolean);
   if (words.length === 0) return '?';
   if (words.length > 1) return (firstLetter(words[0]) + firstLetter(words[1])).toUpperCase();
   return /^[A-Za-z]{2}/.test(words[0]) ? words[0].slice(0, 2).toUpperCase() : firstLetter(words[0]);

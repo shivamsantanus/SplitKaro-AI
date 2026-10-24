@@ -314,7 +314,7 @@ languages, except `mobile.dev.*` (developer text, English only); the check enfor
 `src/app/(app)/_layout.tsx` is a stack: the tabs, then `group/[groupId]` pushed on top (so the
 tab bar hides on a group), then the dev-only kitchen sink. `src/app/(app)/(tabs)/_layout.tsx`
 uses Expo Router's **native tabs** (`expo-router/native-tabs`, SDK 58): Home (`index`),
-Groups, Personal (a placeholder until Phase 8) and Me (profile, sign out, dev diagnostics).
+Groups, Personal and Me (profile, preferences, sign out, dev diagnostics).
 Tabs have no stack header; each screen draws its own title under the status bar.
 
 A group opens with `router.push({ pathname: '/group/[groupId]', params: { groupId } })`, or
@@ -356,7 +356,6 @@ scrolled through. A 403/404 shows "Group not available" (deleted, left or not yo
 - Amounts use lakh grouping everywhere (`₹4,32,135`); the web's groups page uses the browser's grouping.
 - Groups are sorted by name, with Individual Payments last; the server's order is undefined.
 - The simplify switch is live (admins only), because the plan puts it with the balances.
-- The Groups tab's Activity and People segments arrive with Phase 8 (activity feed, friends).
 
 ## 10. Money screens (Phase 7)
 
@@ -402,3 +401,47 @@ mid-edit. Delete (expense) and undo (payment) are confirmed with a native `Alert
 | Mutations (create group, save/delete expense, record/undo payment, add member/guest, leave, solo guest, parse) | `src/hooks/mutations/use-ledger-mutations.ts` |
 | One idempotency key per submission | `src/hooks/use-submit-key.ts` |
 | Group and individual expense forms, category picker, date field, error routing | `src/components/expense/` |
+
+## 11. Personal finance, activity, people, profile (Phase 8)
+
+### Routes
+
+| Route | What | Opened from |
+|---|---|---|
+| Personal tab | Month stepper, include-group switch, income/expense/net cards, AI insights, 6-month trend, category bars, the 8 most recent entries | tab bar |
+| `/transactions?month&year` | One month's entries, All/Income/Expense filter, unpaged (the API has no paging) | Personal, "View All" |
+| `/transaction[?id=]` | Add, or edit one of your own entries (modal) | Personal "Add Transaction", a row's pencil |
+| `/personal-parse` | Paste a message → `/api/personal/parse` → edit the rows → one `/batch` save (modal) | Personal "Paste a Message" |
+| `/group-settings?groupId=` | Rename, archive/unarchive, delete (admins; others see it read-only) | the gear in the group header |
+
+The Groups tab has three segments: Groups, **Activity** (`/api/activities`) and **People** (every group's `debts`
+summed per person, as on the web, with a chip per place the balance lives, then your friends with a name filter and
+"Add payment"). `/expense` takes `friendId`/`friendName` to preselect who an individual payment is with. The members
+screen gives admins "Make admin" (not for guests) and "Remove".
+
+### Rules
+
+- **Totals (Q14):** Home's overview leaves group shares out, as the web does, and says so; the Personal tab follows its
+  include-group switch and says which. The switch lives on the device (`src/preferences/include-group.ts`, Q21).
+- **Months (Q15):** every personal query and the overview send the device's month and year.
+- **Activity text (Q17):** `src/lib/activity-text.ts` builds the sentence from `type` + `metadata` in the current
+  language. A payer, receiver or member it can't name from `/api/friends` (guests, people outside your friends) falls
+  back to the server's English text, as do legacy rows without metadata.
+- **Your own rows only:** rows derived from a group expense (`source: "group"`) are read-only and link to the group.
+  The edit form reads the row once from whichever personal list holds it.
+- **Paste flow:** text is capped at 3000 characters; rows with an unknown category or no amount are tinted; a
+  `dateReplaced` row says so; one `Idempotency-Key` covers the whole reviewed list, and `/batch` is all or nothing.
+- **UPI ID (PII):** shown in full only inside its edit field, masked elsewhere (`maskUpi`, `aa•••@okhdfc`), never logged.
+- **Sign out of all devices** calls `DELETE /api/mobile/auth/sessions`, then signs this device out as usual. The web's
+  cookie sessions are not affected.
+- Bot linking (Q25) stays on the website in the phone's browser.
+
+### Pieces
+
+| Piece | File |
+|---|---|
+| Personal mutations (save, delete, batch, parse) | `src/hooks/mutations/use-personal-mutations.ts` |
+| Group admin mutations (rename/archive, delete, role, remove) | `src/hooks/mutations/use-group-admin-mutations.ts` |
+| Profile and sign-out-everywhere | `src/hooks/mutations/use-account-mutations.ts` |
+| Month stepper, include-group switch, transaction row | `src/components/personal/` |
+| Activity and People segments | `src/components/groups/activity-list.tsx`, `people-list.tsx` |

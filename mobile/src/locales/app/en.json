@@ -75,11 +75,9 @@
       "deleteMessage": "“{description}” will be removed for everyone, and balances will be recalculated."
     },
     "groups": {
-      "individualPayments": "Individual Payments"
-    },
-    "comingSoon": {
-      "title": "Coming soon",
-      "personal": "Personal income and expenses arrive in the next update. You can use them on the website meanwhile."
+      "individualPayments": "Individual Payments",
+      "activity": "Activity",
+      "people": "People"
     },
     "groupDetail": {
       "archived": "This group is archived.",
@@ -123,7 +121,9 @@
       "added": "Added to the group.",
       "addGuest": "Add guest",
       "guestHint": "A guest has no account. Admins record their payments.",
-      "leaveMessage": "You can leave once all your balances in this group are settled."
+      "leaveMessage": "You can leave once all your balances in this group are settled.",
+      "makeAdminMessage": "{name} will be able to change the group's settings and members.",
+      "removeMessage": "{name} can be removed only once all of their balances in this group are settled."
     },
     "newGroup": {
       "description": "Create a group, then add people by email or as guests."
@@ -133,6 +133,60 @@
       "upiLabel": "{name}’s UPI ID",
       "upiHint": "Pay in your UPI app, then come back and record it here.",
       "rule": "Only the payer or the receiver can record a payment. Admins record a guest’s side."
+    },
+    "activity": {
+      "expenseAdded": "{actor} added “{description}”",
+      "expenseEdited": "{actor} updated “{description}”",
+      "expenseDeleted": "{actor} deleted “{description}”",
+      "paymentRecorded": "{actor} recorded a payment of {amount} from {payer} to {receiver}",
+      "paymentUndone": "{actor} undid a payment of {amount} from {payer} to {receiver}",
+      "membersAdded": "{actor} added {names}",
+      "guestAdded": "{actor} added guest {name}",
+      "guestsAdded": "{actor} added {count} guests: {names}",
+      "peopleAdded": "{actor} added {count} people",
+      "memberRemoved": "{actor} removed {member} from the group",
+      "madeAdmin": "{actor} made {member} an admin",
+      "madeMember": "{actor} made {member} a member",
+      "memberLeft": "{actor} left the group",
+      "groupRenamed": "{actor} renamed the group to “{name}”",
+      "groupArchived": "{actor} archived the group",
+      "groupUnarchived": "{actor} unarchived the group",
+      "simplifyOn": "{actor} turned on simplified payments",
+      "simplifyOff": "{actor} turned off simplified payments"
+    },
+    "people": {
+      "total": "total",
+      "individualSettle": "individual · settle",
+      "goToGroup": "{group} · open",
+      "friends": "Friends ({count})",
+      "searchPlaceholder": "Search friends by name",
+      "noMatch": "No friends match that name.",
+      "addPayment": "Add payment"
+    },
+    "personal": {
+      "previousMonth": "Previous month",
+      "nextMonth": "Next month",
+      "includesGroupShares": "Expense includes your share of group expenses.",
+      "personalOnly": "Personal entries only, without group expenses."
+    },
+    "parse": {
+      "dateReplaced": "The date in the message wasn't valid, so today is used. Change it if needed.",
+      "tooMany": "Only the first {max} entries can be added at once; {count} more were left out. Add them in another message."
+    },
+    "profile": {
+      "signOutAll": "Sign out of all devices",
+      "signOutAllTitle": "Sign out everywhere?",
+      "signOutAllMessage": "Every phone signed in to your account, this one included, will be signed out. The website isn't affected.",
+      "noName": "No name set",
+      "addUpi": "Add UPI ID"
+    },
+    "settings": {
+      "saved": "Saved.",
+      "archiveHint": "Archiving hides the group from your list. You can still open it and settle up.",
+      "unarchiveHint": "This group is archived. Unarchive it to show it in your list again.",
+      "unarchive": "Unarchive Group",
+      "deleteHint": "Deleting removes the group and all its expenses for everyone. Every balance must be settled first.",
+      "deleteMessage": "“{name}” and all its expenses will be deleted for everyone. This can't be undone."
     }
   }
 }

@@ -115,14 +115,24 @@ export default function GroupDetailScreen() {
     headerRight: solo
       ? undefined
       : () => (
-          <Pressable
-            testID="group-members-open"
-            accessibilityRole="button"
-            accessibilityLabel={t('mobile.members.title')}
-            hitSlop={8}
-            onPress={() => router.push({ pathname: '/group-members', params: { groupId } })}>
-            <Icon sf="person.2" md="group" size={22} color={colors.onPrimary} />
-          </Pressable>
+          <View style={styles.headerActions}>
+            <Pressable
+              testID="group-members-open"
+              accessibilityRole="button"
+              accessibilityLabel={t('mobile.members.title')}
+              hitSlop={8}
+              onPress={() => router.push({ pathname: '/group-members', params: { groupId } })}>
+              <Icon sf="person.2" md="group" size={22} color={colors.onPrimary} />
+            </Pressable>
+            <Pressable
+              testID="group-settings-open"
+              accessibilityRole="button"
+              accessibilityLabel={t('groupDetail.settingsModal.title')}
+              hitSlop={8}
+              onPress={() => router.push({ pathname: '/group-settings', params: { groupId } })}>
+              <Icon sf="gearshape" md="settings" size={22} color={colors.onPrimary} />
+            </Pressable>
+          </View>
         ),
   };
 
@@ -252,6 +262,7 @@ function Separator() {
 }
 
 const styles = StyleSheet.create({
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: Spacing.four },
   flex: { flex: 1 },
   content: { padding: Spacing.three, paddingBottom: Spacing.six, flexGrow: 1 },
   banner: { marginBottom: Spacing.three },

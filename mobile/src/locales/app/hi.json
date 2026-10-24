@@ -55,11 +55,9 @@
       "deleteMessage": "“{description}” सबके लिए हट जाएगा, और बकाया दोबारा गिना जाएगा।"
     },
     "groups": {
-      "individualPayments": "व्यक्तिगत भुगतान"
-    },
-    "comingSoon": {
-      "title": "जल्द आ रहा है",
-      "personal": "निजी आय और खर्च अगले अपडेट में आएंगे। तब तक आप इन्हें वेबसाइट पर इस्तेमाल कर सकते हैं।"
+      "individualPayments": "व्यक्तिगत भुगतान",
+      "activity": "गतिविधि",
+      "people": "लोग"
     },
     "groupDetail": {
       "archived": "यह ग्रुप आर्काइव किया गया है।",
@@ -103,7 +101,9 @@
       "added": "ग्रुप में जोड़ दिया गया।",
       "addGuest": "मेहमान जोड़ें",
       "guestHint": "मेहमान का कोई अकाउंट नहीं होता। उनके भुगतान एडमिन दर्ज करते हैं।",
-      "leaveMessage": "इस ग्रुप में आपके सभी बकाया चुकता होने के बाद ही आप इसे छोड़ सकते हैं।"
+      "leaveMessage": "इस ग्रुप में आपके सभी बकाया चुकता होने के बाद ही आप इसे छोड़ सकते हैं।",
+      "makeAdminMessage": "{name} ग्रुप की सेटिंग्स और सदस्य बदल सकेंगे।",
+      "removeMessage": "{name} को तभी हटाया जा सकता है जब इस ग्रुप में उनके सारे बकाया चुकता हों।"
     },
     "newGroup": {
       "description": "ग्रुप बनाइए, फिर लोगों को ईमेल से या मेहमान के रूप में जोड़िए।"
@@ -113,6 +113,60 @@
       "upiLabel": "{name} की UPI ID",
       "upiHint": "अपने UPI ऐप से भुगतान करें, फिर लौटकर यहाँ दर्ज करें।",
       "rule": "भुगतान केवल देने वाला या पाने वाला दर्ज कर सकता है। मेहमान की ओर से एडमिन दर्ज करते हैं।"
+    },
+    "activity": {
+      "expenseAdded": "{actor} ने “{description}” जोड़ा",
+      "expenseEdited": "{actor} ने “{description}” बदला",
+      "expenseDeleted": "{actor} ने “{description}” हटाया",
+      "paymentRecorded": "{actor} ने {payer} से {receiver} को {amount} का भुगतान दर्ज किया",
+      "paymentUndone": "{actor} ने {payer} से {receiver} को {amount} का भुगतान वापस लिया",
+      "membersAdded": "{actor} ने {names} को जोड़ा",
+      "guestAdded": "{actor} ने मेहमान {name} को जोड़ा",
+      "guestsAdded": "{actor} ने {count} मेहमान जोड़े: {names}",
+      "peopleAdded": "{actor} ने {count} लोगों को जोड़ा",
+      "memberRemoved": "{actor} ने {member} को ग्रुप से हटाया",
+      "madeAdmin": "{actor} ने {member} को एडमिन बनाया",
+      "madeMember": "{actor} ने {member} को सदस्य बनाया",
+      "memberLeft": "{actor} ने ग्रुप छोड़ दिया",
+      "groupRenamed": "{actor} ने ग्रुप का नाम “{name}” रखा",
+      "groupArchived": "{actor} ने ग्रुप आर्काइव किया",
+      "groupUnarchived": "{actor} ने ग्रुप को आर्काइव से निकाला",
+      "simplifyOn": "{actor} ने आसान भुगतान चालू किया",
+      "simplifyOff": "{actor} ने आसान भुगतान बंद किया"
+    },
+    "people": {
+      "total": "कुल",
+      "individualSettle": "व्यक्तिगत · चुकाएँ",
+      "goToGroup": "{group} · खोलें",
+      "friends": "दोस्त ({count})",
+      "searchPlaceholder": "नाम से दोस्त खोजें",
+      "noMatch": "इस नाम का कोई दोस्त नहीं मिला।",
+      "addPayment": "भुगतान जोड़ें"
+    },
+    "personal": {
+      "previousMonth": "पिछला महीना",
+      "nextMonth": "अगला महीना",
+      "includesGroupShares": "खर्च में ग्रुप खर्चों में आपका हिस्सा शामिल है।",
+      "personalOnly": "सिर्फ़ निजी एंट्री, ग्रुप खर्चों के बिना।"
+    },
+    "parse": {
+      "dateReplaced": "संदेश की तारीख़ सही नहीं थी, इसलिए आज की तारीख़ ली गई है। ज़रूरत हो तो बदलें।",
+      "tooMany": "एक बार में सिर्फ़ पहली {max} एंट्री जोड़ी जा सकती हैं; {count} और छोड़ दी गईं। उन्हें दूसरे संदेश में जोड़ें।"
+    },
+    "profile": {
+      "signOutAll": "सभी डिवाइस से साइन आउट करें",
+      "signOutAllTitle": "हर जगह से साइन आउट करें?",
+      "signOutAllMessage": "आपके अकाउंट से साइन इन हर फ़ोन, यह भी, साइन आउट हो जाएगा। वेबसाइट पर असर नहीं होगा।",
+      "noName": "नाम सेट नहीं है",
+      "addUpi": "UPI ID जोड़ें"
+    },
+    "settings": {
+      "saved": "सेव हो गया।",
+      "archiveHint": "आर्काइव करने से ग्रुप आपकी सूची से छिप जाता है। आप इसे अब भी खोलकर हिसाब चुका सकते हैं।",
+      "unarchiveHint": "यह ग्रुप आर्काइव है। इसे फिर से सूची में दिखाने के लिए आर्काइव से निकालें।",
+      "unarchive": "ग्रुप को आर्काइव से निकालें",
+      "deleteHint": "डिलीट करने से ग्रुप और उसके सारे खर्च सबके लिए हट जाते हैं। पहले सारे बकाया चुकता होने चाहिए।",
+      "deleteMessage": "“{name}” और उसके सारे खर्च सबके लिए डिलीट हो जाएँगे। इसे वापस नहीं किया जा सकता।"
     }
   }
 }

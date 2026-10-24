@@ -19,6 +19,8 @@ export const queryKeys = {
   overview: ['analytics', 'overview'] as const,
   groupAnalytics: ['analytics', 'groups'] as const,
   personal: ['personal'] as const,
+  personalSummaries: ['personal', 'summary'] as const,
+  personalTransactionLists: ['personal', 'transactions'] as const,
   personalSummary: (year: number, month: number, includeGroup: boolean) =>
     ['personal', 'summary', year, month, includeGroup] as const,
   personalTransactions: (year: number, month: number, type: TransactionType | undefined, includeGroup: boolean) =>

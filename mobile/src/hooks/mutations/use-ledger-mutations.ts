@@ -36,7 +36,7 @@ async function deleteAllowingGone(url: string, goneMessage: string) {
 
 // Refetches are started, not awaited: a save ends (and its form closes) when the server confirms it, not when every
 // affected list has reloaded, which can take several requests.
-function useKeyedCreate<Input, Output>(send: (input: Input, idempotencyKey: string) => Promise<Output>, after: (input: Input) => Promise<unknown>) {
+export function useKeyedCreate<Input, Output>(send: (input: Input, idempotencyKey: string) => Promise<Output>, after: (input: Input) => Promise<unknown>) {
   const key = useSubmitKey();
   // isPending is a render snapshot, so two taps in one frame (or Enter plus the button) would both get through.
   const inFlight = useRef(false);
@@ -45,6 +45,10 @@ function useKeyedCreate<Input, Output>(send: (input: Input, idempotencyKey: stri
     onSuccess: (_data, input) => {
       key.reset();
       void after(input);
+    },
+    // KEY_REUSED means an earlier attempt with this key was saved (its response was lost): show it (API_CONTRACT §1.10).
+    onError: (error, input) => {
+      if (error instanceof ApiError && error.code === 'IDEMPOTENCY_KEY_REUSED') void after(input);
     },
     onSettled: () => {
       inFlight.current = false;

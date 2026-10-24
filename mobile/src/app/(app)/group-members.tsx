@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input';
 import { Screen } from '@/components/ui/screen';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Text } from '@/components/ui/text';
+import { useRemoveMember, useSetMemberRole } from '@/hooks/mutations/use-group-admin-mutations';
 import { useAddGuest, useAddMember, useLeaveGroup, useRecordSettlement } from '@/hooks/mutations/use-ledger-mutations';
 import { useGroupSummary } from '@/hooks/queries/use-group-detail';
 import { useMe } from '@/hooks/queries/use-me';
@@ -88,6 +89,7 @@ export default function GroupMembersScreen() {
                 groupId={groupId}
                 member={member}
                 viewerId={viewerId}
+                viewerIsAdmin={isAdmin}
                 canManageGuest={isAdmin && member.user.isPlaceholder}
                 open={openGuest === member.userId}
                 onToggle={() => setOpenGuest((current) => (current === member.userId ? null : member.userId))}
@@ -120,6 +122,7 @@ function MemberRow({
   groupId,
   member,
   viewerId,
+  viewerIsAdmin,
   canManageGuest,
   open,
   onToggle,
@@ -127,6 +130,7 @@ function MemberRow({
   groupId: string;
   member: GroupMember;
   viewerId: string;
+  viewerIsAdmin: boolean;
   canManageGuest: boolean;
   open: boolean;
   onToggle: () => void;
@@ -155,7 +159,65 @@ function MemberRow({
           />
         )}
       </View>
+      {viewerIsAdmin && member.userId !== viewerId && <AdminActions groupId={groupId} member={member} name={name} />}
       {open && <GuestBalances groupId={groupId} guest={member} />}
+    </View>
+  );
+}
+
+// The web's settings sheet: admins promote a member who isn't a guest, and remove anyone but themselves once
+// that person's balances are settled (the server checks; 400 MEMBER_UNSETTLED otherwise).
+function AdminActions({ groupId, member, name }: { groupId: string; member: GroupMember; name: string }) {
+  const { t } = useLanguage();
+  const setRole = useSetMemberRole(groupId);
+  const remove = useRemoveMember(groupId);
+  const canPromote = member.role !== 'ADMIN' && !member.user.isPlaceholder;
+
+  const confirmPromote = () =>
+    Alert.alert(t('groupDetail.settingsModal.makeAdmin'), t('mobile.members.makeAdminMessage', { name }), [
+      { text: t('common.cancel'), style: 'cancel' },
+      {
+        text: t('groupDetail.settingsModal.makeAdmin'),
+        onPress: () =>
+          setRole.mutate(
+            { memberId: member.userId, role: 'ADMIN' },
+            { onError: (error) => Alert.alert(t('groupDetail.errors.updateRoleTitle'), errorMessage(error, t)) },
+          ),
+      },
+    ]);
+  const confirmRemove = () =>
+    Alert.alert(t('groupDetail.settingsModal.removeMember'), t('mobile.members.removeMessage', { name }), [
+      { text: t('common.cancel'), style: 'cancel' },
+      {
+        text: t('groupDetail.settingsModal.removeMemberButton'),
+        style: 'destructive',
+        onPress: () =>
+          remove.mutate(member.userId, {
+            onError: (error) => Alert.alert(t('groupDetail.errors.removeMemberTitle'), errorMessage(error, t)),
+          }),
+      },
+    ]);
+
+  return (
+    <View style={styles.adminActions}>
+      {canPromote && (
+        <Button
+          testID={`member-make-admin-${member.userId}`}
+          title={t('groupDetail.settingsModal.makeAdmin')}
+          size="sm"
+          variant="ghost"
+          loading={setRole.isPending}
+          onPress={confirmPromote}
+        />
+      )}
+      <Button
+        testID={`member-remove-${member.userId}`}
+        title={t('common.remove')}
+        size="sm"
+        variant="dangerGhost"
+        loading={remove.isPending}
+        onPress={confirmRemove}
+      />
     </View>
   );
 }
@@ -304,4 +366,5 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
   balances: { gap: Spacing.two, paddingLeft: Spacing.six },
   balance: { gap: Spacing.one },
+  adminActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
 });

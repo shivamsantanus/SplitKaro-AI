@@ -10,7 +10,13 @@ export function useOverview() {
   const signedIn = useSignedIn();
   return useQuery({
     queryKey: queryKeys.overview,
-    queryFn: ({ signal }) => apiRequest<AnalyticsOverview>('/api/analytics/overview', { signal }),
+    // Q15: the device's month, read at fetch time, so "this month" turns over at local midnight, not the server's.
+    queryFn: ({ signal }) => {
+      const now = new Date();
+      return apiRequest<AnalyticsOverview>(`/api/analytics/overview?month=${now.getMonth() + 1}&year=${now.getFullYear()}`, {
+        signal,
+      });
+    },
     enabled: signedIn,
     staleTime: 60_000,
   });

@@ -17,11 +17,16 @@ import { useMe } from '@/hooks/queries/use-me';
 import { useLanguage } from '@/i18n/language-context';
 import { queryKeys } from '@/query/query-keys';
 
-// /expense?groupId=<id|solo-transactions>[&expenseId=<id>]: add, or edit a row already loaded in the group's feed.
+// /expense?groupId=<id|solo-transactions>[&expenseId=<id>][&friendId&friendName]: add, or edit a row already loaded in
+// the group's feed; friendId preselects who an individual payment is with.
 export default function ExpenseScreen() {
-  const params = useLocalSearchParams<{ groupId: string; expenseId?: string }>();
+  const params = useLocalSearchParams<{ groupId: string; expenseId?: string; friendId?: string; friendName?: string }>();
   const groupId = typeof params.groupId === 'string' ? params.groupId : '';
   const expenseId = typeof params.expenseId === 'string' ? params.expenseId : undefined;
+  const initialPerson =
+    typeof params.friendId === 'string' && params.friendId
+      ? { id: params.friendId, name: typeof params.friendName === 'string' ? params.friendName || null : null, guest: false }
+      : undefined;
   const { t } = useLanguage();
   const headerHeight = useHeaderHeight();
   const queryClient = useQueryClient();
@@ -55,7 +60,11 @@ export default function ExpenseScreen() {
         ) : !me.data ? (
           me.isError ? <ErrorState error={me.error} onRetry={() => me.refetch()} /> : <Skeleton height={240} />
         ) : solo ? (
-          <SoloExpenseForm viewerId={me.data.id} existing={existing as Extract<SoloFeedItem, { kind: 'expense' }> | undefined} />
+          <SoloExpenseForm
+            viewerId={me.data.id}
+            existing={existing as Extract<SoloFeedItem, { kind: 'expense' }> | undefined}
+            initialPerson={initialPerson}
+          />
         ) : (
           <GroupForm groupId={groupId} viewerId={me.data.id} existing={existing as Extract<GroupFeedItem, { kind: 'expense' }> | undefined} />
         )}

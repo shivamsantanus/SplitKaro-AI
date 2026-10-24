@@ -28,7 +28,8 @@ type Person = { id: string; name: string | null; guest: boolean };
 type Payer = 'me' | 'them';
 type Split = 'full' | 'equal';
 
-type Props = { viewerId: string; existing?: ExpenseItem };
+// initialPerson: a friend picked elsewhere (the Groups tab's friends list) before the form opened.
+type Props = { viewerId: string; existing?: ExpenseItem; initialPerson?: Person };
 
 function storedDay(iso: string) {
   const date = new Date(iso);
@@ -57,7 +58,7 @@ function readExisting(existing: ExpenseItem, viewerId: string) {
   return { counterpart, payer, split: (full ? 'full' : 'equal') as Split };
 }
 
-export function SoloExpenseForm({ viewerId, existing }: Props) {
+export function SoloExpenseForm({ viewerId, existing, initialPerson }: Props) {
   const { t } = useLanguage();
   const { create, update } = useSaveExpense(SOLO_GROUP_ID);
   const friends = useFriends();
@@ -65,7 +66,7 @@ export function SoloExpenseForm({ viewerId, existing }: Props) {
   const createGuest = useCreateSoloGuest();
   const shape = existing ? readExisting(existing, viewerId) : null;
 
-  const [counterpart, setCounterpart] = useState<Person | null>(shape?.counterpart ?? null);
+  const [counterpart, setCounterpart] = useState<Person | null>(shape?.counterpart ?? initialPerson ?? null);
   const [payer, setPayer] = useState<Payer>(shape?.payer ?? 'me');
   const [split, setSplit] = useState<Split>(shape?.split ?? 'full');
   const [amountText, setAmountText] = useState(existing ? amountInputText(existing.amount) : '');

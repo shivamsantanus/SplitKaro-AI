@@ -1,10 +1,13 @@
 import { router } from 'expo-router';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { FlatList, RefreshControl, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { GroupSummary } from '@/api/types';
 import { CategoryIcon } from '@/components/category-icon';
+import { ActivityList } from '@/components/groups/activity-list';
+import { PeopleList } from '@/components/groups/people-list';
 import { AmountText } from '@/components/ui/amount-text';
 import { Badge } from '@/components/ui/badge';
 import { Banner } from '@/components/ui/banner';
@@ -14,26 +17,40 @@ import { Chip } from '@/components/ui/chip';
 import { EmptyState } from '@/components/ui/empty-state';
 import { ErrorState } from '@/components/ui/error-state';
 import { Icon } from '@/components/ui/icon';
+import { Segmented } from '@/components/ui/segmented';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Text } from '@/components/ui/text';
 import { useGroupAnalytics } from '@/hooks/queries/use-analytics';
 import { useGroups } from '@/hooks/queries/use-groups';
+import { useMe } from '@/hooks/queries/use-me';
 import { useOnline } from '@/hooks/use-online';
 import { usePullRefresh } from '@/hooks/use-pull-refresh';
 import { useLanguage } from '@/i18n/language-context';
 import { categoryLabelKey } from '@/lib/categories';
 import { formatAmount, formatCurrency, isSettled, roundCurrencyAmount } from '@/lib/currency';
 import { groupDisplayName } from '@/lib/groups';
+import { queryKeys } from '@/query/query-keys';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
+
+type Segment = 'groups' | 'activity' | 'people';
 
 export default function GroupsScreen() {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const online = useOnline();
+  const me = useMe();
+  const [segment, setSegment] = useState<Segment>('groups');
   const [showArchived, setShowArchived] = useState(false);
   const groups = useGroups(showArchived);
-  const { refreshing, onRefresh } = usePullRefresh(() => groups.refetch());
+  const queryClient = useQueryClient();
+  const { refreshing, onRefresh } = usePullRefresh(() =>
+    Promise.all([
+      groups.refetch(),
+      segment === 'activity' && queryClient.refetchQueries({ queryKey: queryKeys.activities }),
+      segment !== 'groups' && queryClient.refetchQueries({ queryKey: queryKeys.friends }),
+    ])
+  );
 
   // The server's order is undefined (API_CONTRACT §7 #25): real groups by name, Individual Payments last.
   const sorted = useMemo(
@@ -45,46 +62,86 @@ export default function GroupsScreen() {
     [groups.data]
   );
 
+  const subtitle = {
+    groups: t('groups.description'),
+    activity: t('groups.recentActivity'),
+    people: t('groups.owedDescription'),
+  }[segment];
+
   const header = (
     <View style={styles.header}>
       <View style={styles.heading}>
         <Text variant="title">{t('groups.title')}</Text>
-        <Text tone="secondary">{t('groups.description')}</Text>
+        <Text tone="secondary">{subtitle}</Text>
       </View>
-      <View style={styles.actions}>
-        <View style={styles.flex}>
-          <Button
-            testID="groups-create"
-            title={t('groups.createGroup')}
-            size="sm"
-            icon={<Icon sf="plus" md="add" size={16} color={colors.onPrimary} />}
-            onPress={() => router.push('/new-group')}
-          />
-        </View>
-        <View style={styles.flex}>
-          <Button
-            testID="groups-new-solo"
-            title={t('soloExpenseModal.title')}
-            size="sm"
-            variant="secondary"
-            onPress={() => router.push({ pathname: '/expense', params: { groupId: 'solo-transactions' } })}
-          />
-        </View>
-      </View>
+      <Segmented
+        testID="groups-segment"
+        value={segment}
+        onChange={setSegment}
+        options={[
+          { value: 'groups', label: t('nav.groups') },
+          { value: 'activity', label: t('mobile.groups.activity') },
+          { value: 'people', label: t('mobile.groups.people') },
+        ]}
+      />
       {!online && <Banner text={t('mobile.offline.banner')} />}
       {groups.data && <BalanceCard groups={groups.data} />}
-      <View style={styles.listHead}>
+      {segment === 'groups' && (
+        <>
+          <View style={styles.actions}>
+            <View style={styles.flex}>
+              <Button
+                testID="groups-create"
+                title={t('groups.createGroup')}
+                size="sm"
+                icon={<Icon sf="plus" md="add" size={16} color={colors.onPrimary} />}
+                onPress={() => router.push('/new-group')}
+              />
+            </View>
+            <View style={styles.flex}>
+              <Button
+                testID="groups-new-solo"
+                title={t('soloExpenseModal.title')}
+                size="sm"
+                variant="secondary"
+                onPress={() => router.push({ pathname: '/expense', params: { groupId: 'solo-transactions' } })}
+              />
+            </View>
+          </View>
+          <View style={styles.listHead}>
+            <Text variant="label" tone="secondary">
+              {t('groups.yourGroups')}
+            </Text>
+            <Chip
+              testID="groups-archived-toggle"
+              label={showArchived ? t('groups.archived') : t('groups.showArchived')}
+              selected={showArchived}
+              onPress={() => setShowArchived((value) => !value)}
+            />
+          </View>
+        </>
+      )}
+      {segment === 'activity' && (
         <Text variant="label" tone="secondary">
-          {t('groups.yourGroups')}
+          {t('groups.activity.title')}
         </Text>
-        <Chip
-          testID="groups-archived-toggle"
-          label={showArchived ? t('groups.archived') : t('groups.showArchived')}
-          selected={showArchived}
-          onPress={() => setShowArchived((value) => !value)}
-        />
-      </View>
+      )}
+      {segment === 'people' && (
+        <Text variant="label" tone="secondary">
+          {t('groups.people.title')}
+        </Text>
+      )}
     </View>
+  );
+
+  const refreshControl = (
+    <RefreshControl
+      refreshing={refreshing}
+      onRefresh={onRefresh}
+      tintColor={colors.primary}
+      colors={[colors.primary]}
+      progressBackgroundColor={colors.surface}
+    />
   );
 
   const empty = groups.isError ? (
@@ -105,25 +162,29 @@ export default function GroupsScreen() {
 
   return (
     <SafeAreaView edges={['top']} style={[styles.flex, { backgroundColor: colors.background }]} testID="groups-screen">
-      <FlatList
-        data={sorted}
-        keyExtractor={(group) => group.id}
-        renderItem={({ item }) => <GroupCard group={item} />}
-        ListHeaderComponent={header}
-        ListEmptyComponent={empty}
-        ListFooterComponent={groups.data && groups.data.length > 0 ? <SpendingOverview /> : undefined}
-        ItemSeparatorComponent={Separator}
-        contentContainerStyle={styles.content}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor={colors.primary}
-            colors={[colors.primary]}
-            progressBackgroundColor={colors.surface}
-          />
-        }
-      />
+      {segment === 'activity' ? (
+        <ActivityList viewerId={me.data?.id} header={header} refreshControl={refreshControl} />
+      ) : segment === 'people' ? (
+        <PeopleList
+          groups={groups.data}
+          viewerId={me.data?.id ?? ''}
+          viewerName={t('groupDetail.addExpenseModal.you')}
+          header={header}
+          refreshControl={refreshControl}
+        />
+      ) : (
+        <FlatList
+          data={sorted}
+          keyExtractor={(group) => group.id}
+          renderItem={({ item }) => <GroupCard group={item} />}
+          ListHeaderComponent={header}
+          ListEmptyComponent={empty}
+          ListFooterComponent={groups.data && groups.data.length > 0 ? <SpendingOverview /> : undefined}
+          ItemSeparatorComponent={Separator}
+          contentContainerStyle={styles.content}
+          refreshControl={refreshControl}
+        />
+      )}
     </SafeAreaView>
   );
 }

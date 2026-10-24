@@ -24,12 +24,13 @@ function keysFor(mutation: Mutation): QueryKey[] {
   switch (mutation.type) {
     case 'groupCreated':
       return [queryKeys.allGroups];
+    // A rename shows in your personal rows' group names too.
     case 'groupUpdated':
-      return [queryKeys.group(mutation.groupId), queryKeys.allGroups, queryKeys.activities];
+      return [queryKeys.group(mutation.groupId), queryKeys.allGroups, queryKeys.activities, queryKeys.personalSummaries, queryKeys.personalTransactionLists];
     case 'groupArchived':
-      return [queryKeys.group(mutation.groupId), queryKeys.allGroups];
+      return [queryKeys.group(mutation.groupId), queryKeys.allGroups, queryKeys.activities];
     case 'groupRemoved':
-      return [queryKeys.allGroups, queryKeys.analytics, queryKeys.activities, queryKeys.friends, queryKeys.personal];
+      return [queryKeys.allGroups, queryKeys.analytics, queryKeys.activities, queryKeys.friends, queryKeys.personalSummaries, queryKeys.personalTransactionLists];
     case 'membersAdded':
     case 'memberRemoved':
       return [queryKeys.group(mutation.groupId), queryKeys.allGroups, queryKeys.friends, queryKeys.activities];
@@ -41,7 +42,7 @@ function keysFor(mutation: Mutation): QueryKey[] {
         queryKeys.allGroups,
         queryKeys.analytics,
         queryKeys.activities,
-        queryKeys.personal,
+        queryKeys.personalSummaries, queryKeys.personalTransactionLists,
       ];
     case 'soloExpenseChanged':
       return [queryKeys.soloGroup, queryKeys.allGroups, queryKeys.analytics, queryKeys.activities, queryKeys.friends];
@@ -52,8 +53,10 @@ function keysFor(mutation: Mutation): QueryKey[] {
       return [queryKeys.soloGroup, queryKeys.allGroups, queryKeys.analytics, queryKeys.activities];
     case 'soloGuestCreated':
       return [queryKeys.soloGuests];
+    // Not the insights: each refetch is an AI call (30 per hour, API_CONTRACT §2.2F), and marking them stale still
+    // refetches when the Personal tab remounts after a form closes. They catch up after their 5-minute staleTime.
     case 'personalChanged':
-      return [queryKeys.personal, queryKeys.overview];
+      return [queryKeys.personalSummaries, queryKeys.personalTransactionLists, queryKeys.overview];
     case 'profileUpdated':
       return [queryKeys.me];
   }

@@ -1063,12 +1063,13 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 
 #### G. Analytics and activity
 
-**`GET /api/analytics/overview`**
+**`GET /api/analytics/overview[?month&year]`**
+- **Query (Phase 8, Q15):** optional `month` (1-12) and `year`, validated like the personal summary (400 `Invalid month or year`, checked after 401/404). Each defaults on its own to the server's current month or year, so a request without them (the web) is unchanged. The app always sends its local month and year.
 - **200:** `AnalyticsOverview`.
   - `personal`: `{ thisMonthAmount, thisMonthCount, lifetimeAmount, lifetimeCount, incomeMonthly, netMonthly, savingsRate, topCategories (at most 3, with label), recentTransactions (at most 5 own rows) }`.
-    - Computed for the server's current UTC month **without group split shares**. `/api/personal/summary` includes them by default, so the two "spent this month" numbers differ for anyone in a group.
+    - Computed for the requested month (default: the server's current month) **without group split shares**. `/api/personal/summary` includes them by default, so the two "spent this month" numbers differ for anyone in a group.
   - `groups`: `{ totalPaid, totalOwed, netBalance, expenseCount, topGroups (at most 3), recentExpenses (at most 5), recentActivity (at most 5) }`.
-- **Cache:** `analytics:overview:<uid>`, 180 s. **Errors:** 401, 404, 500.
+- **Cache:** `analytics:overview:<uid>`, 180 s, **only for the server's current month**. Any other month is computed uncached, so the one key every invalidation deletes still covers what is cached. **Errors:** 401, 404, 400 `Invalid month or year`, 500.
 
 **`GET /api/analytics/groups`** (`src/lib/group-analytics-service.ts`)
 - **200:** `GroupAnalytics`:
@@ -1105,6 +1106,7 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
   | `EXPENSE_EDITED` | Group: `{ description, amount, category }`. Individual (Phase 4): also `paidById` and `splitUserIds` (the new values, trimmed as above). Legacy rows: no `category`. |
   | `EXPENSE_DELETED` | Group: `{ description, amount }`. Individual (Phase 4): also `paidById` and `splitUserIds`, trimmed as above. |
   | `SETTLEMENT_ADDED` | `{ amount, payerId, receiverId }` |
+  | `SETTLEMENT_DELETED` | `{ amount, payerId, receiverId }` (Phase 7 undo; message "… undid a payment of …") |
   | `MEMBER_ADDED` | Every row gets `addedCount`. New rows: `{ addedUserIds, addedUserNames, addedCount }` (names may be null) or `{ placeholderNames, addedCount }`. Legacy email rows (`addedUserEmails`, `addedUserEmail`) are served as `{ addedCount }`: the emails are stripped on read. Legacy guest rows: `{ placeholderName, placeholderId, addedCount }`. |
   | `MEMBER_REMOVED` | `{ memberId }` (a userId) |
   | `MEMBER_ROLE_UPDATED` | `{ memberId, role }` |
@@ -1692,13 +1694,13 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q13. Resolved in Phase 4:** personal DELETE always clears caches; batch create is capped at 100 items, atomic and idempotent with a key; summary and insights keys carry a per-user generation counter that personal writes and group mutations bump. Original question: Personal-finance gaps. DELETE clears caches only when ?transactionDate= is sent. Batch create validates every item first (Phase 3) but is not atomic against a DB failure and has no idempotency. Insights are not cleared by group mutations. (Raw error text as 400 was fixed in Phase 3.) None of these needs a migration. Fix before launch?
 
-**Q14.** Inconsistent totals. Overview personal totals exclude group splits, /api/personal/summary includes them by default, and insights always include them. analytics.groups.netBalance ignores settlements. Which numbers should mobile show, and should the server align them?
+**Q14. Resolved in Phase 8 (2026-10-24, decided: match the web, with clear labels):** the server totals are unchanged. Home's overview numbers are personal-only (as on the web) and the app says so under Net Savings; the Personal tab follows its include-group switch and states which it is showing. Original question: Inconsistent totals. Overview personal totals exclude group splits, /api/personal/summary includes them by default, and insights always include them. analytics.groups.netBalance ignores settlements. Which numbers should mobile show, and should the server align them?
 
-**Q15.** Month buckets and the summary's default month use the server's UTC clock. That is wrong for IST users near midnight and at month boundaries. (Since Phase 4 the AI parser's and the bots' "today" is the IST date.) Should the API accept a client timezone or local date?
+**Q15. Resolved in Phase 8 (2026-10-24, decided: optional month/year on the overview):** `GET /api/analytics/overview` takes optional `month`/`year` (§2.2G); the app sends its local month, and only the server's current month is cached. The summary, transactions and insights already took them. Original question: Month buckets and the summary's default month use the server's UTC clock. That is wrong for IST users near midnight and at month boundaries. (Since Phase 4 the AI parser's and the bots' "today" is the IST date.) Should the API accept a client timezone or local date?
 
 **Q16. Resolved in Phase 3:** sign-in (web and mobile) never overwrites a non-blank stored name; `PUT /api/me` now clears the caches that show the user to others and publishes `PROFILE_UPDATED` / `MEMBER_UPDATED` when the name or UPI ID changes. Original question: Every Google sign-in overwrites a name set through PUT /api/me. PUT /api/me also clears no cache, so group-mates see a stale UPI ID or name for up to 120 to 300 s. Intended?
 
-**Q17.** Activity `message` is server-built English, with inconsistent currency (Rs vs ₹). Since Phase 3 a missing name is 'Someone' (not 'null' or an email), and MEMBER_ADDED carries `addedUserIds`/`addedUserNames`/`addedCount`. Live data also holds legacy metadata shapes (email rows served as `{ addedCount }`, placeholderName/placeholderId, EXPENSE_ADDED without splitUserIds). Should the server add structured actor/target fields so mobile can localise?
+**Q17. Resolved in Phase 8 (2026-10-24, decided: no server change):** the app builds the sentence from `type` + `metadata` in the user's language (`mobile/src/lib/activity-text.ts`). Settlement and member rows carry only user ids, so a name the app can't resolve from `/api/friends` (a guest, someone outside your friends) falls back to the English `message`, as do legacy rows without metadata. Original question: Activity `message` is server-built English, with inconsistent currency (Rs vs ₹). Since Phase 3 a missing name is 'Someone' (not 'null' or an email), and MEMBER_ADDED carries `addedUserIds`/`addedUserNames`/`addedCount`. Live data also holds legacy metadata shapes (email rows served as `{ addedCount }`, placeholderName/placeholderId, EXPENSE_ADDED without splitUserIds). Should the server add structured actor/target fields so mobile can localise?
 
 **Q18.** Live solo expenses that include group guests, other users' guests or duplicate split users will now reject PUT edits under the new solo-participants validation. Phase 4 adds two more legacy shapes that refuse edits: individual payments whose only participant is the payer (400), and group expenses that involve a former member (409 `EXPENSE_HAS_FORMER_MEMBER`, by decision). Should we size this with a read-only count on a Supabase snapshot or replica before deploying?
 
@@ -1706,7 +1708,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q20. Resolved in Phase 6 (2026-10-22, user: add cursor pagination):** `GET /api/groups/:id/summary` and `GET /api/groups/:id/feed` (§2.2C), read from the cached detail; the web is unchanged. The personal transactions list is still unpaged (Phase 8 sends month and year anyway). Original question: No endpoint paginates (group detail returns every expense, the transactions list without a month returns all history). Acceptable for launch, or should cursor pagination be added (additive and non-breaking) before Phase 6?
 
-**Q21.** Should preferences (language, theme, accent, include-group toggle) stay device-local, which needs no DB change, or sync to the account, which needs an additive migration on live data?
+**Q21. Resolved in Phase 8 (2026-10-24, decided: device-local):** language, theme, accent and the include-group switch stay in AsyncStorage on each device; no migration. Original question: Should preferences (language, theme, accent, include-group toggle) stay device-local, which needs no DB change, or sync to the account, which needs an additive migration on live data?
 
 **Q22.** Android UPI: keep the web's bare `upi://pay`, or use the existing but unused generateUpiLink with pa/pn/am/cu/tn pre-filled, as PHASES.md Phase 10 plans?
 
@@ -1714,7 +1716,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q24. Resolved in Phase 5 (decided: fix in the app only):** owed to you is always emerald and what you owe is always rose in the app, never the accent or orange; the web keeps its current colours. Original question: Colours: fix the web inconsistencies in native ('You are owed' in emerald instead of text-primary; 'you owe' always rose instead of orange in two places), or match the web exactly?
 
-**Q25.** Bot linking. Since Phase 3 the /link-telegram and /link-whatsapp pages are cookie-only confirmation pages, and the actual link is `POST /api/telegram/link` / `POST /api/whatsapp/link`, which accept a bearer token. Open the links in the system browser, or have the app handle the bot link with its own confirmation screen?
+**Q25. Resolved for now in Phase 8 (2026-10-24, decided: system browser):** the bots' https links open the website in the phone's browser, which asks for a web sign-in and a confirmation. An in-app confirm screen needs verified app links; revisit with deep links in Phase 9. Original question: Bot linking. Since Phase 3 the /link-telegram and /link-whatsapp pages are cookie-only confirmation pages, and the actual link is `POST /api/telegram/link` / `POST /api/whatsapp/link`, which accept a bearer token. Open the links in the system browser, or have the app handle the bot link with its own confirmation screen?
 
 **Q26. Resolved in Phase 3 (decided: fail closed):** `POST /api/mobile/auth/google/nonce` issues a stateless HMAC-signed nonce (10 min, nothing stored); sign-in requires it in the token and marks it used with `SET NX` after the signature and `email_verified` checks, returning 503 only at sign-in when Redis is down. The same token sent twice now gives 200 then 401 (before: 200/200). Original question: Replay protection for mobile Google sign-in. A Google ID token stays valid for about an hour, and the server accepts it from anyone who presents it. Google recommends a nonce: the server issues a single-use value (Redis, short TTL), the app passes it to Credential Manager (the native module already supports this), and the server requires the token's `nonce` claim to match, then deletes it. The cost is that new mobile sign-ins fail while Redis is down. Add it before launch (Phase 3), and should it fail closed?
 

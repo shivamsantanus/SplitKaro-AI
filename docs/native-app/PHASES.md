@@ -19,7 +19,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ✅ Done (2026-10-21) |
 | 6 | Groups (read): dashboard, groups list, group detail | ✅ Done (2026-10-22), plus cursor pagination (Q20) on the backend, this branch only |
 | 7 | Money (write): expenses, splits, settle up, individual payments | ✅ Done (2026-10-24), with the Q29/Q31/Q33 permission rules and the `createdById` migration on the backend, this branch only |
-| 8 | Personal finance, activity, friends, profile | ⬜ |
+| 8 | Personal finance, activity, friends, profile | ✅ Done (2026-10-24), plus the group admin tools Phase 7 left out; one additive backend change (overview `month`/`year`, Q15), this branch only |
 | 9 | Realtime (SSE) + push notifications + deep links | ⬜ |
 | 10 | Native features: UPI intents, share sheet, voice, biometrics | ⬜ |
 | 11 | Release: store builds, privacy, production backend rollout | ⬜ |
@@ -1024,6 +1024,99 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - Profile: name, UPI ID (PII: never log it, mask it in lists), language switch, theme, sign out, and "sign out of all devices".
 
 **Acceptance:** parity with the web for these screens, and PII never shows up in logs.
+
+**Decisions (user, 2026-10-24, at the start of Phase 8):**
+- **Q14: match the web, with clear labels.** The server totals stay as they are. Home's numbers are personal-only (as on the web), the Personal tab follows its include-group switch, and labels say what each number counts.
+- **Q15: optional `month`/`year` on `GET /api/analytics/overview`** (additive; the cache key carries the month). The app sends its local month; the web is unchanged.
+- **Q17: the app builds localised activity text** from `type` + `metadata`, falling back to the server's English `message` for legacy rows. No server change.
+- **Q21: preferences stay on the device** (no migration).
+- **Q25: bot links open in the system browser** for now. Revisit an in-app confirm screen with App Links in Phase 9.
+- **Added to scope:** the group admin tools Phase 7 left out (rename, archive, delete group, make admin, remove member), as a group settings screen.
+- **Phase 7's adder-left fallback is confirmed** (payer, then admins).
+- **Still open:** the lost-update "expected version" check on edits. Not built unless the user decides to add it.
+
+**Handoff:**
+- **Backend** (`expense-ai/`; no schema change, no migration; the web is unchanged):
+  - **`GET /api/analytics/overview`** takes optional `month`/`year` (Q15), validated like the summary (400 `Invalid month or year` after 401/404), each defaulting to the server's.
+    - Only the server's current month is cached, under the same `analytics:overview:<uid>` key, so every existing invalidation still covers it.
+    - The cached value is now `{ period: "YYYY-M", overview }`. An entry for another month counts as a miss, so one written just before the server's month turns over can't be served as the new month (found in review). An entry in the old shape is also a miss.
+    - Errors now go through `errorResponse`.
+  - **Tests:** 16 new checks in `scripts/e2e-correctness/personal.mjs` (`overviewMonthChecks`): 401 before 400, five bad month/year forms, a past month computed uncached and leaving the current entry alone, the current month explicit and month-only hitting the same entry, the month-turnover miss, and the period in the entry.
+  - **Docs:**
+    - `API_CONTRACT.md`: §2.2G overview, the `SETTLEMENT_DELETED` activity row, and §8 Q14/Q15/Q17/Q21/Q25 resolved.
+    - `api-types.ts`: the overview query, and the `SETTLEMENT_DELETED` activity variant, which Phase 7 wrote but never typed.
+- **App** (`mobile/`; `mobile/README.md` §11 has the map; no new packages, so the Phase 7 dev build still works):
+  - **Personal tab:**
+    - Month stepper (can't pass the current month), and the include-group switch (device-local, `src/preferences/include-group.ts`).
+    - Income, expense and net/savings cards, with a line saying whether group shares are included (Q14).
+    - AI insights card (hidden when empty or failed, as on the web), 6-month trend bars (non-zero bars at least 4%), and expense and income category bars with translated labels.
+    - Empty state, and the 8 most recent entries with edit/delete. Group-derived rows are read-only, with "View".
+  - **`/transactions`:** month, All/Income/Expense, the switch, and a count.
+  - **`/transaction`:** add or edit, Expense/Income (switching re-picks the category from the description), amount, description, date, category chips, server errors inline, and an idempotency key on create.
+  - **`/personal-parse`:**
+    - Paste (3000 cap) → parse → editable rows: type, description, amount, category, date.
+    - Uncertain rows are tinted, `dateReplaced` rows carry a note, and row-level validation runs first.
+    - One `/batch` save with one key. More than 100 parsed rows are cut to 100, with a banner.
+  - **Groups tab segments:**
+    - **Activity:** `src/lib/activity-text.ts` builds localised sentences from metadata (Q17). Names it can't resolve via `/api/friends`, and legacy rows, fall back to the server's English.
+    - **People:** the web's per-person sums, with chips "individual · settle" (→ `/settle`) and "{group} · open". Below them, Friends with a name filter and "Add payment" (`/expense?friendId&friendName` preselects the friend).
+  - **Me tab:**
+    - Initials, inline name edit, and UPI edit with the web's regex (empty removes it), masked as `aa•••@okhdfc` outside the field (`src/lib/upi.ts`).
+    - Email and member since; language, theme mode and the 6 accents; active groups.
+    - Sign out, and **sign out of all devices** (`DELETE /api/mobile/auth/sessions`, then the local sign-out).
+  - **Group admin tools (added to scope):**
+    - `/group-settings` (gear in the group header): rename, archive/unarchive, delete with confirmation (409 `GROUP_UNSETTLED` shows the message and refreshes). Non-admins see it read-only.
+    - The members screen gives admins "Make admin" (not for guests) and "Remove" (refusals shown).
+  - **Home:** the overview sends the device's month (Q15); Net Savings says "Personal entries only" (Q14).
+  - **Invalidation:**
+    - `personalChanged` and the group rules now refresh `["personal","summary"]` and `["personal","transactions"]` instead of all of `["personal"]`. Insights are left to their 5-minute staleTime, because every refetch is an AI call (30/hour). Measured: a save made 1 insights request before, 0 after.
+    - Rename also refreshes personal rows; archive also refreshes activities.
+    - A 422 `IDEMPOTENCY_KEY_REUSED` now refetches what the save affects.
+  - **Other:** Avatar initials skip punctuation ("Vikram (guest)" → "VG", was "V("). 46 new `mobile.*` keys in en/hi/or (Hindi and Odia drafted by Claude; add them to the native-speaker review). The unused `mobile.comingSoon` keys are gone.
+- **Acceptance run** (2026-10-24, dev build on `Pixel_6_API_36_Play`, local test DB, fixtures for aarav across four months; the web side was headless Chrome on the same server):
+  - **Parity with the web:**
+    - Personal for October: ₹1,55,000 / ₹25,144.58 / +₹1,29,855.42 / 84%, the same in the app and on the web.
+    - People: diya +₹1,466.67, rohan +₹700, meera +₹2,100 and Vikram +₹2,400, with the same per-group chips.
+    - Transactions: 17 / 5 income / 12 expense, both sides.
+  - **Personal CRUD:** add (category inferred "Cab" → Transport); a double tap made 1 row; edit (amount and type → income, category re-picked to Other income); delete through the confirmation (row gone).
+  - **Paste flow:** the real route with the dummy key gives a clean "server error" message. A scratch preload served canned Gemini output (it isn't in the repo), and with it:
+    - three rows appeared, including a replaced date with its note and an unknown category normalised;
+    - a cleared amount gave "Amount is required." and saved nothing;
+    - after the fix, a double tap made exactly 1 `/batch` request and 3 correct rows.
+  - **Activity in Hindi:** new rows ("payment recorded", "added") were localised from metadata; seeded rows without metadata fell back to English.
+  - **People and friends:** "Add payment" preselected diya; the individual payment then showed as an "individual · settle" chip, which opened Settle prefilled (diya pays you ₹300) and recorded it.
+  - **Profile:** an invalid UPI is refused inline; a valid one is saved and shown masked; the name edit works; dark mode and the violet accent work. **PII:** the UPI ID appears in neither the server log, the Metro log nor logcat.
+  - **Admin tools:**
+    - rename (DB and a `GROUP_RENAMED` row);
+    - archive and unarchive;
+    - delete refused while unsettled (`GROUP_UNSETTLED` message); on a fresh settled group, removing a member and deleting the group both worked, back on Groups;
+    - remove refused while unsettled (`MEMBER_UNSETTLED` message);
+    - make admin (meera became ADMIN);
+    - diya, as a non-admin, sees the read-only banner and no admin buttons.
+  - **Sign out of all devices:** the confirmation, then 0 `MobileSession` rows for aarav, and the app is at login.
+  - Odia Personal tab: no clipping.
+  - **Suites** (final, fresh server): `e2e-correctness.mjs` **1775/1775** (1759 + 16 overview); `e2e-security.mjs` **532/532**. Auth code wasn't touched, so the auth suites weren't rerun.
+  - **Checks:** app `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` clean; web `tsc` (sources) and eslint on the changed files clean.
+  - **Review:** one independent review of the diff found no high-severity defects and 7 items. Fixed: the overview month-turnover cache, insights refetches on every save, refetch after `KEY_REUSED`, the rename/archive invalidation gaps, and the silent >100-row cut. Left: People follows the archived toggle (as the web does), and Home can show the old month for up to 60 s after local midnight on the 1st (it corrects itself).
+- **Testing notes (this PC):**
+  - **Don't start Metro with `CI=1`:** it disables file watching, so edits never reach the app. It cost a confused measurement this phase. Use `npx expo start --dev-client --clear`.
+  - A corrupt `.next/dev` (from concurrent writes) made the dev server answer one API route with an HTML 404 and broke web `tsc`. Stop `next dev`, delete `.next/dev` and restart.
+  - Git Bash rewrites `/dashboard/...` arguments into Windows paths; set `MSYS_NO_PATHCONV=1`. The headless-Chrome helper needs `node --env-file=.env` for `NEXTAUTH_SECRET`.
+- **Not verified:**
+  - iOS (no Mac).
+  - A TalkBack pass on the new screens.
+  - The real Gemini parse and insights (dummy key; insights never shows here).
+  - The >100-row banner and the `KEY_REUSED` refetch: typecheck only.
+  - The physical phone: it was attached, but not used without asking.
+- **Open for the user:**
+  - The lost-update "expected version" check (still undecided).
+  - Hindi/Odia review of the new strings. Activity sentences with "you" read "आप ने … आप को" where natural Hindi is "आपने … आपको".
+- **Leftovers / notes:**
+  - In the paste review, a row's selected category chip can sit off-screen in its horizontal row.
+  - The uppercase `label` style's letter-spacing spreads Odia letters a little (Phase 5 primitive).
+  - The dark `Segmented` contrast (Phase 7 note) is still there.
+  - Personal rows are one unpaged month (no API paging).
+  - **Phase 9:** realtime should also invalidate `["personal","summary"]`/`["personal","transactions"]` on group events, and handle `SETTLEMENT_DELETED`. The bots' https links (Q25) can open an in-app confirm screen once App Links exist.
 
 ---
 
