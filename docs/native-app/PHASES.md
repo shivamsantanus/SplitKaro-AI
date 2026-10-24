@@ -1033,7 +1033,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - **Q25: bot links open in the system browser** for now. Revisit an in-app confirm screen with App Links in Phase 9.
 - **Added to scope:** the group admin tools Phase 7 left out (rename, archive, delete group, make admin, remove member), as a group settings screen.
 - **Phase 7's adder-left fallback is confirmed** (payer, then admins).
-- **Still open:** the lost-update "expected version" check on edits. Not built unless the user decides to add it.
+- **Lost-update "expected version" check: deferred** (user, 2026-10-24, after Phase 8). Last write wins for now; revisit after Phase 9's live updates.
 
 **Handoff:**
 - **Backend** (`expense-ai/`; no schema change, no migration; the web is unchanged):
@@ -1098,6 +1098,15 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
   - **Suites** (final, fresh server): `e2e-correctness.mjs` **1775/1775** (1759 + 16 overview); `e2e-security.mjs` **532/532**. Auth code wasn't touched, so the auth suites weren't rerun.
   - **Checks:** app `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` clean; web `tsc` (sources) and eslint on the changed files clean.
   - **Review:** one independent review of the diff found no high-severity defects and 7 items. Fixed: the overview month-turnover cache, insights refetches on every save, refetch after `KEY_REUSED`, the rename/archive invalidation gaps, and the silent >100-row cut. Left: People follows the archived toggle (as the web does), and Home can show the old month for up to 60 s after local midnight on the 1st (it corrects itself).
+- **Follow-up run on the user's phone** (2026-10-24, Redmi 9 M2004J19C, Android 12/MIUI, the existing Phase 7 dev build; same local server):
+  - **Keyboard, every new form:** each was checked with the keyboard open, and in each the focused field and the save button stayed above the keyboard:
+    - add transaction (scrolled to Save and saved: 1 row, category inferred Food);
+    - paste message, both the text box and the review rows, including the last row's amount;
+    - the UPI edit;
+    - the group name in settings.
+  - **Paste flow on the phone:** with the scratch Gemini mock, three rows were reviewed and "Add 3 Entries" was tapped with the keyboard open: exactly 3 rows were saved.
+  - **Hindi on the phone:** Groups → People and the Me tab have no clipping, and avatars read "VG" for "Vikram (guest)". Two reused web strings read awkwardly: `groups.people.owesYou` ("आपका बकाया है") and the People subtitle `groups.owedDescription`. Both are for the native-speaker review.
+  - Left as found: the phone is signed in as aarav on the dev build, in English and System theme. **The user should set MIUI Sleep back from "Never".**
 - **Testing notes (this PC):**
   - **Don't start Metro with `CI=1`:** it disables file watching, so edits never reach the app. It cost a confused measurement this phase. Use `npx expo start --dev-client --clear`.
   - A corrupt `.next/dev` (from concurrent writes) made the dev server answer one API route with an HTML 404 and broke web `tsc`. Stop `next dev`, delete `.next/dev` and restart.
@@ -1107,9 +1116,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
   - A TalkBack pass on the new screens.
   - The real Gemini parse and insights (dummy key; insights never shows here).
   - The >100-row banner and the `KEY_REUSED` refetch: typecheck only.
-  - The physical phone: it was attached, but not used without asking.
 - **Open for the user:**
-  - The lost-update "expected version" check (still undecided).
   - Hindi/Odia review of the new strings. Activity sentences with "you" read "आप ने … आप को" where natural Hindi is "आपने … आपको".
 - **Leftovers / notes:**
   - In the paste review, a row's selected category chip can sit off-screen in its horizontal row.
