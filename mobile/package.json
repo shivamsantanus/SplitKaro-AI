@@ -9,6 +9,7 @@
     "@shopify/flash-list": "2.3.2",
     "@tanstack/react-query": "^5.104.3",
     "expo": "~58.0.17",
+    "expo-clipboard": "~58.0.4",
     "expo-constants": "~58.0.12",
     "expo-crypto": "~58.0.7",
     "expo-dev-client": "~58.0.14",

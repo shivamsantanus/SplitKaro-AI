@@ -541,8 +541,12 @@ async function formerMemberExpenses() {
   check("PUT expense paid by a former member -> 409 EXPENSE_HAS_FORMER_MEMBER", errIs(p4, 409, FORMER_EXPENSE, "EXPENSE_HAS_FORMER_MEMBER"), show(p4));
   const p4b = await put(A, `/api/expenses/${e4.json.id}`, { amount: 20, description: "lc-e4", paidById: A.id, splits: [{ userId: C.id, amount: 20 }] });
   check("PUT moving a former member's paid expense to a current payer -> 409", errIs(p4b, 409, FORMER_EXPENSE, "EXPENSE_HAS_FORMER_MEMBER"), show(p4b));
-  const d4 = await del(C, `/api/expenses/${e4.json.id}`);
-  check("DELETE expense paid by a former member -> 409, row kept",
+  const d4c = await del(C, `/api/expenses/${e4.json.id}`);
+  check("DELETE expense added and paid by a former member, by a non-admin member -> 403 EXPENSE_NOT_YOURS",
+    errIs(d4c, 403, "Only the person who added this expense can change it", "EXPENSE_NOT_YOURS"), show(d4c));
+  // B (adder and payer) has left, so only an admin may manage e4; the former-member guard then refuses.
+  const d4 = await del(A, `/api/expenses/${e4.json.id}`);
+  check("DELETE expense paid by a former member, by an admin -> 409, row kept",
     errIs(d4, 409, FORMER_EXPENSE, "EXPENSE_HAS_FORMER_MEMBER") && num(`select count(*) from "Expense" where id=${q(e4.json.id)}`) === 1, show(d4));
   const addB = await put(A, `/api/expenses/${e3.json.id}`, { amount: 40, description: "lc-e3", paidById: A.id, splits: [{ userId: B.id, amount: 20 }, { userId: C.id, amount: 20 }] });
   check("PUT adding a former member to a current-members expense -> 409 EXPENSE_HAS_FORMER_MEMBER",
@@ -555,13 +559,17 @@ async function formerMemberExpenses() {
   check("POST group expense with a former member's split -> 400, not stored",
     loose(createB, 400) && bSplits() === bSplitsBefore, show(createB));
 
-  const ok = await put(C, `/api/expenses/${e3.json.id}`, { amount: 44, description: "lc-e3-edited", paidById: A.id, splits: [{ userId: C.id, amount: 44 }] });
-  check("PUT expense among current members by another member -> 200 with new amount stored",
+  const notAdder = await put(C, `/api/expenses/${e3.json.id}`, { amount: 44, description: "lc-e3-edited", paidById: A.id, splits: [{ userId: C.id, amount: 44 }] });
+  check("PUT expense among current members by a member who did not add it -> 403 EXPENSE_NOT_YOURS, amount kept",
+    errIs(notAdder, 403, "Only the person who added this expense can change it", "EXPENSE_NOT_YOURS") &&
+      num(`select amount from "Expense" where id=${q(e3.json.id)}`) === 40, show(notAdder));
+  const ok = await put(A, `/api/expenses/${e3.json.id}`, { amount: 44, description: "lc-e3-edited", paidById: A.id, splits: [{ userId: C.id, amount: 44 }] });
+  check("PUT expense among current members by its adder -> 200 with new amount stored",
     ok.status === 200 && num(`select amount from "Expense" where id=${q(e3.json.id)}`) === 44, show(ok));
   const deletedActs = () => num(`select count(*) from "Activity" where "groupId"=${q(g)} and type='EXPENSE_DELETED'`);
   const actsBefore = deletedActs();
-  const okDel = await del(C, `/api/expenses/${e3.json.id}`);
-  check("DELETE expense among current members -> 200, row gone, exactly one new EXPENSE_DELETED activity",
+  const okDel = await del(A, `/api/expenses/${e3.json.id}`);
+  check("DELETE expense among current members by its adder -> 200, row gone, exactly one new EXPENSE_DELETED activity",
     okDel.status === 200 && num(`select count(*) from "Expense" where id=${q(e3.json.id)}`) === 0 && deletedActs() === actsBefore + 1, show(okDel));
 
   // Removed guest counts as a former member too.
@@ -1026,7 +1034,7 @@ async function formerMemberSettlement() {
   for (const simplify of [true, false]) {
     const mode = simplify ? "simplify ON" : "simplify OFF";
     {
-      // A 1-paisa residue with a real former member, settled by a current member who is not a party.
+      // A 1-paisa residue with a real former member: only A, the current-member side, may record it (Q29).
       const tag = simplify ? "fso" : "fsf";
       const [A, B, C] = await users(3, tag);
       const g = await createGroup(A, `lc-${tag}-${RUN}`);
@@ -1044,14 +1052,17 @@ async function formerMemberSettlement() {
       const wrong = await settle(A, g, 0.01, A.id, B.id);
       check(`${mode} former member owes 0.01: A paying B 0.01 -> 400 FORMER_MEMBER_SETTLEMENT_DIRECTION`,
         errIs(wrong, 400, FORMER_DIRECTION, "FORMER_MEMBER_SETTLEMENT_DIRECTION"), show(wrong));
-      const over = await settle(C, g, 0.02, B.id, A.id);
+      const over = await settle(A, g, 0.02, B.id, A.id);
       check(`${mode} former member owes 0.01: recording 0.02 from B -> 400 FORMER_MEMBER_SETTLEMENT_TOO_LARGE`,
         errIs(over, 400, FORMER_TOO_LARGE, "FORMER_MEMBER_SETTLEMENT_TOO_LARGE"), show(over));
+      const third = await settle(C, g, row?.amount ?? 0.01, B.id, A.id);
+      check(`${mode} C (current member, not a party) records the shown 0.01 from former member B to A -> 403 SETTLEMENT_NOT_PARTY`,
+        errIs(third, 403, "Only the payer or the receiver can record this payment", "SETTLEMENT_NOT_PARTY"), show(third));
       check(`${mode} rejected former-member payments stored nothing`, settlementCount(g) === before);
-      const ok = await settle(C, g, row?.amount ?? 0.01, B.id, A.id);
-      check(`${mode} C (current member, not a party) records the shown 0.01 from former member B to A -> 201`,
+      const ok = await settle(A, g, row?.amount ?? 0.01, B.id, A.id);
+      check(`${mode} A (receiver, current member) records the shown 0.01 from former member B -> 201`,
         ok.status === 201 && ok.json?.payerId === B.id && ok.json?.receiverId === A.id && settlementCount(g) === before + 1, show(ok));
-      const again = await settle(C, g, 0.01, B.id, A.id);
+      const again = await settle(A, g, 0.01, B.id, A.id);
       check(`${mode} a second 0.01 from B after the balance is cleared -> 400 TOO_LARGE`,
         errIs(again, 400, FORMER_TOO_LARGE, "FORMER_MEMBER_SETTLEMENT_TOO_LARGE"), show(again));
       const views = await allViews(g, [A, C]);
@@ -1110,9 +1121,12 @@ async function formerMemberSettlement() {
       await expense(A, g, 0.01, [{ userId: G, amount: 0.01 }], { paidById: A.id });
       dropMembership(g, G);
       await bust(g, [A, B]);
-      const ok = await settle(B, g, 0.01, G, A.id);
+      const byB = await settle(B, g, 0.01, G, A.id);
+      check(`${mode} removed guest owes A 0.01: B (non-admin, not a party) records it -> 403 SETTLEMENT_NOT_PARTY`,
+        errIs(byB, 403, "Only the payer or the receiver can record this payment", "SETTLEMENT_NOT_PARTY"), show(byB));
+      const ok = await settle(A, g, 0.01, G, A.id);
       const dl = await del(A, `/api/groups/${g}`);
-      check(`${mode} removed guest owes 0.01: B records it -> 201, then group DELETE -> 200`,
+      check(`${mode} removed guest owes 0.01: A records it -> 201, then group DELETE -> 200`,
         ok.status === 201 && dl.status === 200 && !groupExists(g), `${show(ok)} ${show(dl)}`);
     }
   }
@@ -1133,7 +1147,7 @@ async function formerMemberSettlementCaps() {
     dropMembership(g, F.id);
     dropMembership(g, D.id);
     await bust(g, [A, C, F, D]);
-    const toC = await settle(A, g, 6, F.id, C.id);
+    const toC = await settle(C, g, 6, F.id, C.id);
     if (simplify) {
       check(`${mode} F owes 15 net: recording 6 from F to C (pairwise only 5) -> 201, the net cap allows it`, toC.status === 201, show(toC));
       const rest = await settle(A, g, 9.01, F.id, A.id);
@@ -1147,16 +1161,24 @@ async function formerMemberSettlementCaps() {
     } else {
       check(`${mode} F owes C 5 pairwise: recording 6 from F to C -> 400 TOO_LARGE`,
         errIs(toC, 400, FORMER_TOO_LARGE, "FORMER_MEMBER_SETTLEMENT_TOO_LARGE"), show(toC));
-      const toCOk = await settle(A, g, 5, F.id, C.id);
-      const toAOk = await settle(C, g, 10, F.id, A.id);
+      const toCOk = await settle(C, g, 5, F.id, C.id);
+      const toAOk = await settle(A, g, 10, F.id, A.id);
       check(`${mode} the exact pairwise amounts (5 to C, 10 to A) -> 201 each`, toCOk.status === 201 && toAOk.status === 201,
         `${show(toCOk)} | ${show(toAOk)}`);
     }
     const net = num(`select coalesce(sum(case when "payerId"=${q(F.id)} then amount else -amount end), 0) from "Settlement" where "groupId"=${q(g)} and ${q(F.id)} in ("payerId", "receiverId")`);
     check(`${mode} F's recorded payments total exactly the 15 F owed`, net === 15, String(net));
+    // Neither side of a payment between two former (real) members can record it any more, so Q29 refuses it first.
     const both = await settle(A, g, 1, D.id, F.id);
-    check(`${mode} both parties former members -> 400, nothing stored`,
-      errIs(both, 400, BOTH_FORMER) && num(`select count(*) from "Settlement" where "groupId"=${q(g)} and "payerId"=${q(D.id)}`) === 0, show(both));
+    check(`${mode} both parties former members -> 403 SETTLEMENT_NOT_PARTY, nothing stored`,
+      errIs(both, 403, "Only the payer or the receiver can record this payment", "SETTLEMENT_NOT_PARTY") && num(`select count(*) from "Settlement" where "groupId"=${q(g)} and "payerId"=${q(D.id)}`) === 0, show(both));
+    const [G1, G2] = [await addGuest(A, g, "Gone One"), await addGuest(A, g, "Gone Two")];
+    dropMembership(g, G1);
+    dropMembership(g, G2);
+    await bust(g, [A, C]);
+    const guests = await settle(A, g, 1, G1, G2);
+    check(`${mode} both parties former guests, recorded by the admin -> 400 BOTH_FORMER, nothing stored`,
+      errIs(guests, 400, BOTH_FORMER) && num(`select count(*) from "Settlement" where "groupId"=${q(g)} and "payerId"=${q(G1)}`) === 0, show(guests));
     const stranger = await settle(A, g, 1, X.id, A.id);
     check(`${mode} a never-in-ledger payer -> 400 as before`, errIs(stranger, 400, NOT_MEMBERS), show(stranger));
     const outsider = await settle(X, g, 7, D.id, A.id);
@@ -1164,8 +1186,11 @@ async function formerMemberSettlementCaps() {
       errIs(outsider, 404, "Group not found"), show(outsider));
     const formerReq = await settle(D, g, 7, D.id, A.id);
     check(`${mode} the former member themself as requester -> 404 Group not found`, errIs(formerReq, 404, "Group not found"), show(formerReq));
-    const dOk = await settle(C, g, 7, D.id, A.id);
-    check(`${mode} D's 7 recorded by C -> 201`, dOk.status === 201, show(dOk));
+    const dByC = await settle(C, g, 7, D.id, A.id);
+    check(`${mode} D's 7 to A recorded by C (not a party) -> 403 SETTLEMENT_NOT_PARTY`,
+      errIs(dByC, 403, "Only the payer or the receiver can record this payment", "SETTLEMENT_NOT_PARTY"), show(dByC));
+    const dOk = await settle(A, g, 7, D.id, A.id);
+    check(`${mode} D's 7 recorded by A (the receiver) -> 201`, dOk.status === 201, show(dOk));
     const ordinary = await settle(C, g, 1000, C.id, A.id);
     check(`${mode} a settlement between current members is not capped (1000 with no debt) -> 201`, ordinary.status === 201, show(ordinary));
     const back = await settle(A, g, 1000, A.id, C.id);
@@ -1185,7 +1210,8 @@ async function formerMemberSettlementRaces() {
     await expense(A, g, 12, [{ userId: F.id, amount: 12 }], { paidById: A.id });
     dropMembership(g, F.id);
     await bust(g, [A, B, C, F]);
-    const results = await Promise.all([A, B, C, A, B, C, A, B].map((u) => settle(u, g, 12, F.id, A.id)));
+    // A is the only current member who may record F's payment to A (Q29), so A races itself.
+    const results = await Promise.all(Array.from({ length: 8 }, () => settle(A, g, 12, F.id, A.id)));
     const statuses = results.map((r) => r.status).join(",");
     const stored = num(`select coalesce(sum(amount), 0) from "Settlement" where "groupId"=${q(g)} and "payerId"=${q(F.id)}`);
     check(`${mode} 8 concurrent settlements of F's whole 12: exactly one 201, the rest 400 TOO_LARGE, never 500`,
@@ -1193,7 +1219,7 @@ async function formerMemberSettlementRaces() {
         results.every((r) => r.status === 201 || errIs(r, 400, FORMER_TOO_LARGE, "FORMER_MEMBER_SETTLEMENT_TOO_LARGE")),
       statuses);
     check(`${mode} concurrent former-member settlements stored exactly 12`, stored === 12, String(stored));
-    const parts = await Promise.all([A, B, C, A].map((u) => settle(u, g, 0.01, F.id, A.id)));
+    const parts = await Promise.all([A, A, A, A].map((u) => settle(u, g, 0.01, F.id, A.id)));
     check(`${mode} after the balance is cleared, concurrent 0.01 payments all -> 400`, parts.every((r) => r.status === 400),
       parts.map((r) => r.status).join(","));
   }

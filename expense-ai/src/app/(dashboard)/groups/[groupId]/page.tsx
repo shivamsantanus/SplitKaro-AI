@@ -45,6 +45,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   Trash2,
+  Undo2,
   Briefcase,
   User,
   UserMinus,
@@ -126,6 +127,13 @@ export default function GroupDetailPage() {
       }
     | {
         kind: "leave-group";
+        title: string;
+        message: string;
+        confirmLabel: string;
+      }
+    | {
+        kind: "undo-settlement";
+        settlementId: string;
         title: string;
         message: string;
         confirmLabel: string;
@@ -424,6 +432,23 @@ export default function GroupDetailPage() {
     }
   }
 
+  const handleUndoSettlement = async (settlementId: string) => {
+    setIsSaving(true)
+    try {
+      const response = await fetch(`/api/settlements/${settlementId}`, { method: "DELETE" })
+      invalidateGroup()
+      // 404 means a retried or concurrent undo already removed it, which is what the user wanted.
+      if (!response.ok && response.status !== 404) {
+        const { message } = await readApiError(response)
+        setNotice({ title: t("groupDetail.errors.undoPaymentTitle"), message: message || t("groupDetail.errors.undoPayment") })
+      }
+    } catch {
+      setNotice({ title: t("groupDetail.errors.networkTitle"), message: t("common.connectionError") })
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
   const confirmPendingAction = async () => {
     if (!pendingAction) {
       return
@@ -439,6 +464,11 @@ export default function GroupDetailPage() {
 
     if (action.kind === "leave-group") {
       await handleLeaveGroup()
+      return
+    }
+
+    if (action.kind === "undo-settlement") {
+      await handleUndoSettlement(action.settlementId)
     }
   }
 
@@ -1061,9 +1091,9 @@ export default function GroupDetailPage() {
   }
 
   const openExpenseModal = (expense?: any) => {
-    // A non-payer's solo view holds only their own split, so editing it would rebuild the payment without the others.
-    // youActAsPayer also covers a guest you created; cached entries from before it existed lack it.
-    if (expense && isSoloGroup && !(expense.youActAsPayer ?? expense.paidById === (session?.user as { id?: string } | undefined)?.id)) return
+    // canManage (Q33: only the person who added it) comes from the server, which then also sends every split; cached
+    // entries from before it existed fall back to the old rule (a solo non-payer's view holds only their own split).
+    if (expense && !(expense.canManage ?? (!isSoloGroup || (expense.youActAsPayer ?? expense.paidById === (session?.user as { id?: string } | undefined)?.id)))) return
     if (expense) {
       setAmount(expense.amount.toString())
       setDescription(expense.description)
@@ -1519,6 +1549,25 @@ export default function GroupDetailPage() {
                     <span className="text-[9px] text-slate-300 font-medium">
                       {new Date(item.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
                     </span>
+                    {item.canUndo === true && (
+                      <button
+                        aria-label={t("groupDetail.undoPayment.button")}
+                        title={t("groupDetail.undoPayment.button")}
+                        disabled={isSaving}
+                        onClick={() =>
+                          setPendingAction({
+                            kind: "undo-settlement",
+                            settlementId: item.id,
+                            title: t("groupDetail.undoPayment.title"),
+                            message: t("groupDetail.undoPayment.message", { amount: formatCurrency(item.amount) }),
+                            confirmLabel: t("groupDetail.undoPayment.confirm"),
+                          })
+                        }
+                        className="w-6 h-6 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 flex items-center justify-center transition-colors disabled:opacity-60 dark:hover:text-rose-400 dark:hover:bg-rose-900/20"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               )
@@ -1590,7 +1639,7 @@ export default function GroupDetailPage() {
                     {/* Actions + date */}
                     <div className="flex flex-col items-end gap-1 shrink-0">
                       <div className="flex items-center gap-0.5">
-                        {(!isSoloGroup || (item.youActAsPayer ?? userPaid)) && (
+                        {(item.canManage ?? (!isSoloGroup || (item.youActAsPayer ?? userPaid))) && (
                           <>
                             <button
                               aria-label="Edit expense"

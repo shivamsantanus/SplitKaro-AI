@@ -2,7 +2,8 @@ import { FlashList } from '@shopify/flash-list';
 import { useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
-import { ActivityIndicator, RefreshControl, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { errorMessage } from '@/api/error-message';
 import type { GroupFeedItem, GroupFeedPage, SoloFeedItem } from '@/api/types';
@@ -15,17 +16,21 @@ import { ErrorState } from '@/components/ui/error-state';
 import { Icon } from '@/components/ui/icon';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Text } from '@/components/ui/text';
+import { SOLO_GROUP_ID, useDeleteExpense, useUndoSettlement } from '@/hooks/mutations/use-ledger-mutations';
 import { isGroupGone, useGroupFeed, useGroupSummary } from '@/hooks/queries/use-group-detail';
 import { useMe } from '@/hooks/queries/use-me';
 import { useOnline } from '@/hooks/use-online';
 import { usePullRefresh } from '@/hooks/use-pull-refresh';
 import { useLanguage } from '@/i18n/language-context';
+import { formatCurrency } from '@/lib/currency';
 import { groupDisplayName } from '@/lib/groups';
 import { queryKeys } from '@/query/query-keys';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
 
 type FeedItem = GroupFeedItem | SoloFeedItem;
+type ExpenseItem = Extract<FeedItem, { kind: 'expense' }>;
+type SettlementItem = Extract<FeedItem, { kind: 'settlement' }>;
 
 export default function GroupDetailScreen() {
   const { groupId: rawGroupId } = useLocalSearchParams<{ groupId: string }>();
@@ -39,6 +44,10 @@ export default function GroupDetailScreen() {
   const feed = useGroupFeed(groupId);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const viewerId = me.data?.id;
+  const insets = useSafeAreaInsets();
+  const { mutate: deleteExpense } = useDeleteExpense(groupId);
+  const { mutate: undoSettlement } = useUndoSettlement(groupId);
+  const solo = groupId === SOLO_GROUP_ID;
 
   const items = useMemo(() => {
     // Keyset pages never overlap; the guard only keeps FlatList keys unique if the server ever changes.
@@ -55,6 +64,45 @@ export default function GroupDetailScreen() {
   });
 
   const toggle = useCallback((id: string) => setExpandedId((current) => (current === id ? null : id)), []);
+
+  const showFailure = useCallback(
+    (title: string) => (error: unknown) => Alert.alert(title, errorMessage(error, t)),
+    [t]
+  );
+  const editExpense = useCallback(
+    (item: ExpenseItem) => router.push({ pathname: '/expense', params: { groupId, expenseId: item.id } }),
+    [groupId]
+  );
+  const confirmDelete = useCallback(
+    (item: ExpenseItem) =>
+      Alert.alert(t('mobile.feed.deleteTitle'), t('mobile.feed.deleteMessage', { description: item.description }), [
+        { text: t('common.cancel'), style: 'cancel' },
+        {
+          text: t('common.delete'),
+          style: 'destructive',
+          onPress: () =>
+            deleteExpense(item.id, { onError: showFailure(t('groupDetail.errors.deleteExpenseTitle')) }),
+        },
+      ]),
+    [deleteExpense, showFailure, t]
+  );
+  const confirmUndo = useCallback(
+    (item: SettlementItem) =>
+      Alert.alert(
+        t('groupDetail.undoPayment.title'),
+        t('groupDetail.undoPayment.message', { amount: formatCurrency(item.amount) }),
+        [
+          { text: t('common.cancel'), style: 'cancel' },
+          {
+            text: t('groupDetail.undoPayment.confirm'),
+            style: 'destructive',
+            onPress: () =>
+              undoSettlement(item.id, { onError: showFailure(t('groupDetail.errors.undoPaymentTitle')) }),
+          },
+        ]
+      ),
+    [undoSettlement, showFailure, t]
+  );
   const loadMore = () => {
     if (feed.hasNextPage && !feed.isFetchingNextPage && !feed.isFetchNextPageError) feed.fetchNextPage();
   };
@@ -64,6 +112,18 @@ export default function GroupDetailScreen() {
     headerStyle: { backgroundColor: colors.primary },
     headerTintColor: colors.onPrimary,
     headerTitleStyle: { ...font, fontWeight: '800' as const, color: colors.onPrimary },
+    headerRight: solo
+      ? undefined
+      : () => (
+          <Pressable
+            testID="group-members-open"
+            accessibilityRole="button"
+            accessibilityLabel={t('mobile.members.title')}
+            hitSlop={8}
+            onPress={() => router.push({ pathname: '/group-members', params: { groupId } })}>
+            <Icon sf="person.2" md="group" size={22} color={colors.onPrimary} />
+          </Pressable>
+        ),
   };
 
   // 403/404: deleted, left, removed or never ours (API_CONTRACT §7 #23).
@@ -137,9 +197,16 @@ export default function GroupDetailScreen() {
         keyExtractor={(item) => item.id}
         renderItem={({ item }: { item: FeedItem }) =>
           item.kind === 'expense' ? (
-            <ExpenseCard item={item} viewerId={viewerId ?? ''} expanded={expandedId === item.id} onToggle={toggle} />
+            <ExpenseCard
+              item={item}
+              viewerId={viewerId ?? ''}
+              expanded={expandedId === item.id}
+              onToggle={toggle}
+              onEdit={editExpense}
+              onDelete={confirmDelete}
+            />
           ) : (
-            <SettlementPill item={item} />
+            <SettlementPill item={item} onUndo={confirmUndo} />
           )
         }
         getItemType={(item) => item.kind}
@@ -161,6 +228,21 @@ export default function GroupDetailScreen() {
           />
         }
       />
+      {summary.data && viewerId && (
+        <View
+          style={[
+            styles.bar,
+            { paddingBottom: Math.max(insets.bottom, Spacing.three), backgroundColor: colors.surface, borderTopColor: colors.border },
+          ]}>
+          <Button
+            testID="group-add-expense"
+            title={solo ? t('soloExpenseModal.title') : t('groupDetail.addExpenseModal.title')}
+            icon={<Icon sf="plus" md="add" size={18} color={colors.onPrimary} />}
+            disabled={!online}
+            onPress={() => router.push({ pathname: '/expense', params: { groupId } })}
+          />
+        </View>
+      )}
     </View>
   );
 }
@@ -176,4 +258,5 @@ const styles = StyleSheet.create({
   skeleton: { gap: Spacing.two, paddingBottom: Spacing.three },
   separator: { height: Spacing.two },
   footer: { paddingVertical: Spacing.four, gap: Spacing.two, alignItems: 'center' },
+  bar: { paddingHorizontal: Spacing.three, paddingTop: Spacing.three, borderTopWidth: StyleSheet.hairlineWidth },
 });

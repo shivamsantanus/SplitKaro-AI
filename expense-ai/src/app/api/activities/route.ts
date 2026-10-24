@@ -188,7 +188,8 @@ export async function GET() {
       .slice(0, FEED_SIZE)
       .map((activity) => {
         const solo = soloSplit(activity);
-        const viewerActsAsPayer = solo !== null && actsAsPayer(solo.paidById);
+        // The actor entered every share on their own row, so they keep the full view (Q33: the adder edits it).
+        const viewerActsAsPayer = solo !== null && (actsAsPayer(solo.paidById) || activity.userId === user.id);
         const metadata = sanitizeMetadata(activity, user.id, viewerActsAsPayer);
         if (solo && !viewerActsAsPayer && activity.userId !== user.id && activity.userId !== solo.paidById) {
           return {

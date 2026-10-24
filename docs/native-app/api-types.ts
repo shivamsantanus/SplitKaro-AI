@@ -66,7 +66,13 @@ export type ApiErrorCode =
   // 400, group settlement with a former member: larger than the shown balance (or the balance is 0).
   | "FORMER_MEMBER_SETTLEMENT_TOO_LARGE"
   // 400, group settlement with a former member: moves the balance away from zero.
-  | "FORMER_MEMBER_SETTLEMENT_DIRECTION";
+  | "FORMER_MEMBER_SETTLEMENT_DIRECTION"
+  // 403, PUT/DELETE /api/expenses/:id (Phase 7, Q33): only the person who added it may change it.
+  | "EXPENSE_NOT_YOURS"
+  // 403, group settlement (Phase 7, Q29): you are neither the payer nor the receiver (guest rules: see GroupSettlementInput).
+  | "SETTLEMENT_NOT_PARTY"
+  // 403, DELETE /api/settlements/:id (Phase 7, Q31): you didn't record it and couldn't record it now.
+  | "SETTLEMENT_UNDO_FORBIDDEN";
 
 // Every app route's error body since Phase 3. Malformed, empty, non-object or over-256,000-byte JSON is
 // 400 "Invalid request body"; internal failures are 500 "Something went wrong"; a busy DB (lock wait over 5 s,
@@ -371,6 +377,9 @@ export interface ExpenseRow {
   // null = individual payment.
   groupId: UUID | null;
   paidById: UUID;
+  // Who added it (Phase 7). Present only on the individual-payment create and on PUT responses; null on rows
+  // saved before it was tracked. Lists and the feed never carry it: use canManage there.
+  createdById?: UUID | null;
 }
 
 export interface GroupDetailExpenseSplit {
@@ -383,9 +392,13 @@ export interface GroupDetailExpenseSplit {
 
 export interface GroupDetailExpense extends ExpenseRow {
   groupId: UUID;
-  // The payer may be an ex-member.
-  payer: NameOnlyRef;
+  // The payer may be an ex-member. isPlaceholder since Phase 7.
+  payer: NameOnlyRef & { isPlaceholder: boolean };
   splits: GroupDetailExpenseSplit[];
+  // Phase 7 (Q33): true when you may edit or delete it. That is the person who added it; for rows from before
+  // that was tracked, or whose adder has left the group, the payer; for a guest payer, any group admin.
+  // A true value can still be refused with 409 EXPENSE_HAS_FORMER_MEMBER.
+  canManage: boolean;
 }
 
 export interface GroupDetailSettlement {
@@ -395,8 +408,12 @@ export interface GroupDetailSettlement {
   groupId: UUID;
   payerId: UUID;
   receiverId: UUID;
-  payer: UserNameRef;
-  receiver: UserNameRef;
+  // isPlaceholder since Phase 7.
+  payer: ParticipantRef;
+  receiver: ParticipantRef;
+  // Phase 7 (Q31): true when you may undo it (DELETE /api/settlements/:id): you recorded it, you are its payer or
+  // receiver, or a guest is on one side and you are an admin.
+  canUndo: boolean;
 }
 
 export interface GroupDebt {
@@ -454,9 +471,12 @@ export interface SoloDetailExpenseSplit {
 export interface SoloDetailExpense extends ExpenseRow {
   groupId: null;
   payer: SoloParticipant;
-  // True when you paid, or the payer is a guest you created. Only then may you edit it.
+  // True when you paid, or the payer is a guest you created.
   youActAsPayer: boolean;
-  // Only your own split when youActAsPayer is false; amount is still the full total.
+  // Phase 7 (Q33): true when you may edit or delete it: you added it, or, for rows from before that was
+  // tracked, youActAsPayer. When true, splits holds every share.
+  canManage: boolean;
+  // Only your own split when both youActAsPayer and canManage are false; amount is still the full total.
   splits: SoloDetailExpenseSplit[];
 }
 
@@ -469,6 +489,8 @@ export interface SoloDetailSettlement {
   receiverId: UUID;
   payer: SoloSettlementParticipant;
   receiver: SoloSettlementParticipant;
+  // Always true: you are one side, and either side may undo it (Phase 7, Q31).
+  canUndo: true;
 }
 
 export interface SoloDebtSummary {
@@ -686,8 +708,8 @@ export interface IndividualExpenseInput {
 export type ExpenseInput = GroupExpenseInput | IndividualExpenseInput;
 export type CreateExpenseResponse = ExpenseRow;
 
-// groupId is ignored by the server. No idempotency key. A group expense involving a former member is
-// 409 EXPENSE_HAS_FORMER_MEMBER; an individual payment can be edited only by its acting payer.
+// groupId is ignored by the server. No idempotency key. Only the person who added it may edit it (canManage;
+// else 403 EXPENSE_NOT_YOURS). A group expense involving a former member is 409 EXPENSE_HAS_FORMER_MEMBER.
 export interface ExpenseUpdateInput {
   amount: number;
   // An unchanged legacy description (equal after trimming) is kept as stored, even over 200 characters.
@@ -702,7 +724,7 @@ export interface ExpenseUpdateInput {
 }
 
 export type UpdateExpenseResponse = ExpenseRow;
-// Individual payments: acting payer only (403 "Only the payer can delete this payment").
+// Same rule as edit (canManage; else 403 EXPENSE_NOT_YOURS). A 404 after a retry means it is already gone.
 export type DeleteExpenseResponse = MessageResponse;
 
 export interface GroupExpenseSplit {
@@ -734,9 +756,10 @@ export interface LegacyGroupExpenseInput {
 
 // ---------- Settlements ----------
 
-// Any current member may record a payment between two members. At most one side may be a former member, and then
-// the amount is capped at the balance shown for them (400 FORMER_MEMBER_SETTLEMENT_TOO_LARGE / _DIRECTION).
-// Non-members get 404 "Group not found".
+// Phase 7 (Q29): only the payer or the receiver may record it. With a guest on one side, the other side or a group
+// admin; between two guests, an admin. Anyone else gets 403 SETTLEMENT_NOT_PARTY. At most one side may be a former
+// member, and then the amount is capped at the balance shown for them (400 FORMER_MEMBER_SETTLEMENT_TOO_LARGE /
+// _DIRECTION). Non-members get 404 "Group not found".
 export interface GroupSettlementInput {
   groupId: UUID;
   amount: number;
@@ -779,6 +802,12 @@ export interface SoloSettlement {
 }
 
 export type CreateSettlementResponse = GroupSettlement | SoloSettlement;
+
+// DELETE /api/settlements/:settlementId (Phase 7, Q31): undo a payment; balances recompute from the ledger.
+// Allowed when canUndo is true; otherwise 403 SETTLEMENT_UNDO_FORBIDDEN. A missing payment, or one you can't
+// see, is 404 "Payment not found" (after a retry, that means it is already gone). Allowed when one side has
+// left the group: their balance reopens on the "(left)" row.
+export type DeleteSettlementResponse = MessageResponse;
 
 // createdAt desc.
 export type GroupSettlementsResponse = GroupSettlement[];
@@ -1328,6 +1357,7 @@ export interface ApiEndpoints {
   "POST /api/groups/:groupId/expenses": { params: { groupId: UUID }; body: LegacyGroupExpenseInput; response: CreateExpenseResponse };
 
   "POST /api/settlements": { body: SettlementInput; response: CreateSettlementResponse };
+  "DELETE /api/settlements/:settlementId": { params: { settlementId: UUID }; response: DeleteSettlementResponse };
   "GET /api/groups/:groupId/settlements": { params: { groupId: UUID }; response: GroupSettlementsResponse };
   // Legacy twin of POST /api/settlements with groupId; prefer that one.
   "POST /api/groups/:groupId/settlements": { params: { groupId: UUID }; body: LegacyGroupSettlementInput; response: GroupSettlement };

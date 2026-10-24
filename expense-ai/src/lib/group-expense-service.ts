@@ -194,6 +194,7 @@ export const groupExpenseService = {
             category,
             groupId: input.groupId,
             paidById: payerUserId,
+            createdById: input.requesterId,
             transactionDate: transactionDate ?? new Date(),
           },
           select: {

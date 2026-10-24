@@ -355,6 +355,50 @@ scrolled through. A 403/404 shows "Group not available" (deleted, left or not yo
 - Money colours follow Q24: what you owe is rose, never orange, and owed is emerald, never the accent.
 - Amounts use lakh grouping everywhere (`₹4,32,135`); the web's groups page uses the browser's grouping.
 - Groups are sorted by name, with Individual Payments last; the server's order is undefined.
-- Settle buttons, add member, settings and the add-expense bar arrive with Phase 7. The
-  simplify switch is live (admins only), because the plan puts it with the balances.
+- The simplify switch is live (admins only), because the plan puts it with the balances.
 - The Groups tab's Activity and People segments arrive with Phase 8 (activity feed, friends).
+
+## 10. Money screens (Phase 7)
+
+### Routes (all in the `(app)` stack, above the tabs)
+
+| Route | What | Opened from |
+|---|---|---|
+| `/new-group` | Create a group (modal) | Groups tab, "Create Group" |
+| `/expense?groupId=<id>[&expenseId=<id>]` | Add or edit an expense; `groupId=solo-transactions` is an individual payment (modal) | the group's bottom bar, an expanded expense card's Edit, Groups tab "Individual Payment" |
+| `/settle?groupId&payerId&receiverId&payerName&receiverName&amount[&cap&formerName]` | Record a payment, with the receiver's UPI ID and Copy when you pay (modal) | a balance chip; for admins, a guest row in Who Owes Whom |
+| `/group-members?groupId=<id>` | Members, add by email, add guests (admins), a guest's balances with Mark settled (admins), leave | the people icon in the group header |
+
+Edit reads the row from the feed already loaded (`["group",id,"feed"]`), once, so a background refetch can't swap it
+mid-edit. Delete (expense) and undo (payment) are confirmed with a native `Alert` on the group screen.
+
+### Rules the screens follow (the server enforces all of them)
+
+- **Who may change what comes from the server** (Phase 7): Edit/Delete only when an expense's `canManage` is true
+  (Q33: the person who added it), and a payment pill is tappable to undo only when `canUndo` is true (Q31).
+- **Payments are recorded by their payer or receiver** (Q29), so Settle lives on your own balance chips. A guest
+  can't sign in: admins record a guest's side, from Who Owes Whom or the members screen.
+- **Idempotency:** every create sends an `Idempotency-Key`, one per logical submission (`useSubmitKey`), reused on
+  retry and replaced only after a success or a 422 `IDEMPOTENCY_KEY_REUSED`. Buttons also guard double taps
+  synchronously. A retried DELETE that gets 404 counts as done.
+- **Money in whole paise:** `src/lib/money.ts` parses typed amounts (more than two decimals is refused, not
+  rounded), applies the ₹10 crore cap, and builds equal splits whose leftover paise go to the payer, as the server
+  does. Custom splits must add up exactly before the form sends them.
+- **Dates:** the date picker is `@expo/ui`'s drop-in `DateTimePicker` (no extra native module); the form sends the
+  chosen local day as `YYYY-MM-DD`, and an edit reopens a stored `transactionDate` as its UTC day.
+- **Server validation errors show inline** under the field they name (`components/expense/form-errors.ts`); anything
+  else is a banner at the top of the form.
+- **UPI IDs** are copied with `expo-clipboard` marked sensitive (no clipboard preview on Android 13+). Native UPI
+  intents are Phase 10.
+- **The AI draft** ("Describe it") fills the form from `POST /api/groups/:id/parse`; nothing is saved until Save.
+- **Keyboard:** Android draws edge to edge (RN 0.88), so the window doesn't shrink for the keyboard. Every form screen
+  wraps its content in `KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={useHeaderHeight()}` (from
+  `expo-router/react-navigation`); without it, buttons and lower fields sit under the keyboard (found on a Redmi 9).
+
+### Pieces
+
+| Piece | File |
+|---|---|
+| Mutations (create group, save/delete expense, record/undo payment, add member/guest, leave, solo guest, parse) | `src/hooks/mutations/use-ledger-mutations.ts` |
+| One idempotency key per submission | `src/hooks/use-submit-key.ts` |
+| Group and individual expense forms, category picker, date field, error routing | `src/components/expense/` |

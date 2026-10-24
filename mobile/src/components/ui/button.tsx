@@ -5,7 +5,7 @@ import { Text, type TextTone } from '@/components/ui/text';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
 
-type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
+type Variant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'dangerGhost';
 
 type Props = {
   title: string;
@@ -23,6 +23,7 @@ const LABEL_TONE: Record<Variant, TextTone> = {
   secondary: 'default',
   ghost: 'primary',
   danger: 'onPrimary',
+  dangerGhost: 'danger',
 };
 
 export function Button({
@@ -43,6 +44,7 @@ export function Button({
     secondary: { backgroundColor: colors.surface, borderColor: colors.borderStrong, borderWidth: StyleSheet.hairlineWidth },
     ghost: { backgroundColor: 'transparent' },
     danger: { backgroundColor: colors.danger },
+    dangerGhost: { backgroundColor: 'transparent' },
   }[variant];
   const labelTone = LABEL_TONE[variant];
 
@@ -62,7 +64,7 @@ export function Button({
         (pressed || inactive) && styles.dimmed,
       ]}>
       {loading ? (
-        <ActivityIndicator color={variant === 'secondary' ? colors.text : variant === 'ghost' ? colors.primaryText : colors.onPrimary} />
+        <ActivityIndicator color={variant === 'secondary' ? colors.text : variant === 'ghost' ? colors.primaryText : variant === 'dangerGhost' ? colors.danger : colors.onPrimary} />
       ) : icon ? (
         <View>{icon}</View>
       ) : null}

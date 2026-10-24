@@ -150,7 +150,7 @@ export default async function run() {
   check("admin can add by email to an unarchived group -> 201",
     adminAddOpen.status === 201 && role(g6, outsider.id) === "MEMBER", show(adminAddOpen));
 
-  // Solo payments: non-payers only see their own split, so only the payer may edit one.
+  // Solo payments: only whoever added one may edit it (Q33); here that is the payer.
   const [sa, sb, sc] = await Promise.all(["perm-solo-a", "perm-solo-b", "perm-solo-c"].map((t) => makeUser(t)));
   const soloBody = (description, splits) => ({ groupId: null, amount: 900, description, paidById: sa.id, splits });
   const trio = [sa, sb, sc].map((u) => ({ userId: u.id, amount: 300 }));
@@ -163,16 +163,17 @@ export default async function run() {
   const splitsBefore = soloSplits();
   const rowBefore = soloRow();
   const putSolo = (actor, body) => call(`/api/expenses/${soloId}`, { method: "PUT", bearer: actor.token, body });
-  const onlyPayer = (r) => r.status === 403 && r.json?.message === "Only the payer can edit this payment";
+  const notYours = (r) =>
+    r.status === 403 && r.json?.code === "EXPENSE_NOT_YOURS" && r.json?.message === "Only the person who added this expense can change it";
 
   const bShrink = await putSolo(sb, { amount: 300, description: "mine only", paidById: sa.id, splits: [{ userId: sb.id, amount: 300 }] });
-  check("non-payer PUT with only their own split -> 403 'Only the payer can edit this payment'", onlyPayer(bShrink), show(bShrink));
+  check("non-payer PUT with only their own split -> 403 EXPENSE_NOT_YOURS", notYours(bShrink), show(bShrink));
   const bTakeAll = await putSolo(sb, soloBody("all mine", [{ userId: sb.id, amount: 900 }]));
-  check("non-payer PUT taking the whole amount -> 403", onlyPayer(bTakeAll), show(bTakeAll));
+  check("non-payer PUT taking the whole amount -> 403 EXPENSE_NOT_YOURS", notYours(bTakeAll), show(bTakeAll));
   const bRename = await putSolo(sb, soloBody("renamed by b", trio));
-  check("non-payer description-only PUT -> 403", onlyPayer(bRename), show(bRename));
+  check("non-payer description-only PUT -> 403 EXPENSE_NOT_YOURS", notYours(bRename), show(bRename));
   const bMalformed = await call(`/api/expenses/${soloId}`, { method: "PUT", bearer: sb.token, rawBody: "{" });
-  check("non-payer PUT is refused before body validation -> 403", onlyPayer(bMalformed), show(bMalformed));
+  check("non-payer PUT is refused before body validation -> 403 EXPENSE_NOT_YOURS", notYours(bMalformed), show(bMalformed));
   check("payer's three splits are unchanged after non-payer edits", soloSplits() === splitsBefore && splitsBefore.split(",").length === 3,
     `${soloSplits()} vs ${splitsBefore}`);
   check("solo payment amount and description unchanged after non-payer edits", soloRow() === rowBefore, `${soloRow()} vs ${rowBefore}`);
@@ -187,7 +188,7 @@ export default async function run() {
   check("payer can drop a participant -> 200", aDropC.status === 200, show(aDropC));
   check("removed participant's cached ledger no longer shows the payment", (await inLedger(sc)) === false);
 
-  // A guest cannot sign in, so the guest's owner acts as the payer of what the guest paid.
+  // A guest cannot sign in; here the guest's owner adds what the guest paid, so the owner edits it.
   const [go, gr] = await Promise.all(["perm-guest-owner", "perm-guest-real"].map((t) => makeUser(t)));
   const guestRes = await call("/api/solo/guests", { method: "POST", bearer: go.token, body: { name: `Perm guest ${RUN}` } });
   const guestId = guestRes.json?.guest?.id;
@@ -206,7 +207,7 @@ export default async function run() {
   check("guest's owner can edit a payment the guest paid -> 200", ownerDuo.status === 200 && ownerDuo.json?.paidById === guestId, show(ownerDuo));
   const trioBefore = splitsOf(guestTrio.json?.id);
   const realPut = await putGuest(gr, guestTrio.json?.id, guestBody(`guest trio by real ${RUN}`, trioSplits));
-  check("a real participant cannot edit a guest-paid payment -> 403 'Only the payer can edit this payment'", onlyPayer(realPut), show(realPut));
+  check("a real participant cannot edit a guest-paid payment the owner added -> 403 EXPENSE_NOT_YOURS", notYours(realPut), show(realPut));
   check("guest-paid payment's splits unchanged after the real participant's attempt", splitsOf(guestTrio.json?.id) === trioBefore, splitsOf(guestTrio.json?.id));
   const ownerTrio = await putGuest(go, guestTrio.json?.id, guestBody(`guest trio edited ${RUN}`, trioSplits));
   check("guest's owner edit keeps all three splits -> 200", ownerTrio.status === 200 && splitsOf(guestTrio.json?.id) === trioBefore, `${show(ownerTrio)} ${splitsOf(guestTrio.json?.id)}`);

@@ -12,6 +12,7 @@ import {
 } from "@/lib/group-ledger";
 import { GROUP_NOT_FOUND } from "@/lib/group-expense-service";
 import { displayName } from "@/lib/users";
+import { canRecordGroupSettlement, isGroupAdminRole, settlementNotPartyError } from "@/lib/entry-permissions";
 import { parseMoney } from "@/lib/validation";
 
 export const NOT_GROUP_MEMBERS_MESSAGE = "Payer and receiver must both be members of this group";
@@ -169,13 +170,27 @@ async function recordSettlement(
       },
       select: {
         userId: true,
+        role: true,
       },
     });
     const memberIds = new Set(memberships.map((membership) => membership.userId));
+    const requester = memberships.find((membership) => membership.userId === input.requesterId);
 
     // Same answer as a missing group, so an outsider can't probe which group ids exist.
-    if (!memberIds.has(input.requesterId)) {
+    if (!requester) {
       throw new RequestError(GROUP_NOT_FOUND, 404);
+    }
+
+    // Only this group's guests (removed ones keep placeholderGroupId), so the answer says nothing about ids elsewhere.
+    // Any other id counts as a person here, and the membership checks below reject it if it isn't in the group.
+    const guests = await tx.user.findMany({
+      where: { id: { in: [payerId, receiverId] }, isPlaceholder: true, placeholderGroupId: input.groupId },
+      select: { id: true },
+    });
+    const guestIds = new Set(guests.map((guest) => guest.id));
+    const party = (id: string) => ({ id, isPlaceholder: guestIds.has(id) });
+    if (!canRecordGroupSettlement(party(payerId), party(receiverId), input.requesterId, isGroupAdminRole(requester.role))) {
+      throw settlementNotPartyError();
     }
 
     const payerIsMember = memberIds.has(payerId);
@@ -202,6 +217,7 @@ async function recordSettlement(
         groupId: input.groupId,
         payerId,
         receiverId,
+        createdById: input.requesterId,
       },
       select: {
         id: true,

@@ -86,9 +86,12 @@ async function regressions() {
   check("regression: group expense without splits -> 201, equal split 30/30/30 among current members",
     r3.status === 201 && splitsOf(r3.json?.id) === expect([[a, 30], [b, 30], [c, 30]]), `${r3.status} ${splitsOf(r3.json?.id)}`);
 
-  const r4 = await call(`/api/expenses/${r1.json?.id}`, { method: "PUT", bearer: b.token, body: { amount: 120, description: `${d1}-ed`, category: "FOOD", splits: [{ userId: a.id, amount: 60 }, { userId: b.id, amount: 60 }] } });
+  const r4b = await call(`/api/expenses/${r1.json?.id}`, { method: "PUT", bearer: b.token, body: { amount: 120, description: `${d1}-b`, category: "FOOD" } });
+  check("regression: a member who did not add the expense edits it -> 403 EXPENSE_NOT_YOURS, row unchanged",
+    r4b.status === 403 && r4b.json?.code === "EXPENSE_NOT_YOURS" && sql(`select amount || '|' || description from "Expense" where id=${q(r1.json?.id)}`) === `100|${d1}`, `${r4b.status} ${r4b.text.slice(0, 120)}`);
+  const r4 = await call(`/api/expenses/${r1.json?.id}`, { method: "PUT", bearer: a.token, body: { amount: 120, description: `${d1}-ed`, category: "FOOD", splits: [{ userId: a.id, amount: 60 }, { userId: b.id, amount: 60 }] } });
   const row4 = sql(`select amount || '|' || description from "Expense" where id=${q(r1.json?.id)}`);
-  check("regression: member edits a group expense among current members -> 200, stored amount/description/splits updated",
+  check("regression: the adder edits a group expense among current members -> 200, stored amount/description/splits updated",
     r4.status === 200 && row4 === `120|${d1}-ed` && splitsOf(r1.json?.id) === expect([[a, 60], [b, 60]]), `${r4.status} ${row4}`);
 
   const r5 = await post(b, "/api/settlements", { amount: 25, groupId: g, payerId: b.id, receiverId: a.id });
@@ -104,11 +107,14 @@ async function regressions() {
   const row7 = num(`select count(*) from "Settlement" where "groupId"=${q(g)} and "payerId"=${q(c.id)} and amount=7`);
   check("regression: legacy POST /api/groups/:id/settlements valid -> 201, one row", r7.status === 201 && row7 === 1, `${r7.status} ${row7}`);
 
-  const r8 = await del(c, `/api/expenses/${r3.json?.id}`);
+  const r8x = await del(c, `/api/expenses/${r3.json?.id}`);
+  check("regression: a member who did not add the expense deletes it -> 403 EXPENSE_NOT_YOURS, row kept",
+    r8x.status === 403 && r8x.json?.code === "EXPENSE_NOT_YOURS" && num(`select count(*) from "Expense" where id=${q(r3.json?.id)}`) === 1, `${r8x.status}`);
+  const r8 = await del(b, `/api/expenses/${r3.json?.id}`);
   const acts8 = num(`select count(*) from "Activity" where type='EXPENSE_DELETED' and "groupId"=${q(g)} and metadata->>'description'=${q(d3)}`);
-  check("regression: member deletes a group expense -> 200, row gone, one EXPENSE_DELETED activity",
+  check("regression: the adder deletes a group expense -> 200, row gone, one EXPENSE_DELETED activity",
     r8.status === 200 && num(`select count(*) from "Expense" where id=${q(r3.json?.id)}`) === 0 && acts8 === 1, `${r8.status} acts=${acts8}`);
-  const r8b = await del(c, `/api/expenses/${r3.json?.id}`);
+  const r8b = await del(b, `/api/expenses/${r3.json?.id}`);
   check("regression: deleting the same expense again -> 404", r8b.status === 404, `${r8b.status}`);
   const r8c = await call(`/api/expenses/${r3.json?.id}`, { method: "PUT", bearer: b.token, body: { amount: 40, description: "x" } });
   check("regression: PUT on a deleted expense -> 404", r8c.status === 404, `${r8c.status}`);
@@ -377,11 +383,11 @@ async function expenseRaces() {
     for (let i = 0; i < M; i++) {
       const desc = `cc-exdel-${i}-${RUN}`;
       const id = await newExpense(desc);
-      pairs.push(pair(await Promise.all([del(a, `/api/expenses/${id}`), del(b, `/api/expenses/${id}`)])));
+      pairs.push(pair(await Promise.all([del(a, `/api/expenses/${id}`), del(a, `/api/expenses/${id}`)])));
       if (num(`select count(*) from "Activity" where type='EXPENSE_DELETED' and "groupId"=${q(g)} and metadata->>'description'=${q(desc)}`) !== 1) badActs++;
       if (num(`select count(*) from "Expense" where id=${q(id)}`) !== 0) left++;
     }
-    check(`${F}: two members DELETE the same group expense at once -> one 200 and one 404, never 500 (${M}/${M})`, pairs.every((p) => p === "200,404"), JSON.stringify(tally(pairs)));
+    check(`${F}: the adder DELETEs the same group expense twice at once -> one 200 and one 404, never 500 (${M}/${M})`, pairs.every((p) => p === "200,404"), JSON.stringify(tally(pairs)));
     check(`${F}: concurrent group expense DELETE -> exactly one EXPENSE_DELETED activity (${M}/${M})`, badActs === 0, `iterationsWithWrongCount=${badActs}/${M}`);
     check(`${F}: concurrent group expense DELETE -> expense row gone`, left === 0, `left=${left}`);
   }
@@ -393,7 +399,7 @@ async function expenseRaces() {
       const edited = `cc-exput-ed-${i}-${RUN}`;
       const id = await newExpense(desc);
       const [p, d] = await Promise.all([
-        call(`/api/expenses/${id}`, { method: "PUT", bearer: b.token, body: { amount: 40, description: edited, category: "FOOD" } }),
+        call(`/api/expenses/${id}`, { method: "PUT", bearer: a.token, body: { amount: 40, description: edited, category: "FOOD" } }),
         del(a, `/api/expenses/${id}`),
       ]);
       pst.push(p.status); dst.push(d.status);
@@ -416,13 +422,13 @@ async function expenseRaces() {
       const id = await newExpense(`cc-exputs-${i}-${RUN}`);
       const rs = await Promise.all([
         call(`/api/expenses/${id}`, { method: "PUT", bearer: a.token, body: { amount: 60, description: "A edit", category: "FOOD", splits: [{ userId: a.id, amount: 60 }] } }),
-        call(`/api/expenses/${id}`, { method: "PUT", bearer: b.token, body: { amount: 90, description: "B edit", category: "FOOD", splits: [{ userId: b.id, amount: 45 }, { userId: c.id, amount: 45 }] } }),
+        call(`/api/expenses/${id}`, { method: "PUT", bearer: a.token, body: { amount: 90, description: "B edit", category: "FOOD", splits: [{ userId: b.id, amount: 45 }, { userId: c.id, amount: 45 }] } }),
       ]);
       st.push(...rs.map((r) => r.status));
       const [amt, sum] = sql(`select e.amount || '|' || (select coalesce(sum(s.amount),0) from "ExpenseSplit" s where s."expenseId"=e.id) from "Expense" e where e.id=${q(id)}`).split("|").map(Number);
       if (Math.abs(amt - sum) > 0.005) bad++;
     }
-    check("expense-put-race (regression): two concurrent PUTs -> both 200 and stored splits always sum to the amount",
+    check("expense-put-race (regression): two concurrent PUTs by the adder -> both 200 and stored splits always sum to the amount",
       st.every((s) => s === 200) && bad === 0, `${JSON.stringify(tally(st))} inconsistent=${bad}`);
   }
 }

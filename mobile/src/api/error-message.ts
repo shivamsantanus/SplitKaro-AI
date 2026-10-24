@@ -15,6 +15,9 @@ const CODE_KEYS: Record<string, TranslationKey> = {
   EXPENSE_HAS_FORMER_MEMBER: 'apiErrors.expenseHasFormerMember',
   FORMER_MEMBER_SETTLEMENT_TOO_LARGE: 'groupDetail.errors.formerMemberTooLarge',
   FORMER_MEMBER_SETTLEMENT_DIRECTION: 'groupDetail.errors.formerMemberDirection',
+  EXPENSE_NOT_YOURS: 'apiErrors.expenseNotYours',
+  SETTLEMENT_NOT_PARTY: 'apiErrors.settlementNotParty',
+  SETTLEMENT_UNDO_FORBIDDEN: 'apiErrors.settlementUndoForbidden',
 };
 
 // MEMBER_UNSETTLED keeps two different messages (leave vs remove), so it is matched by text here.
@@ -34,8 +37,6 @@ const MESSAGE_KEYS: Record<string, TranslationKey> = {
   "Some of these people haven't signed up yet": 'apiErrors.peopleNotSignedUp',
   'This person is already in this group': 'apiErrors.personAlreadyInGroup',
   'Some of these people are already in this group': 'apiErrors.peopleAlreadyInGroup',
-  'Only the payer can edit this payment': 'apiErrors.onlyPayerCanEdit',
-  'Only the payer can delete this payment': 'apiErrors.onlyPayerCanDelete',
   'Enter a valid email address': 'apiErrors.invalidEmail',
   "You can't add yourself": 'apiErrors.cantAddYourself',
   // Everywhere except the email lookup this means the caller's own account is gone.
@@ -69,6 +70,7 @@ const MESSAGE_KEYS: Record<string, TranslationKey> = {
   'At least one name is required': 'apiErrors.namesRequired',
   'Names must be a list': 'apiErrors.namesRequired',
   'Expense not found': 'apiErrors.expenseNotFound',
+  'Payment not found': 'apiErrors.paymentNotFound',
   'Transaction not found': 'apiErrors.transactionNotFound',
   'Member not found': 'apiErrors.memberNotFound',
   'Member not found in this group': 'apiErrors.memberNotFound',

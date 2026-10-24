@@ -328,6 +328,8 @@ async function tgGroupSave(r, groupEvents) {
     check("tg gsave clears group detail + groups list caches for every member", cleared.every((x) => x === 0), `exists ${cleared.join(",")}`);
     check("tg gsave publishes EXPENSE_ADDED on group:<groupId>", groupEvents(groupId, "EXPENSE_ADDED") >= 1, `events ${groupEvents(groupId, "EXPENSE_ADDED")}`);
     check("tg gsave writes exactly 1 EXPENSE_ADDED activity", activityCount(groupId) === 1, `activities ${activityCount(groupId)}`);
+    const tgCreator = rows[0] ? sql(`select coalesce("createdById", 'NULL') from "Expense" where id = ${q(rows[0].id)}`) : "";
+    check("tg gsave stores createdById = the linked user", tgCreator === owner.id, tgCreator);
     check("tg gsave consumes the group draft", (await r.exists(`tg:gpend:${chatId}`)) === 0);
   }
   {
@@ -433,6 +435,8 @@ async function waSaves(r, groupEvents) {
     check("wa gsave 100 among 3 -> exact equal splits 33.34/33.33/33.33", exactEqualSplits(splits, 100, 3), `splits ${splits.join(",")}`);
     check("wa gsave clears the group detail cache", (await r.exists(`group:${groupId}:${owner.id}`)) === 0);
     check("wa gsave publishes EXPENSE_ADDED on group:<groupId>", groupEvents(groupId, "EXPENSE_ADDED") >= 1, `events ${groupEvents(groupId, "EXPENSE_ADDED")}`);
+    const waCreator = rows[0] ? sql(`select coalesce("createdById", 'NULL') from "Expense" where id = ${q(rows[0].id)}`) : "";
+    check("wa gsave stores createdById = the linked user", waCreator === owner.id, waCreator);
 
     const desc2 = `wag-race-${RUN}`;
     await r.setEx(`wa:gpend:${phone}`, 300, gpend(groupId, desc2, 45));

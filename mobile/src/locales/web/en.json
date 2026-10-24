@@ -336,7 +336,15 @@
       "addMember": "Couldn't add the member.",
       "addGuests": "Couldn't add the guests.",
       "loadBalancesTitle": "Couldn't Load Balances",
-      "loadBalances": "The guest's balances could not be loaded."
+      "loadBalances": "The guest's balances could not be loaded.",
+      "undoPaymentTitle": "Couldn't Undo Payment",
+      "undoPayment": "The payment could not be undone."
+    },
+    "undoPayment": {
+      "button": "Undo payment",
+      "title": "Undo this payment?",
+      "message": "This removes the {amount} payment, and the amounts owed go back to what they were before it.",
+      "confirm": "Undo Payment"
     }
   },
 
@@ -493,6 +501,7 @@
     "networkTitle": "Couldn't Reach the Server",
     "network": "We couldn't turn that into an expense suggestion right now. You can try again or type it manually."
   },
+
   "messageModal": {
     "title": "Add from Message",
     "idle": {
@@ -636,8 +645,6 @@
     "peopleNotSignedUp": "Some of these people haven't signed up yet.",
     "personAlreadyInGroup": "This person is already in this group.",
     "peopleAlreadyInGroup": "Some of these people are already in this group.",
-    "onlyPayerCanEdit": "Only the payer can edit this payment.",
-    "onlyPayerCanDelete": "Only the payer can delete this payment.",
     "invalidEmail": "Enter a valid email address.",
     "cantAddYourself": "You can't add yourself.",
     "userNotFound": "No one has signed up with that email yet.",
@@ -700,7 +707,11 @@
       "groupName": "Group name",
       "name": "Name",
       "transactions": "Transactions"
-    }
+    },
+    "expenseNotYours": "Only the person who added this expense can change it.",
+    "settlementNotParty": "Only the payer or the receiver can record this payment.",
+    "settlementUndoForbidden": "Only the person who recorded this payment, its payer or its receiver can undo it.",
+    "paymentNotFound": "This payment no longer exists."
   },
 
   "linkChat": {

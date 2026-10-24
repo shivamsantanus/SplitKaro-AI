@@ -4,6 +4,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import type { GroupFeedItem, SoloFeedItem } from '@/api/types';
 import { CategoryIcon } from '@/components/category-icon';
 import { AmountText } from '@/components/ui/amount-text';
+import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { useLanguage } from '@/i18n/language-context';
@@ -21,10 +22,13 @@ type ExpenseProps = {
   viewerId: string;
   expanded: boolean;
   onToggle: (id: string) => void;
+  // Shown only when the server says you may change it (canManage, Q33: the person who added it).
+  onEdit: (item: ExpenseItem) => void;
+  onDelete: (item: ExpenseItem) => void;
 };
 
 // The web's expense card (groups/[groupId]/page.tsx), with Q24's colours: what you owe is rose, not orange.
-export const ExpenseCard = memo(function ExpenseCard({ item, viewerId, expanded, onToggle }: ExpenseProps) {
+export const ExpenseCard = memo(function ExpenseCard({ item, viewerId, expanded, onToggle, onEdit, onDelete }: ExpenseProps) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const userShare = item.splits.find((split) => split.userId === viewerId)?.amount ?? 0;
@@ -121,13 +125,39 @@ export const ExpenseCard = memo(function ExpenseCard({ item, viewerId, expanded,
               );
             })}
           </View>
+          {item.canManage && (
+            <View style={styles.actions}>
+              <Button
+                testID={`feed-expense-edit-${item.id}`}
+                title={t('common.edit')}
+                variant="secondary"
+                size="sm"
+                icon={<Icon sf="pencil" md="edit" size={16} />}
+                onPress={() => onEdit(item)}
+              />
+              <Button
+                testID={`feed-expense-delete-${item.id}`}
+                title={t('common.delete')}
+                variant="dangerGhost"
+                size="sm"
+                icon={<Icon sf="trash" md="delete" size={16} color={colors.danger} />}
+                onPress={() => onDelete(item)}
+              />
+            </View>
+          )}
         </View>
       )}
     </View>
   );
 });
 
-export const SettlementPill = memo(function SettlementPill({ item }: { item: SettlementItem }) {
+type SettlementProps = {
+  item: SettlementItem;
+  // Called only when canUndo (Q31: the recorder, the payer, the receiver, or an admin for a guest's payment).
+  onUndo: (item: SettlementItem) => void;
+};
+
+export const SettlementPill = memo(function SettlementPill({ item, onUndo }: SettlementProps) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const someone = t('groupDetail.someone');
@@ -135,7 +165,15 @@ export const SettlementPill = memo(function SettlementPill({ item }: { item: Set
 
   return (
     <View testID={`feed-settlement-${item.id}`} style={styles.pillRow}>
-      <View style={[styles.pill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+      <Pressable
+        testID={`feed-settlement-undo-${item.id}`}
+        disabled={!item.canUndo}
+        accessibilityRole={item.canUndo ? 'button' : undefined}
+        accessibilityLabel={`${text}, ${formatCurrency(item.amount)}`}
+        accessibilityHint={item.canUndo ? t('groupDetail.undoPayment.button') : undefined}
+        onPress={() => onUndo(item)}
+        android_ripple={item.canUndo ? { color: colors.border } : undefined}
+        style={[styles.pill, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <View style={[styles.check, { backgroundColor: colors.positiveStrong }]}>
           <Icon sf="checkmark" md="check" size={12} color={colors.onPrimary} />
         </View>
@@ -146,7 +184,8 @@ export const SettlementPill = memo(function SettlementPill({ item }: { item: Set
         <Text variant="caption" tone="muted">
           {formatShortDate(item.createdAt, t)}
         </Text>
-      </View>
+        {item.canUndo && <Icon sf="arrow.uturn.backward" md="undo" size={14} color={colors.textMuted} />}
+      </Pressable>
     </View>
   );
 });
@@ -159,6 +198,7 @@ const styles = StyleSheet.create({
   trailing: { alignItems: 'flex-end', gap: Spacing.half },
   splits: { borderTopWidth: StyleSheet.hairlineWidth, padding: Spacing.three, gap: Spacing.two },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
   chip: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -89,6 +89,7 @@ export async function POST(req: Request) {
             groupId: null,
             payerId: soloPayerId,
             receiverId: soloReceiverId,
+            createdById: user.id,
           },
           include: {
             payer: { select: { id: true, name: true } },

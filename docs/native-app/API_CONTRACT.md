@@ -100,6 +100,9 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 | `MEMBER_UNSETTLED` | 400 | leave: `You can only leave after all your balances in this group are settled.`; remove: `A member can only be removed after all of their balances in this group are settled.` (unchanged messages) | `POST .../leave`, `DELETE .../members/:memberId` |
 | `FORMER_MEMBER_SETTLEMENT_TOO_LARGE` | 400 | `This payment is more than the balance with someone who left the group` | group settlement create (§2.2E) |
 | `FORMER_MEMBER_SETTLEMENT_DIRECTION` | 400 | `This payment goes the wrong way for the balance with someone who left the group` | group settlement create |
+| `EXPENSE_NOT_YOURS` | 403 | `Only the person who added this expense can change it` | expense PUT/DELETE (Phase 7) |
+| `SETTLEMENT_NOT_PARTY` | 403 | `Only the payer or the receiver can record this payment` | group settlement create (Phase 7) |
+| `SETTLEMENT_UNDO_FORBIDDEN` | 403 | `Only the person who recorded this payment, its payer or its receiver can undo it` | settlement DELETE (Phase 7) |
 
 | Status | Meaning |
 |---|---|
@@ -320,11 +323,12 @@ One set of rules for every expense, settlement, personal-transaction, group-name
 | POST | `/api/groups/:groupId/leave` | Leave a group | 200 message | Must be settled (§1.11); clears group caches, including yours |
 | POST | `/api/groups/:groupId/parse` | Text to expense draft (AI) | 200 `{suggestion}` | Members only; 1000 chars; rate-limited |
 | POST | `/api/expenses` | Create a group or individual expense | 201 `ExpenseRow` | **Use this one**; idempotency key |
-| PUT | `/api/expenses/:expenseId` | Edit an expense | 200 `ExpenseRow` | An omitted `category` is kept |
-| DELETE | `/api/expenses/:expenseId` | Delete an expense | 200 message | Individual payments: payer only |
+| PUT | `/api/expenses/:expenseId` | Edit an expense | 200 `ExpenseRow` | Only the person who added it (Phase 7, Q33); an omitted `category` is kept |
+| DELETE | `/api/expenses/:expenseId` | Delete an expense | 200 message | Only the person who added it (Phase 7, Q33) |
 | GET | `/api/groups/:groupId/expenses` | Group expenses (no emails) | 200 `GroupExpenseListItem[]` | Web doesn't use it |
 | POST | `/api/groups/:groupId/expenses` | Old create route | 201 `ExpenseRow` | Same behaviour as `POST /api/expenses` with a group since Phase 4; prefer that one |
-| POST | `/api/settlements` | Record a payment (group or individual) | 201 `GroupSettlement \| SoloSettlement` | **Use this one**; idempotency key |
+| POST | `/api/settlements` | Record a payment (group or individual) | 201 `GroupSettlement \| SoloSettlement` | **Use this one**; idempotency key; payer or receiver only (Phase 7, Q29) |
+| DELETE | `/api/settlements/:settlementId` | Undo a payment (Phase 7, Q31) | 200 message | Recorder, payer, receiver, or an admin for a guest's payment |
 | GET | `/api/groups/:groupId/settlements` | Group settlements | 200 `GroupSettlement[]` | |
 | POST | `/api/groups/:groupId/settlements` | Old record route | 201 `GroupSettlement` | Same behaviour as `POST /api/settlements` with a group since Phase 4; prefer that one |
 | GET | `/api/solo/guests` | Your individual-payment guests | 200 `{guests}` | |
@@ -540,8 +544,8 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
     - "owe" means a transfer of at least ₹0.01 from you to that **current** member in the group's mode (simplified transfers, or pairwise);
     - guests and former members are always null.
     - Treat null as "pay manually".
-  - `expenses[]`: **all** of them, sorted by `transactionDate` desc, with no pagination. Each has the Expense fields plus `payer: { name }` and `splits[]: { id, amount, expenseId, userId, user: { name } }`. The payer may be an ex-member.
-  - `settlements[]`: sorted by `createdAt` desc. Each has the Settlement fields plus `payer` and `receiver` as `{ id, name }`.
+  - `expenses[]`: **all** of them, sorted by `transactionDate` desc, with no pagination. Each has the Expense fields plus `payer: { name, isPlaceholder }` and `splits[]: { id, amount, expenseId, userId, user: { name } }`. The payer may be an ex-member. **`canManage: boolean`** (Phase 7, Q33): true when you may edit or delete it (see `PUT /api/expenses/:expenseId`). `createdById` is never included.
+  - `settlements[]`: sorted by `createdAt` desc. Each has the Settlement fields plus `payer` and `receiver` as `{ id, name, isPlaceholder }`, and **`canUndo: boolean`** (Phase 7, Q31; see `DELETE /api/settlements/:settlementId`). `createdById` is never included.
   - `debts[]`: your view, `{ userId, name, amount, isFormerMember }` (same rules as the list).
   - `groupDebts[]`: `{ fromUserId, fromName, toUserId, toName, amount, isFormerMember }`, 2-dp amounts of at least ₹0.01. A missing or blank name is `"Someone"`, never the email. `isFormerMember` is true when either side has left.
     - `simplifyDebts` on: the simplified transfers.
@@ -551,7 +555,9 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   - Fields: `{ id, name, isSolo: true, simplifyDebts: false, members, expenses, settlements, debts }`.
   - `expenses` are sorted by **`createdAt`** desc. Payer and split users are `{ id, name, isPlaceholder }`, with **no email** (Phase 3).
   - Each expense has **`youActAsPayer: boolean`**: true when you paid, or when the payer is a guest you created (a guest can't sign in, so its owner acts as the payer). Balances still use the real `paidById`, so you owe your guest your share.
-  - **When `youActAsPayer` is false, `splits` holds only your own split**; `amount` is still the full total. Offer editing only when `youActAsPayer` is true (`PUT` rejects anyone else).
+  - **`canManage: boolean`** (Phase 7, Q33): true when you added it, or, for rows from before that was tracked, when `youActAsPayer`. Offer edit and delete only then.
+  - **When both `youActAsPayer` and `canManage` are false, `splits` holds only your own split**; `amount` is still the full total. Whoever added a payment sees every split, so they can edit it.
+  - Settlements carry `canUndo: true` (you are always one side). `createdById` is never included (on a trimmed row it could name a hidden participant).
   - `settlements` are unordered. Payer and receiver are `{ id, name, isPlaceholder }`.
   - `members[]` lists only you, the payers of expenses you owe on, the split users of expenses you paid, and settlement counterparties. Entries are `{ userId, user: { id, name, isPlaceholder } }`. Your own entry is the fallback `{ name: tokenName || "You", email }` only while you appear in no individual expense or settlement; after that it is overwritten like the others.
   - `debts` are summed in whole paise; rows that net to 0 paise are omitted, so every amount is at least ₹0.01. `name` falls back to `"Someone"`. No `isFormerMember`.
@@ -819,9 +825,9 @@ What the web sends for an individual payment (`src/components/ui/SoloExpenseModa
   1. 401
   2. 404 `Expense not found` (checked before membership)
   3. 401 `Unauthorized` (no user row)
-  4. **Group expense:** 403 `Forbidden` if you are not a member. **Any member can edit any expense among current members.**
+  4. **Group expense:** 403 `Forbidden` if you are not a member, then **403 `{ code: "EXPENSE_NOT_YOURS" }`** unless you may change it (Phase 7, Q33): the person who added it (`Expense.createdById`). Rows from before that was tracked, rows whose adder's account was deleted, and rows whose adder has left the group fall back to the payer; when the payer is a guest or has left, any group admin.
   5. **Individual expense:** 403 `Forbidden` if you are not the *stored* payer or a *stored* split user.
-  6. **Individual expense: 403 `Only the payer can edit this payment`** for any participant other than the acting payer, meaning the payer or the owner of a guest payer (non-payers see only their own split, so a full-replace edit from them would erase the others' shares).
+  6. **Individual expense: 403 `{ code: "EXPENSE_NOT_YOURS" }`** for any participant other than the person who added it (Phase 7, Q33). Rows from before that was tracked count as added by the acting payer (the payer, or the owner of a guest payer). The adder sees every split in the detail, so a full-replace edit keeps the others' shares.
   7. 400 `Invalid request body`
   8. Field rules (§1.9): `amount`, then `paidById` (`Payer is required`), then `category` (`Category is invalid`)
   9. **Group expense:** split errors from §1.9 (shape, duplicates, amounts, sum), then, under the group lock:
@@ -847,7 +853,7 @@ What the web sends for an individual payment (`src/components/ui/SoloExpenseModa
   2. 404 `Expense not found`
   3. 401 `Unauthorized` (no user row)
   4. 403 `Forbidden` (group: not a member; individual: not the stored payer or a split user)
-  5. **Individual expense: 403 `Only the payer can delete this payment`** for any participant other than the acting payer (the payer, or the owner of a guest payer). Phase 4: other participants can no longer delete the whole payment.
+  5. **403 `{ code: "EXPENSE_NOT_YOURS" }`**: the same rule as edit (Phase 7, Q33), for group expenses and individual payments.
   6. **Group expense: 409 `EXPENSE_HAS_FORMER_MEMBER`** when its payer or splits name a former member
   7. 404 `Expense not found` when a concurrent delete won
   8. 503 busy, 500 `Something went wrong`
@@ -892,7 +898,8 @@ What the web sends for an individual payment (`src/components/ui/SoloExpenseModa
   3. 400 `Payer and receiver must both be members of this group` (one side never appears in this group)
   4. 400 `FORMER_MEMBER_SETTLEMENT_DIRECTION` / `FORMER_MEMBER_SETTLEMENT_TOO_LARGE` (below)
   5. 503 busy
-- **You don't have to be the payer or the receiver** (Q29). Between two current members there is no check against the outstanding debt (overpaying flips the direction), and archived groups are not blocked.
+- **Only the payer or the receiver may record it** (Phase 7, Q29): 403 `{ message: "Only the payer or the receiver can record this payment", code: "SETTLEMENT_NOT_PARTY" }`, checked right after the membership check. A guest can't sign in, so with a guest on one side the other side **or a group admin** records it, and between two guests an admin. A former member can't record (they aren't a member), so a payment with someone who left is recorded by the current member on the other side. Between two current members there is no check against the outstanding debt (overpaying flips the direction), and archived groups are not blocked.
+- The new row stores `createdById` (you); it is not returned.
 - **Settling with a former member (Phase 4).** Exactly one side may be someone who left the group (a removed guest included), as long as they appear in its ledger. The payment may only clear part or all of the balance the group shows for them, compared in whole paise:
   - `simplifyDebts` on: it must move the former member's net balance toward zero and be no larger than it;
   - `simplifyDebts` off: it must be no larger than what the payer owes the receiver pairwise.
@@ -915,7 +922,17 @@ What the web sends for an individual payment (`src/components/ui/SoloExpenseModa
   - Activity `SETTLEMENT_ADDED`. Message: `<payer.name> paid ₹<amount> to <receiver.name>`, with `"Someone"` for a missing name.
   - Then `invalidateUserCaches`, then `SETTLEMENT_ADDED`, for both people.
 
-**Settlements can't be changed.** No route edits or deletes one; fix a mistake by recording the reverse payment (Q31). Between current members that always works; with a former member the reverse payment is capped like any other.
+**`DELETE /api/settlements/:settlementId`** (Phase 7, Q31; `src/app/api/settlements/[settlementId]/route.ts`, `src/lib/settlement-undo-service.ts`). Undoes a payment; there is still no edit.
+- **Who may:** whoever recorded it (`Settlement.createdById`), its payer, its receiver, or, with a guest on one side, a group admin (anyone who could record it now). Rows from before `createdById` existed: the payer, the receiver, or an admin for a guest's side.
+- **Check order:**
+  1. 401
+  2. 404 `User not found`
+  3. 404 `Payment not found`: no such payment, a group payment when you are not a current member, or an individual payment you are not a side of (so ids can't be probed)
+  4. 403 `{ message: "Only the person who recorded this payment, its payer or its receiver can undo it", code: "SETTLEMENT_UNDO_FORBIDDEN" }`
+  5. 503 busy, 500 `Something went wrong`
+- **One side has left the group:** allowed. Balances are recomputed from the ledger, so the balance reopens on the "(left)" row and can be settled again (capped as usual). A past exit isn't affected.
+- **200:** `{ message: "Payment deleted" }`. A retried undo whose first attempt landed gets 404 `Payment not found`: treat that as done.
+- **Side effects:** one transaction (group row `FOR SHARE`, then the payment row `FOR UPDATE`) deletes it and writes Activity `SETTLEMENT_DELETED` with `{amount, payerId, receiverId}`; two concurrent undos give one 200 and one 404 with exactly one activity row. Then group: `invalidateGroupCaches` (plus both sides' own caches) and `SETTLEMENT_DELETED` on `group:<gid>`; individual: `invalidateUserCaches` and `SETTLEMENT_DELETED` on `user:<id>` for you and both sides.
 
 **`GET /api/groups/:groupId/settlements`**
 - **200:** `GroupSettlement[]`, sorted by `createdAt` desc. Not cached.
@@ -1211,6 +1228,8 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 | `EXPENSE_DELETED` | `user:<uid>`, sent to you, the stored payer and split users | `DELETE /api/expenses/:id`, individual | like individual `EXPENSE_ADDED` |
 | `SETTLEMENT_ADDED` | `group:<gid>` | `POST /api/settlements` with a group, `POST /api/groups/:id/settlements` (since Phase 4) | `["group",gid]`, `["groups"]`, `["analytics"]`, `["activities"]`, the member balances |
 | `SETTLEMENT_ADDED` | `user:<uid>`, sent to the payer and the receiver | `POST /api/settlements`, individual | `["group","solo-transactions"]`, `["groups"]`, `["analytics"]`, `["activities"]` |
+| `SETTLEMENT_DELETED` | `group:<gid>` | `DELETE /api/settlements/:id`, group payment (Phase 7) | same as `SETTLEMENT_ADDED` (group) |
+| `SETTLEMENT_DELETED` | `user:<uid>`, sent to you, the payer and the receiver | `DELETE /api/settlements/:id`, individual payment (Phase 7) | same as `SETTLEMENT_ADDED` (individual) |
 | `GROUP_UPDATED` | `group:<gid>`. Since Phase 4 only when something changed. | `PUT /api/groups/:id` | `["group",gid]`, `["groups"]`, `["activities"]`, `["analytics"]` |
 | `GROUP_DELETED` (Phase 4) | `group:<gid>` `{type, groupId}`; plus `user:<member>` `{type, userId, groupId}` for each real member at delete time | `DELETE /api/groups/:id` | Remove `["group",gid]` (don't refetch it: it now answers 403), leave that screen, invalidate `["groups"]`, `["analytics"]`, `["activities"]`, `["friends"]`, `["personal"]`. The stream unsubscribes from the group itself. |
 | `MEMBER_ADDED` | `user:<added>` `{type, userId, groupId}`; plus `group:<gid>` | `POST .../members` | `["groups"]`, `["group",gid]`, `["friends"]`, `["activities"]`. The stream subscribes to the new group itself. |
@@ -1390,7 +1409,7 @@ The web route is in brackets after each screen.
 - **Feed:** expenses and settlements merged and sorted newest first by `transactionDate || createdAt`.
   - A settlement is a centred pill.
   - An expense card has a category icon tinted emerald (you paid), orange (you owe) or slate (not involved). It shows "You paid" or "Paid by X", the total, and on the right "+₹lent", "Settled" or "−₹share". Tapping it expands the split chips.
-  - Edit and delete are shown to everyone in real groups; the server enforces permissions (409 `EXPENSE_HAS_FORMER_MEMBER` for an expense involving someone who left). In Individual Payments the web shows Edit **and Delete** only when `youActAsPayer` is true (the server returns 403 to anyone else since Phase 4).
+  - Edit and delete are shown only when `canManage` is true (Phase 7, Q33; cached rows without the field fall back to the old rule). The server enforces it either way, and still answers 409 `EXPENSE_HAS_FORMER_MEMBER` for an expense involving someone who left. Payment rows show an Undo button when `canUndo` is true (Phase 7, Q31).
 - **Chat bar** (real groups only): "+" opens the add-expense sheet; a mic; a text input that calls `POST .../parse` and pre-fills the sheet.
 - **Add/edit expense sheet:**
   - Amount, description (max 200), date (local `YYYY-MM-DD`, 2000-01-01 … today + 365 days), category chips.
@@ -1623,7 +1642,7 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 33. Individual payments may include only your own solo guests, you must stay a participant on every create and edit, and someone other than the payer must be in it.
 34. The "Individual Payments" entry disappears from the group list once everything is settled; keep a route to `/api/groups/solo-transactions`.
 35. Settlement shapes differ: group settlements have `payer`/`receiver` `{id, name, isPlaceholder}`, the individual POST returns `{id, name}`. Neither has an email.
-    - In Individual Payments, a payment you didn't pay shows only your own split; offer **edit and delete** only when `youActAsPayer` is true (others get 403 since Phase 4).
+    - In Individual Payments, a payment you neither paid nor added shows only your own split; offer **edit and delete** only when `canManage` is true (Phase 7).
 
 ### Realtime and cache
 
@@ -1703,12 +1722,12 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q28.** Size caps. Nothing caps a group's member count (registered or guests; only 25 per request) or the number of individual-payment guests a user can create. Group detail and the group list load full ledgers and every expense. Add caps, and at what numbers, or leave them unbounded for launch?
 
-**Q29. Decided 2026-10-24 (to build in Phase 7):** only the payer or the receiver may record a payment; guests need an exception (PHASES.md, Phase 7). Original question: Third-party group settlements. Any current member can record a payment between two other members (and, since Phase 4, up to the shown balance with a former member). Intended, or should the recorder have to be the payer, the receiver or an admin?
+**Q29. Resolved in Phase 7 (2026-10-24):** only the payer or the receiver may record a group payment (403 `SETTLEMENT_NOT_PARTY`); with a guest on one side, the other side or an admin; between two guests, an admin (§2.2E). Original question: Third-party group settlements. Any current member can record a payment between two other members (and, since Phase 4, up to the shown balance with a former member). Intended, or should the recorder have to be the payer, the receiver or an admin?
 
-**Q30.** Orphan guest-paid individual payments. Legacy individual payments paid by a guest whose `placeholderOwnerId` is null can't be edited or deleted by anyone (403, not 500). Fix with a data backfill on live data (needs approval) or a fallback rule (for example, the recorder acts as the payer)?
+**Q30.** (Unchanged by Phase 7: such rows have no `createdById` and no owner, so they stay locked.) Orphan guest-paid individual payments. Legacy individual payments paid by a guest whose `placeholderOwnerId` is null can't be edited or deleted by anyone (403, not 500). Fix with a data backfill on live data (needs approval) or a fallback rule (for example, the recorder acts as the payer)?
 
-**Q31. Decided 2026-10-24 (to build in Phase 7):** add settlement delete, allowed for the recorder, the payer or the receiver; balances recompute from the ledger. Needs a `createdById` column. Original question: No settlement delete or undo. A mistaken settlement is fixed only by recording the reverse payment, and the former-member cap can block that when the mistake involved someone who left. Add a delete/undo route (with an Activity row and an event), and who may use it?
+**Q31. Resolved in Phase 7 (2026-10-24):** `DELETE /api/settlements/:settlementId`, allowed for the recorder, the payer, the receiver, or an admin for a guest's side; allowed when one side has left (§2.2E). `Settlement.createdById` added (nullable). Original question: No settlement delete or undo. A mistaken settlement is fixed only by recording the reverse payment, and the former-member cap can block that when the mistake involved someone who left. Add a delete/undo route (with an Activity row and an event), and who may use it?
 
 **Q32.** Activity filter performance. The individual-payment feed filter (Q12) uses Prisma Json path filters on `Activity.metadata` with no index, so it scans every `groupId = null` activity row. Fine at today's size; at scale it needs a GIN index on `metadata` or a participant table, either one a migration on live data. When?
 
-**Q33. Decided 2026-10-24 (to build in Phase 7):** only the person who added an expense may edit or delete it (fixed rule, no admin override); rows from before tracking count as added by the payer. Needs a `createdById` column. Original question: Who may edit or delete expenses. Any member can edit or delete any group expense among current members; individual payments are payer-only. A configurable setting (for example creator, payer or admins only) is planned and needs a schema change. Decide its options and default before the edit screens are built?
+**Q33. Resolved in Phase 7 (2026-10-24):** only the person who added an expense may edit or delete it (403 `EXPENSE_NOT_YOURS`, no admin override). Rows from before tracking count as added by the payer; a guest payer → group admins (group) or the guest's owner (individual); an adder who has left → the payer, then admins. `Expense.createdById` added (nullable); detail rows carry `canManage` (§2.2C/D). Original question: Who may edit or delete expenses. Any member can edit or delete any group expense among current members; individual payments are payer-only. A configurable setting (for example creator, payer or admins only) is planned and needs a schema change. Decide its options and default before the edit screens are built?

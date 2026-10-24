@@ -9,8 +9,6 @@ export type { SplitInput };
 
 export const NOT_A_PARTICIPANT =
   "You must be part of an individual payment you create or edit";
-export const ONLY_PAYER_EDIT = "Only the payer can edit this payment";
-export const ONLY_PAYER_DELETE = "Only the payer can delete this payment";
 
 type ValidateInput = {
   callerId: string;

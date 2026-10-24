@@ -4,8 +4,10 @@ import { getCache, setCache } from "@/lib/cache";
 import { RequestError } from "@/lib/http";
 import { buildGroupLedger, buildViewerBalances } from "@/lib/group-ledger";
 import { toPaise } from "@/lib/debts";
+import { canManageGroupExpense, canUndoGroupSettlement, isGroupAdminRole } from "@/lib/entry-permissions";
 
 const soloParticipantSelect = { id: true, name: true, isPlaceholder: true } as const;
+const soloPayerSelect = { ...soloParticipantSelect, placeholderOwnerId: true } as const;
 
 export const FEED_DEFAULT_LIMIT = 30;
 export const FEED_MAX_LIMIT = 100;
@@ -65,16 +67,27 @@ export async function getGroupDetail(groupId: string, viewer: GroupViewer): Prom
   return groupResult;
 }
 
+function withoutCreator<T extends { createdById: string | null }>(row: T): Omit<T, "createdById"> {
+  const copy: Partial<T> = { ...row };
+  delete copy.createdById;
+  return copy as Omit<T, "createdById">;
+}
+
 async function buildSoloDetail(viewer: GroupViewer) {
   const [soloExpensesPaid, soloExpensesOwed, soloSettlements] = await Promise.all([
-    // A guest cannot sign in, so its owner acts as the payer of what the guest paid.
+    // Full view: a guest cannot sign in, so its owner acts as the payer of what the guest paid; and
+    // whoever added a payment edits it (Q33), so they see every share they entered.
     prisma.expense.findMany({
       where: {
         groupId: null,
-        OR: [{ paidById: viewer.id }, { payer: { isPlaceholder: true, placeholderOwnerId: viewer.id } }],
+        OR: [
+          { paidById: viewer.id },
+          { payer: { isPlaceholder: true, placeholderOwnerId: viewer.id } },
+          { createdById: viewer.id },
+        ],
       },
       include: {
-        payer: { select: soloParticipantSelect },
+        payer: { select: soloPayerSelect },
         splits: { include: { user: { select: soloParticipantSelect } } }
       }
     }),
@@ -92,12 +105,16 @@ async function buildSoloDetail(viewer: GroupViewer) {
     })
   ]);
 
-  const actingPayerExpenseIds = new Set(soloExpensesPaid.map((exp) => exp.id));
+  const fullViewExpenseIds = new Set(soloExpensesPaid.map((exp) => exp.id));
+  // createdById and the guest owner are stripped: on a trimmed row they could name a hidden co-participant.
   const allSoloExpenses = [
-    ...soloExpensesPaid.map((exp) => ({ ...exp, youActAsPayer: true })),
+    ...soloExpensesPaid.map(({ createdById, payer: { placeholderOwnerId, ...payer }, ...exp }) => {
+      const youActAsPayer = exp.paidById === viewer.id || (payer.isPlaceholder && placeholderOwnerId === viewer.id);
+      return { ...exp, payer, youActAsPayer, canManage: createdById ? createdById === viewer.id : youActAsPayer };
+    }),
     ...soloExpensesOwed
-      .filter((split) => !actingPayerExpenseIds.has(split.expenseId))
-      .map((split) => ({ ...split.expense, youActAsPayer: false }))
+      .filter((split) => !fullViewExpenseIds.has(split.expenseId))
+      .map(({ expense }) => ({ ...withoutCreator(expense), youActAsPayer: false, canManage: false }))
   ].sort((a,b) => b.createdAt.getTime() - a.createdAt.getTime());
 
   // Construct unique members
@@ -148,7 +165,8 @@ async function buildSoloDetail(viewer: GroupViewer) {
     simplifyDebts: false,
     members: Array.from(memberMap.values()),
     expenses: allSoloExpenses,
-    settlements: soloSettlements,
+    // The viewer is always one side of these, and either side may undo (Q31).
+    settlements: soloSettlements.map((settlement) => ({ ...withoutCreator(settlement), canUndo: true })),
     debts: Object.values(pairwiseDebts)
       .filter(d => d.paise !== 0)
       .map(({ userId, name, paise }) => ({ userId, name, amount: paise / 100 }))
@@ -203,7 +221,8 @@ async function buildGroupDetail(groupId: string, viewerId: string) {
         updatedAt: true,
         groupId: true,
         paidById: true,
-        payer: { select: { name: true } },
+        createdById: true,
+        payer: { select: { name: true, isPlaceholder: true } },
         splits: {
           select: {
             id: true,
@@ -229,16 +248,19 @@ async function buildGroupDetail(groupId: string, viewerId: string) {
         groupId: true,
         payerId: true,
         receiverId: true,
+        createdById: true,
         payer: {
           select: {
             id: true,
             name: true,
+            isPlaceholder: true,
           },
         },
         receiver: {
           select: {
             id: true,
             name: true,
+            isPlaceholder: true,
           },
         },
       },
@@ -272,7 +294,22 @@ async function buildGroupDetail(groupId: string, viewerId: string) {
     return { ...member, user: { ...member.user, upiId: canSeeUpi ? member.user.upiId : null } };
   });
 
-  return { ...group, members: visibleMembers, expenses, settlements, debts, groupDebts };
+  // Per-viewer flags are safe to cache: the key is per viewer, and member and role changes clear it.
+  const roster = {
+    memberIds: new Set(members.map((member) => member.userId)),
+    adminIds: new Set(members.filter((member) => isGroupAdminRole(member.role)).map((member) => member.userId)),
+  };
+  const viewerIsAdmin = roster.adminIds.has(viewerId);
+  const expenseRows = expenses.map(({ createdById, ...expense }) => ({
+    ...expense,
+    canManage: canManageGroupExpense({ ...expense, createdById }, viewerId, roster),
+  }));
+  const settlementRows = settlements.map(({ createdById, ...settlement }) => ({
+    ...settlement,
+    canUndo: canUndoGroupSettlement({ ...settlement, createdById }, viewerId, viewerIsAdmin),
+  }));
+
+  return { ...group, members: visibleMembers, expenses: expenseRows, settlements: settlementRows, debts, groupDebts };
 }
 
 // The web's Insights, computed over every expense so a paged client shows the same numbers.

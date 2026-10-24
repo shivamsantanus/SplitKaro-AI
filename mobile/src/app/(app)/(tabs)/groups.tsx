@@ -8,6 +8,7 @@ import { CategoryIcon } from '@/components/category-icon';
 import { AmountText } from '@/components/ui/amount-text';
 import { Badge } from '@/components/ui/badge';
 import { Banner } from '@/components/ui/banner';
+import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Chip } from '@/components/ui/chip';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -49,6 +50,26 @@ export default function GroupsScreen() {
       <View style={styles.heading}>
         <Text variant="title">{t('groups.title')}</Text>
         <Text tone="secondary">{t('groups.description')}</Text>
+      </View>
+      <View style={styles.actions}>
+        <View style={styles.flex}>
+          <Button
+            testID="groups-create"
+            title={t('groups.createGroup')}
+            size="sm"
+            icon={<Icon sf="plus" md="add" size={16} color={colors.onPrimary} />}
+            onPress={() => router.push('/new-group')}
+          />
+        </View>
+        <View style={styles.flex}>
+          <Button
+            testID="groups-new-solo"
+            title={t('soloExpenseModal.title')}
+            size="sm"
+            variant="secondary"
+            onPress={() => router.push({ pathname: '/expense', params: { groupId: 'solo-transactions' } })}
+          />
+        </View>
       </View>
       {!online && <Banner text={t('mobile.offline.banner')} />}
       {groups.data && <BalanceCard groups={groups.data} />}
@@ -264,6 +285,7 @@ const styles = StyleSheet.create({
   content: { padding: Spacing.three, paddingBottom: Spacing.six, flexGrow: 1 },
   header: { gap: Spacing.three, marginBottom: Spacing.three },
   heading: { gap: Spacing.half },
+  actions: { flexDirection: 'row', gap: Spacing.two },
   listHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   list: { gap: Spacing.two },
   separator: { height: Spacing.two },

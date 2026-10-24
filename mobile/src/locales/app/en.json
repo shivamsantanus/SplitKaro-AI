@@ -70,7 +70,9 @@
       "groupFallback": "Group"
     },
     "feed": {
-      "paid": "{payer} paid {receiver}"
+      "paid": "{payer} paid {receiver}",
+      "deleteTitle": "Delete this expense?",
+      "deleteMessage": "“{description}” will be removed for everyone, and balances will be recalculated."
     },
     "groups": {
       "individualPayments": "Individual Payments"
@@ -88,7 +90,49 @@
       "settledAmount": "{amount} settled",
       "goneTitle": "Group not available",
       "goneDescription": "It may have been deleted, or you're no longer a member.",
-      "loadMoreFailed": "Couldn't load older entries."
+      "loadMoreFailed": "Couldn't load older entries.",
+      "owesName": "{from} owes {to}"
+    },
+    "expenseForm": {
+      "editTitle": "Edit Expense",
+      "parseTitle": "Describe it, and we’ll fill in the form",
+      "parsePlaceholder": "e.g. “I paid 900 for dinner, split with Rahul and Priya”",
+      "parseButton": "Fill in",
+      "parseDone": "Filled in. Check the details below, then save.",
+      "equal": "Equal",
+      "custom": "Custom",
+      "shareOf": "{name}’s share",
+      "customTotal": "Entered {entered} of {total}",
+      "editOnWeb": "This payment has more people or an uneven split. Edit it on the website.",
+      "pickPerson": "Choose who this payment is with.",
+      "find": "Find",
+      "guestPlaceholder": "Guest name (no account needed)",
+      "addGuest": "Add guest",
+      "theyOweAll": "{name} owes all of it",
+      "youOweAll": "You owe all of it",
+      "splitEqually": "Split equally",
+      "yourShare": "Your share"
+    },
+    "members": {
+      "title": "Members",
+      "admin": "Admin",
+      "guest": "Guest",
+      "balances": "Balances",
+      "markSettled": "Mark settled",
+      "emailHint": "They need a SplitKaro account with this email.",
+      "added": "Added to the group.",
+      "addGuest": "Add guest",
+      "guestHint": "A guest has no account. Admins record their payments.",
+      "leaveMessage": "You can leave once all your balances in this group are settled."
+    },
+    "newGroup": {
+      "description": "Create a group, then add people by email or as guests."
+    },
+    "settle": {
+      "direction": "{payer} paid {receiver}",
+      "upiLabel": "{name}’s UPI ID",
+      "upiHint": "Pay in your UPI app, then come back and record it here.",
+      "rule": "Only the payer or the receiver can record a payment. Admins record a guest’s side."
     }
   }
 }

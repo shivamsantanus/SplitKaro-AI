@@ -41,6 +41,8 @@ model User {
   personalTransactions PersonalTransaction[]
   settlementsSent     Settlement[]    @relation("SettlementPayer")
   settlementsReceived Settlement[]    @relation("SettlementReceiver")
+  expensesCreated     Expense[]       @relation("ExpenseCreator")
+  settlementsCreated  Settlement[]    @relation("SettlementCreator")
   activities          Activity[]
   placeholderGuests   User[]          @relation("UserPlaceholders")
   mobileSessions      MobileSession[]
@@ -126,11 +128,17 @@ model Expense {
   payer       User           @relation("ExpensePayer", fields: [paidById], references: [id])
   paidById    String
 
+  // Who added it; only they may edit or delete it. Null on rows saved before it was tracked
+  // (those count as added by the payer) and when the adder's account is deleted.
+  createdBy   User?          @relation("ExpenseCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdById String?
+
   // Relations
   splits      ExpenseSplit[]
 
   @@index([groupId, transactionDate])
   @@index([paidById])
+  @@index([createdById])
 }
 
 model ExpenseSplit {
@@ -184,9 +192,14 @@ model Settlement {
   receiver    User     @relation("SettlementReceiver", fields: [receiverId], references: [id])
   receiverId  String
 
+  // Who recorded it; null on rows saved before it was tracked.
+  createdBy   User?    @relation("SettlementCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdById String?
+
   @@index([groupId, createdAt])
   @@index([payerId])
   @@index([receiverId])
+  @@index([createdById])
 }
 
 model Activity {

@@ -5,9 +5,6 @@ import prisma from "@/lib/prisma";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import {
-  ONLY_PAYER_DELETE,
-  ONLY_PAYER_EDIT,
-  actsAsSoloPayer,
   notifySoloParticipants,
   validateSoloParticipants,
   type SplitInput,
@@ -27,12 +24,19 @@ import {
   type LedgerClient,
 } from "@/lib/group-ledger";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import {
+  canManageGroupExpense,
+  canManageSoloExpense,
+  expenseNotYoursError,
+  loadGroupRoster,
+} from "@/lib/entry-permissions";
 import { equalSplits, parseCategory, parseMoney, parseSplits } from "@/lib/validation";
 
 const accessSelect = {
   id: true,
   groupId: true,
   paidById: true,
+  createdById: true,
   payer: { select: { isPlaceholder: true, placeholderOwnerId: true } },
   splits: { select: { userId: true } },
 } satisfies Prisma.ExpenseSelect;
@@ -49,30 +53,21 @@ type AccessExpense = Prisma.ExpenseGetPayload<{ select: typeof accessSelect }>;
 
 const expenseNotFound = () => new RequestError("Expense not found", 404);
 
-// Group membership is read through the given client, so the re-check inside the transaction
-// sees the state the group lock protects.
-async function assertCanChange(
-  client: LedgerClient,
-  expense: AccessExpense,
-  userId: string,
-  action: "edit" | "delete"
-) {
+// Group membership and roles are read through the given client, so the re-check inside the
+// transaction sees the state the group lock protects.
+async function assertCanChange(client: LedgerClient, expense: AccessExpense, userId: string) {
   if (expense.groupId) {
-    const membership = await client.groupMember.findUnique({
-      where: { groupId_userId: { groupId: expense.groupId, userId } },
-      select: { userId: true },
-    });
-    if (!membership) throw new RequestError("Forbidden", 403);
+    const roster = await loadGroupRoster(client, expense.groupId);
+    if (!roster.memberIds.has(userId)) throw new RequestError("Forbidden", 403);
+    if (!canManageGroupExpense(expense, userId, roster)) throw expenseNotYoursError();
     return;
   }
 
-  if (actsAsSoloPayer(expense, userId)) return;
+  if (canManageSoloExpense(expense, userId)) return;
 
-  const isParticipant = expense.splits.some((split) => split.userId === userId);
+  const isParticipant = expense.paidById === userId || expense.splits.some((split) => split.userId === userId);
   if (!isParticipant) throw new RequestError("Forbidden", 403);
-
-  // Non-payers only see their own split, so a replace-all edit or a delete from them would erase the hidden shares.
-  throw new RequestError(action === "edit" ? ONLY_PAYER_EDIT : ONLY_PAYER_DELETE, 403);
+  throw expenseNotYoursError();
 }
 
 // The group row is locked before anything else, so every ledger write for a group takes its
@@ -161,7 +156,7 @@ export async function DELETE(
 
     const deleted = await prisma.$transaction(async (tx) => {
       const current = await lockAndReadExpense(tx, expenseId, existing.groupId);
-      await assertCanChange(tx, current, user.id, "delete");
+      await assertCanChange(tx, current, user.id);
 
       const splitUserIds = current.splits.map((split) => split.userId);
       if (current.groupId) {
@@ -231,7 +226,7 @@ export async function PUT(
     if (!user) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
 
     // Authorization runs before the body is read, so a refused caller learns nothing from validation.
-    await assertCanChange(prisma, existing, user.id, "edit");
+    await assertCanChange(prisma, existing, user.id);
 
     const body = await readJsonObject(req);
     if (!body) return invalidBody();
@@ -252,7 +247,7 @@ export async function PUT(
 
       const updated = await prisma.$transaction(async (tx) => {
         const current = await lockAndReadExpense(tx, expenseId, groupId);
-        await assertCanChange(tx, current, user.id, "edit");
+        await assertCanChange(tx, current, user.id);
         const { description, transactionDate } = parseEdited(current);
 
         const members = await tx.groupMember.findMany({
@@ -306,7 +301,7 @@ export async function PUT(
 
     const { updated, participantIds } = await prisma.$transaction(async (tx) => {
       const current = await lockAndReadExpense(tx, expenseId, null);
-      await assertCanChange(tx, current, user.id, "edit");
+      await assertCanChange(tx, current, user.id);
       const { description, transactionDate } = parseEdited(current);
 
       // "Keep the payer" means the payer on the locked row; a concurrent edit may have changed it since the pre-check.

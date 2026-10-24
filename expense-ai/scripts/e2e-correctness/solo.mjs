@@ -1,11 +1,11 @@
-// Phase 4 "solo" area: individual payments (create/edit/delete fan-out, payer-only delete,
+// Phase 4 "solo" area: individual payments (create/edit/delete fan-out, adder-only edit/delete,
 // delete/put races) and the /api/activities feed for individual payments.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { RUN, addMembers, call, check, createGroup, makeUser, q, redis, sql } from "../e2e-security/lib.mjs";
 
-const ONLY_PAYER_DELETE = "Only the payer can delete this payment";
-const ONLY_PAYER_EDIT = "Only the payer can edit this payment";
+const NOT_YOURS = "Only the person who added this expense can change it";
+const notYours = (res) => res.status === 403 && res.json?.message === NOT_YOURS && res.json?.code === "EXPENSE_NOT_YOURS";
 const ITERATIONS = 7;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const EVENT_SETTLE_MS = 400;
@@ -64,7 +64,7 @@ export default async function run() {
 
   try {
     await q11(r, watch, resetEvents, eventCount);
-    await payerOnlyDelete();
+    await adderOnlyDelete();
     await deleteRace();
     await putDeleteRace();
     await lockedReadRaces();
@@ -163,7 +163,7 @@ async function q11(r, watch, resetEvents, eventCount) {
   }
 }
 
-async function payerOnlyDelete() {
+async function adderOnlyDelete() {
   const A = await makeUser("solo-del-a", { name: `Arun ${RUN}` });
   const B = await makeUser("solo-del-b", { name: `Bina ${RUN}` });
   const X = await makeUser("solo-del-x", { name: `Xavi ${RUN}` });
@@ -179,10 +179,10 @@ async function payerOnlyDelete() {
   check("solo DELETE without auth -> 401, row kept", unauth.status === 401 && expenseExists(id), `${unauth.status}`);
 
   const putB = await soloPut(B, id, { amount: 100, description: desc, splits: [{ userId: B.id, amount: 100 }] });
-  check(`solo PUT by non-payer participant -> 403 '${ONLY_PAYER_EDIT}' (Phase 3 rule kept)`, putB.status === 403 && putB.json?.message === ONLY_PAYER_EDIT, `${putB.status} ${putB.json?.message}`);
+  check("solo PUT by a participant who did not add it -> 403 EXPENSE_NOT_YOURS", notYours(putB), `${putB.status} ${putB.json?.message}`);
 
   const delB = await soloDelete(B, id);
-  check(`solo DELETE by non-payer participant -> 403 '${ONLY_PAYER_DELETE}'`, delB.status === 403 && delB.json?.message === ONLY_PAYER_DELETE, `${delB.status} ${delB.json?.message}`);
+  check("solo DELETE by a participant who did not add it -> 403 EXPENSE_NOT_YOURS", notYours(delB), `${delB.status} ${delB.json?.message}`);
   check("solo DELETE by non-payer participant: expense and splits still stored", expenseExists(id) && splitCount(id) === 2, `exists=${expenseExists(id)} splits=${splitCount(id)}`);
   check("solo DELETE by non-payer participant: no EXPENSE_DELETED activity written", activityCount("EXPENSE_DELETED", desc) === 0, `rows=${activityCount("EXPENSE_DELETED", desc)}`);
 
@@ -204,16 +204,16 @@ async function payerOnlyDelete() {
   check("solo DELETE by payer: expense and splits removed", payExp.status === 201 && !expenseExists(payId) && splitCount(payId) === 0);
   check("solo DELETE by payer: exactly one EXPENSE_DELETED activity", activityCount("EXPENSE_DELETED", payDesc) === 1, `rows=${activityCount("EXPENSE_DELETED", payDesc)}`);
 
-  // Recorder who is not the payer (B recorded "A paid for me") may not delete it either (decision 3).
+  // Q33: B recorded "A paid for me", so B (not the payer A) is the one who may delete it.
   const recDesc = `del recorded ${RUN}`;
   const recorded = await soloPost(B, { amount: 40, description: recDesc, paidById: A.id, splits: [{ userId: B.id, amount: 40 }] });
   const recDel = await soloDelete(B, recorded.json?.id);
-  check(`solo DELETE by non-payer recorder -> 403 '${ONLY_PAYER_DELETE}', row kept`, recDel.status === 403 && recDel.json?.message === ONLY_PAYER_DELETE && expenseExists(recorded.json?.id), `${recDel.status} ${recDel.json?.message}`);
+  check("solo DELETE by the non-payer who added it -> 200, row gone", recorded.status === 201 && recDel.status === 200 && !expenseExists(recorded.json?.id), `${recDel.status} ${recDel.json?.message}`);
   const recorded2 = await soloPost(B, { amount: 40, description: `${recDesc} 2`, paidById: A.id, splits: [{ userId: B.id, amount: 40 }] });
   const recDelA = await soloDelete(A, recorded2.json?.id);
-  check("solo DELETE of a recorded payment by its payer -> 200, row gone", recorded2.status === 201 && recDelA.status === 200 && !expenseExists(recorded2.json?.id), `${recDelA.status}`);
+  check("solo DELETE of a payment someone else added, by its payer -> 403 EXPENSE_NOT_YOURS, row kept", recorded2.status === 201 && notYours(recDelA) && expenseExists(recorded2.json?.id), `${recDelA.status}`);
 
-  // Guest payer: the guest's owner acts as payer.
+  // Guest payer: the guest's owner added it, so only the owner may delete it.
   const guestRes = await call("/api/solo/guests", { method: "POST", bearer: O.token, body: { name: `Guest ${RUN}` } });
   const G = guestRes.json?.guest?.id;
   check("solo guest create -> 201", guestRes.status === 201 && typeof G === "string", `${guestRes.status}`);
@@ -221,17 +221,19 @@ async function payerOnlyDelete() {
   const guestPaid = await soloPost(O, { amount: 100, description: gDesc, paidById: G, splits: [{ userId: O.id, amount: 50 }, { userId: P.id, amount: 50 }] });
   check("solo POST by owner with guest payer -> 201", guestPaid.status === 201, `${guestPaid.status} ${guestPaid.text.slice(0, 120)}`);
   const gDelP = await soloDelete(P, guestPaid.json?.id);
-  check(`solo DELETE of guest-paid payment by real participant -> 403 '${ONLY_PAYER_DELETE}', row kept`, gDelP.status === 403 && gDelP.json?.message === ONLY_PAYER_DELETE && expenseExists(guestPaid.json?.id), `${gDelP.status} ${gDelP.json?.message}`);
+  check("solo DELETE of guest-paid payment by real participant -> 403 EXPENSE_NOT_YOURS, row kept", notYours(gDelP) && expenseExists(guestPaid.json?.id), `${gDelP.status} ${gDelP.json?.message}`);
   const guestPaid2 = await soloPost(O, { amount: 100, description: `${gDesc} 2`, paidById: G, splits: [{ userId: O.id, amount: 50 }, { userId: P.id, amount: 50 }] });
   const gDelO = await soloDelete(O, guestPaid2.json?.id);
   check("solo DELETE of guest-paid payment by the guest's owner -> 200, row gone", guestPaid2.status === 201 && gDelO.status === 200 && !expenseExists(guestPaid2.json?.id), `${gDelO.status} ${gDelO.text.slice(0, 120)}`);
 
-  // Regression: group expenses stay deletable by any member.
+  // Group expenses follow the same adder rule (Q33).
   const groupId = await createGroup(A, `solo-del-group-${RUN}`);
   await addMembers(A, groupId, [B]);
   const gExp = await call("/api/expenses", { method: "POST", bearer: A.token, body: { amount: 80, description: `group del ${RUN}`, groupId } });
   const gDel = await soloDelete(B, gExp.json?.id);
-  check("group expense DELETE by a non-payer member -> 200 (unchanged rule)", gExp.status === 201 && gDel.status === 200 && !expenseExists(gExp.json?.id), `create=${gExp.status} delete=${gDel.status}`);
+  check("group expense DELETE by a member who did not add it -> 403 EXPENSE_NOT_YOURS, row kept", gExp.status === 201 && notYours(gDel) && expenseExists(gExp.json?.id), `create=${gExp.status} delete=${gDel.status}`);
+  const gDelA = await soloDelete(A, gExp.json?.id);
+  check("group expense DELETE by its adder -> 200, row gone", gDelA.status === 200 && !expenseExists(gExp.json?.id), `${gDelA.status}`);
 }
 
 async function deleteRace() {
@@ -409,10 +411,10 @@ async function payerAbsorbsRemainder() {
   check("solo POST 100 as three unrounded web thirds, paid by C -> C holds the extra paisa (33.34)",
     solo.status === 201 && s3[C.id] === "33.34" && s3[A.id] === "33.33" && s3[B.id] === "33.33", `${solo.status} ${JSON.stringify(s3)}`);
   const soloEdit = solo.status === 201
-    ? await soloPut(C, solo.json.id, { amount: 100, description: `rem solo ${RUN}`, paidById: B.id, splits: soloSplits })
+    ? await soloPut(A, solo.json.id, { amount: 100, description: `rem solo ${RUN}`, paidById: B.id, splits: soloSplits })
     : { status: 0 };
   const s4 = soloEdit.status === 200 ? shares(solo.json.id) : {};
-  check("solo PUT by payer C, same thirds, payer now B -> B holds the extra paisa (33.34)",
+  check("solo PUT by adder A, same thirds, payer now B -> B holds the extra paisa (33.34)",
     soloEdit.status === 200 && s4[B.id] === "33.34" && s4[A.id] === "33.33" && s4[C.id] === "33.33", `${soloEdit.status} ${JSON.stringify(s4)}`);
 }
 
@@ -503,10 +505,10 @@ async function legacyValuesOnEdit() {
   check("legacy setup: group expense POST -> 201", grp.status === 201, `${grp.status}`);
   const eid = grp.json?.id;
   makeLegacy(eid);
-  res = await soloPut(B, eid, { amount: 40, description: longDesc, transactionDate: "1999-05-01" });
+  res = await soloPut(A, eid, { amount: 40, description: longDesc, transactionDate: "1999-05-01" });
   check("legacy group expense PUT resending the stored description and date -> 200, both kept",
     res.status === 200 && stored(eid) === `40|${longDesc}|1999-05-01 12:00:00`, `${res.status} ${res.json?.message ?? ""} ${stored(eid)}`);
-  res = await soloPut(B, eid, { amount: 41, description: `${longDesc}y` });
+  res = await soloPut(A, eid, { amount: 41, description: `${longDesc}y` });
   check("legacy group expense PUT with a changed over-long description -> 400",
     res.status === 400 && res.json?.message === "Description must be 200 characters or fewer", `${res.status} ${res.json?.message}`);
 

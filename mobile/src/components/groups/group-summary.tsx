@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { router } from 'expo-router';
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, View } from 'react-native';
 
@@ -46,13 +47,32 @@ export function GroupSummaryHeader({ summary, viewerId }: Props) {
             {t('groupDetail.balances')}
           </Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
-            {visibleDebts.map((debt) => (
-              <BalanceChip
-                key={debt.userId}
-                label={named(debt.name, debt.userId, (debt as { isFormerMember?: boolean }).isFormerMember)}
-                amount={debt.amount}
-              />
-            ))}
+            {visibleDebts.map((debt) => {
+              const former =
+                (debt as { isFormerMember?: boolean }).isFormerMember === true && !currentMemberIds.has(debt.userId);
+              const theyPay = debt.amount > 0;
+              return (
+                <BalanceChip
+                  key={debt.userId}
+                  testID={`group-balance-${debt.userId}`}
+                  label={named(debt.name, debt.userId, former)}
+                  amount={debt.amount}
+                  onPress={() =>
+                    openSettle({
+                      groupId: summary.id,
+                      payerId: theyPay ? debt.userId : viewerId,
+                      receiverId: theyPay ? viewerId : debt.userId,
+                      payerName: theyPay ? debt.name : '',
+                      receiverName: theyPay ? '' : debt.name,
+                      amount: Math.abs(debt.amount),
+                      // Someone who left can only be settled up to the balance shown (the server caps it too).
+                      cap: former ? Math.abs(debt.amount) : undefined,
+                      formerName: former ? debt.name : undefined,
+                    })
+                  }
+                />
+              );
+            })}
           </ScrollView>
         </View>
       )}
@@ -82,23 +102,63 @@ function MembersRow({ summary }: { summary: GroupSummaryResponse }) {
   );
 }
 
-function BalanceChip({ label, amount }: { label: string; amount: number }) {
+type SettleParams = {
+  groupId: string;
+  payerId: string;
+  receiverId: string;
+  payerName: string;
+  receiverName: string;
+  amount: number;
+  cap?: number;
+  formerName?: string;
+};
+
+function openSettle({ amount, cap, formerName, ...rest }: SettleParams) {
+  router.push({
+    pathname: '/settle',
+    params: {
+      ...rest,
+      amount: String(amount),
+      ...(cap !== undefined && { cap: String(cap), formerName: formerName ?? '' }),
+    },
+  });
+}
+
+function BalanceChip({
+  label,
+  amount,
+  onPress,
+  testID,
+}: {
+  label: string;
+  amount: number;
+  onPress: () => void;
+  testID?: string;
+}) {
+  const { t } = useLanguage();
   const { colors } = useTheme();
   const owedToYou = amount > 0;
   return (
-    <View
-      style={[
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={`${label}, ${formatCurrency(Math.abs(amount))}`}
+      accessibilityHint={t('groupDetail.settle')}
+      onPress={onPress}
+      style={({ pressed }) => [
         styles.balanceChip,
         {
           backgroundColor: owedToYou ? colors.positiveSoft : colors.negativeSoft,
           borderColor: colors.border,
         },
+        pressed && styles.pressed,
       ]}>
       <Text variant="caption" tone={owedToYou ? 'positive' : 'negative'} style={styles.bold} numberOfLines={1}>
         {label}
       </Text>
       <AmountText amount={amount} tone="balance" signed variant="caption" />
-    </View>
+      <Icon sf="chevron.right" md="chevron_right" size={14} color={owedToYou ? colors.positive : colors.negative} />
+    </Pressable>
   );
 }
 
@@ -179,6 +239,9 @@ function WhoOwesWhom({
   // Transfers the viewer isn't part of; their own rows are in the balances strip.
   const others = summary.groupDebts.filter((debt) => debt.fromUserId !== viewerId && debt.toUserId !== viewerId);
   if (others.length === 0) return null;
+  // Q29: someone else's payment is recorded by them, except that an admin records a guest's side (guests can't sign in).
+  const isAdmin = summary.members.some((member) => member.userId === viewerId && member.role === 'ADMIN');
+  const guestIds = new Set(summary.members.filter((member) => member.user.isPlaceholder).map((member) => member.userId));
 
   return (
     <Card testID="group-who-owes">
@@ -198,6 +261,27 @@ function WhoOwesWhom({
               {named(debt.toName, debt.toUserId, debt.isFormerMember)}
             </Text>
             <AmountText amount={debt.amount} variant="caption" />
+            {isAdmin && (guestIds.has(debt.fromUserId) || guestIds.has(debt.toUserId)) && (
+              <Pressable
+                testID={`group-who-settle-${debt.fromUserId}-${debt.toUserId}`}
+                accessibilityRole="button"
+                accessibilityLabel={`${t('groupDetail.settle')}: ${debt.fromName} → ${debt.toName}`}
+                hitSlop={8}
+                onPress={() =>
+                  openSettle({
+                    groupId: summary.id,
+                    payerId: debt.fromUserId,
+                    receiverId: debt.toUserId,
+                    payerName: debt.fromName,
+                    receiverName: debt.toName,
+                    amount: debt.amount,
+                  })
+                }>
+                <Text variant="caption" tone="primary" style={styles.bold}>
+                  {t('groupDetail.settle')}
+                </Text>
+              </Pressable>
+            )}
           </View>
         ))}
     </Card>
@@ -371,6 +455,7 @@ function Collapsible({
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   readOnly: { opacity: 0.45 },
+  pressed: { opacity: 0.75 },
   bold: { fontWeight: '700' },
   container: { gap: Spacing.three, paddingBottom: Spacing.three },
   section: { gap: Spacing.two },

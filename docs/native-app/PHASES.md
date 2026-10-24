@@ -18,7 +18,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 4 | Backend hardening II: correctness & validation | ✅ Done (2026-10-21) on this branch only, like Phase 3. Live-data audit SQL is waiting for the user |
 | 5 | Shared foundations: types, i18n, theme, UI primitives | ✅ Done (2026-10-21) |
 | 6 | Groups (read): dashboard, groups list, group detail | ✅ Done (2026-10-22), plus cursor pagination (Q20) on the backend, this branch only |
-| 7 | Money (write): expenses, splits, settle up, individual payments | ⬜ |
+| 7 | Money (write): expenses, splits, settle up, individual payments | ✅ Done (2026-10-24), with the Q29/Q31/Q33 permission rules and the `createdById` migration on the backend, this branch only |
 | 8 | Personal finance, activity, friends, profile | ⬜ |
 | 9 | Realtime (SSE) + push notifications + deep links | ⬜ |
 | 10 | Native features: UPI intents, share sheet, voice, biometrics | ⬜ |
@@ -882,7 +882,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 
 ---
 
-## Phase 7 — Money (write)
+## Phase 7 — Money (write) ✅
 
 **Scope:**
 - Create a group, add members and guests (placeholders), leave a group.
@@ -917,6 +917,94 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
   - **Open: individual payments recorded by someone other than the payer.** Non-payers see only their own split, so a recorder who isn't the payer would edit without seeing the other shares. Keep payer-only edit for individual payments, or show the recorder the full split.
   - **Phase 4 rule to revisit:** "any current member may settle with someone who left" becomes "only the current member who is the payer or receiver".
   - **The web changes too:** hide Edit/Delete and Settle where the new rules forbid them; the server enforces them either way. The live site gets it only when the branch ships.
+
+**Decisions (user, 2026-10-24, at the start of Phase 7):**
+- **Guest payments:** guest ↔ member: the member side or a group admin records it. Guest ↔ guest: group admins only. For individual-payment guests, the guest's owner acts for the guest (today's rule).
+- **Old guest-paid expenses** (no "added by", payer is a guest): group expense → any group admin; individual payment → the guest's owner. Legacy individual payments whose guest has no owner (Q30) stay locked.
+- **Individual payments added by a non-payer:** Q33 applies strictly. Whoever added it edits and deletes it, and the server shows the recorder every share. Old rows: the payer (or a guest payer's owner), unchanged.
+- **Undo with someone who left:** allowed. The recorder, payer or receiver who is still a current member may undo; the reopened balance shows on the "(left)" row and can be settled again. A past exit isn't affected.
+
+**Handoff:**
+- **Backend** (`expense-ai/`; **one additive migration**, this branch only):
+  - **Migration `20261024044044_add_created_by`:** nullable `createdById` on `Expense` and `Settlement`, each with an index and an `ON DELETE SET NULL` foreign key to `User`. Nothing is backfilled: old rows stay NULL and follow the "added by the payer" rule. Applied only to the throwaway local test DB. It reaches Supabase when the branch ships (Phase 11 rollout).
+  - **New `src/lib/entry-permissions.ts`:** the rules in one place.
+    - Group expense: the adder (if still a member), else the payer (if a real current member), else any admin.
+    - Individual payment: the adder, else the acting payer (payer or a guest payer's owner).
+    - Recording a group payment: the payer or the receiver. With one guest side, the other side or an admin; between two guests, an admin.
+    - Undo: the recorder, or anyone who could record it now.
+  - Every create path sets `createdById`: both expense routes, both settlement routes, individual payments and settlements, and the Telegram/WhatsApp bots (through `groupExpenseService.create`).
+  - **Expense PUT/DELETE** return 403 `EXPENSE_NOT_YOURS`. The old "Only the payer can edit/delete this payment" messages are gone.
+  - **Group settlement create** returns 403 `SETTLEMENT_NOT_PARTY`. The guest lookup only counts this group's own guests (from the review), so it reveals nothing about ids elsewhere. This replaces Phase 4's "any member may settle with someone who left": now only the current member on the other side, or an admin for a removed guest.
+  - **New `DELETE /api/settlements/:settlementId`** (`src/lib/settlement-undo-service.ts`):
+    - Locks the group row FOR SHARE, then the payment row FOR UPDATE.
+    - 404 `Payment not found` for a missing payment, a non-member or a solo non-party; 403 `SETTLEMENT_UNDO_FORBIDDEN`.
+    - Writes one `SETTLEMENT_DELETED` activity, clears caches and publishes `SETTLEMENT_DELETED` (group, or each user).
+  - **Read side:**
+    - Group detail, summary and feed rows carry per-viewer `canManage` (expenses) and `canUndo` (settlements). Expense `payer` and settlement `payer`/`receiver` gained `isPlaceholder`.
+    - Individual payments: the recorder now sees every split and gets `canManage`; solo settlements carry `canUndo: true`.
+    - `createdById` is stripped from every detail, summary and feed row.
+    - In the activity feed, the actor of an individual-payment row sees its full `splitUserIds`.
+  - **Docs:** `API_CONTRACT.md` (§1.4 codes, §2.1, §2.2C/D/E, §3.2, §5, §7, §8 Q29/Q31/Q33 resolved, Q30 note) and `api-types.ts` (`canManage`, `canUndo`, the three codes, `DeleteSettlementResponse`).
+- **Tests** (`expense-ai/scripts/`; rewritten by a delegated agent against the rules, not the code, then rerun by me):
+  - Old-rule checks in `lifecycle`, `solo`, `concurrency` and `security/permissions` now assert the new refusals. The former-member cap and lock races are recorded by the current-member side. `BOTH_FORMER` is kept via two removed guests and an admin.
+  - `bots` now asserts `createdById`.
+  - **New area `ownership`** (180 checks): every create path stores the creator; the full expense rule with each legacy and fallback case (adder left, payer guest, account deleted, orphan guest locked); the recorder's solo full view versus a co-participant's trimmed view; the activity-feed rule; the guest settlement matrix on both routes; the undo matrix; balances restored after undo (simplify on and off, straight from cache); undo with a former member and capped re-settle, including an undo racing a capped payment; double undo, sequential and concurrent (exactly one activity); no `createdById` anywhere; realtime events.
+- **Web** (`groups/[groupId]/page.tsx`): Edit/Delete are shown only when `canManage` is true (cached rows without it fall back to the old rule). Payment rows get an Undo button (`canUndo`) with a confirmation. New keys `groupDetail.undoPayment.*`, `groupDetail.errors.undoPayment*` and `apiErrors.{expenseNotYours,settlementNotParty,settlementUndoForbidden,paymentNotFound}` are in en/hi/or; `apiErrors.onlyPayerCan*` are removed. Settle on the web was already only on your own balances, and Manage Guest is admin-only, so both already fit Q29.
+- **App** (`mobile/`; `mobile/README.md` §10 has the map):
+  - **Routes:** `/new-group`, `/expense?groupId[&expenseId]` (group or individual, add or edit), `/settle?…` and `/group-members?groupId`. The Groups tab gained "Create Group" and "Individual Payment". The group screen has a members icon in the header and an "Add Expense" bar. Balance chips open Settle up; for admins, guest rows in Who Owes Whom do too. An expanded expense card shows Edit/Delete when `canManage` is true, and a payment pill is tappable to undo when `canUndo` is true, both behind native confirmations.
+  - **Expense form:**
+    - amount, description (200 cap), category (inferred until picked), date via `@expo/ui`'s drop-in `DateTimePicker` (no new native module), payer, and an equal or custom split;
+    - equal splits are built in whole paise with the leftover on the payer, and custom splits must add up exactly;
+    - the AI "Describe it" draft fills the form from `/parse`;
+    - server 400s show under the field they name, and a payer/split refusal refetches the members;
+    - the individual form picks a friend, a guest (created inline) or an email lookup, with "who paid" and "owes all" or "split equally". Rows with more than two people or an uneven split say to edit on the web.
+  - **Settle:** prefilled amount, the receiver's UPI ID with Copy (`expo-clipboard`, marked sensitive) when you pay, and the former-member cap hint.
+  - **Members:** list with Admin/Guest badges, add by email (any member), add a guest (admins), a guest's balances with per-row Mark settled (admins), and Leave.
+  - **Idempotency:** one key per logical submission (`useSubmitKey`), reused on retry, replaced only after a success; after a 422 `KEY_REUSED` it is kept, so later taps can't duplicate. Every keyed create has a synchronous in-flight guard (from the review). A retried DELETE that gets 404 counts as done. Mutations start refetches without awaiting them, so forms close as soon as the server confirms.
+  - **New package:** `expo-clipboard` (native), so **a new dev build is needed**. A `dangerGhost` Button variant was added. 36 new `mobile.*` keys in en/hi/or (Hindi and Odia drafted by Claude: add them to the native-speaker review).
+- **Acceptance run** (2026-10-24, dev build on `Pixel_6_API_36_Play`, local test DB; the "web" side was the same API the web renders plus a headless-Chrome run of the web page):
+  - **Every mutation is reflected both ways:**
+    - app create, edit, delete, settle and undo were seen in diya's API view;
+    - a payment and an undo done on the "web" showed in the app after a pull (live updates are Phase 9);
+    - **headless Chrome, 10/10:** aarav sees Edit/Delete on his 2 expenses and Undo on the 2 payments he recorded; diya sees Edit only on hers and Undo only on the payment she received; her Undo click confirmed and removed the row on the server.
+  - **Validation errors display inline:** ₹0 ("must be more than ₹0"), −50 ("valid number"), ₹1,000,000,000 ("too large"), a custom split that doesn't add up, and a real **server** refusal (a guest removed on another device while the form was open: "Everyone in the split must be a member of this group" under the split, then the list refreshed and a second Save worked).
+  - **Double-tapping save doesn't duplicate:** two taps on Create Group made 1 group, and two taps on Save Expense made 1 expense (DB counts).
+  - **Two devices, same group:** app and "web" edits interleaved and both ended on the same rows and balances. **But last write wins:** an edit form saved over a change the other device made after it opened (see Open).
+  - Also checked: ₹1,000 split three ways is 333.34/333.33/333.33 (leftover on the payer); a custom 400/500/300 edit; delete; settle from a chip (prefilled, edited to ₹100); undo restores the dues; the UPI card with Copy → "Copied!"; individual payment to a new guest; the recorder-not-payer case (the payer sees no Edit, the recorder does); the AI draft (regex fallback with the dummy key) → saved; leave refused with balances, then leave succeeds; an admin's Mark settled for a guest's debt to someone else; a non-admin third party refused (403).
+  - **Suites** (final, after all fixes): `e2e-correctness.mjs` **1759/1759** (1564 + 180 `ownership` + 15 new checks in the updated areas), `e2e-security.mjs` **532/532**; then, after the review's guest-lookup fix, `lifecycle` + `ownership` + `concurrency` **661/661** and `e2e-security.mjs` **532/532** again. Auth routes weren't touched, so the auth suites weren't rerun.
+  - Backend `tsc` clean; eslint clean on every changed backend file, and the web group page has the same 66 pre-existing problems as HEAD. App `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` clean.
+  - **Review:** one independent review of the whole diff found no auth, data-loss, lock or privacy bugs, and 6 low-severity items. Fixed: the double-submit hole on the simpler create screens, the key reset after `KEY_REUSED`, and the unscoped guest lookup. Left: see Open.
+- **Follow-up run on the user's phone** (2026-10-24, Redmi 9 M2004J19C, Android 12/MIUI, new local dev build):
+  - **Keyboard bug found and fixed:** RN 0.88 draws edge to edge, so on Android the window no longer shrinks for the keyboard. Save and the split chips stayed hidden behind the keyboard, and so did the guest-name field on the members screen. The expense, settle and members screens now use `KeyboardAvoidingView behavior="padding"` on both platforms, with `keyboardVerticalOffset={useHeaderHeight()}` (from `expo-router/react-navigation`). Rechecked on the phone: Save and the guest field sit above the keyboard. Any new form screen needs the same.
+  - **Date picker** (`@expo/ui` drop-in): the native dialog opens with the right range; picking 20 Oct showed "20 Oct 2026" and saved as `2026-10-20 00:00` UTC. The dialog uses Android's default Material colours (pink), not the app accent: cosmetic, left for Phase 11 polish.
+  - **Connection lost, then retry:** with the phone cut off from the server (`adb reverse --remove`), Save showed "Can't reach the server…" and kept the form. After reconnecting, Save made exactly **1** row.
+  - **UPI copy:** pasting into an app field gave exactly `diya@okaxis`.
+  - **Hindi + dark:** the Groups tab, group screen, expense form, settle and members screens have no clipping, and the money colours are right. Cosmetic: in dark mode the selected option of the shared `Segmented` primitive (Phase 5) is hard to tell from the unselected one. The phone was put back to English and System theme afterwards.
+  - Category inference worked as you type ("Cab" → Transport).
+  - Testing notes: MIUI needs about 1.5 s after a tap before a field has focus, so the scratchpad `ui.py` waits that long. Metro may come up on 8082 if 8081 is taken: `adb reverse` that port and open by intent.
+- **Not verified:**
+  - **iOS** (no Mac).
+  - **A TalkBack pass** on the new screens.
+  - **Hindi/Odia layouts** of the new screens: the keys exist, but they weren't looked at on the device.
+  - **The real Gemini parse** (dummy key).
+  - **The clipboard contents** (Android 10+ hides them from adb); only the "Copied!" state was seen.
+- **Open for the user:**
+  - **Lost updates on concurrent edits** (Phase 4: no row versioning). If two people edit the same expense, the later save silently overwrites the earlier one. A fix is an optional "expected version" on `PUT /api/expenses/:id` (409 when the row changed since the form opened); it's additive but changes the contract. Decide whether it's wanted, and when.
+  - **The adder-left fallback** was chosen in this phase (not asked): when the person who added a group expense leaves, the payer (or, for a guest payer, any admin) can manage it, so it never becomes uneditable. Confirm or change.
+- **Leftovers / notes for later phases:**
+  - **Not built (group admin):** rename, archive, delete group, role change and remove member. Phase 7's scope was create/add/leave; put these in Phase 8 or a small follow-up.
+  - "Expense vs income" in the Phase 7 scope: group expenses are always EXPENSE on the server; income lives in personal transactions (Phase 8).
+  - From the review, low severity:
+    - per-viewer flags can be cached stale for up to 120 s when a detail build races a role change or leave (UI only; the server re-checks every write);
+    - the app treats any 404 `Payment not found` on undo as done (only reachable with a stale `canUndo`);
+    - `groupSettlementService.create` maps only `payerId` from a legacy token id, not `receiverId` (pre-existing; current tokens use the DB id).
+  - **Phase 9:** handle `SETTLEMENT_DELETED` like `SETTLEMENT_ADDED`.
+  - **Driving the emulator over adb** (for future runs):
+    - `input text` garbles digits on the number pad ("400" became "-400"), so use key events;
+    - Back to hide the keyboard can close the screen if the keyboard is already closing;
+    - Expo's floating dev-tools gear covers the header's right button (drag it away);
+    - uiautomator dumps hang when the emulator wedges (restart it);
+    - the scratchpad `ui.py` has `set`/`hidekb` helpers that handle all of these.
 
 ---
 

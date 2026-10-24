@@ -92,6 +92,7 @@ export async function POST(req: Request) {
             category: expenseCategory,
             groupId: null,
             paidById: payerUserId,
+            createdById: user.id,
             transactionDate: expenseDate ?? new Date(),
           },
         });
