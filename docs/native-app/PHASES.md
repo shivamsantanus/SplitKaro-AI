@@ -20,7 +20,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 6 | Groups (read): dashboard, groups list, group detail | ✅ Done (2026-10-22), plus cursor pagination (Q20) on the backend, this branch only |
 | 7 | Money (write): expenses, splits, settle up, individual payments | ✅ Done (2026-10-24), with the Q29/Q31/Q33 permission rules and the `createdById` migration on the backend, this branch only |
 | 8 | Personal finance, activity, friends, profile | ✅ Done (2026-10-24), plus the group admin tools Phase 7 left out; one additive backend change (overview `month`/`year`, Q15), this branch only |
-| 9 | Realtime (SSE) + push notifications + deep links | ⬜ |
+| 9 | Realtime (SSE) + push notifications + deep links | ✅ Done (2026-10-25), Android: Firebase (FCM) set up; one additive migration (`DeviceToken`, `PushTicket`), this branch only. iOS push waits for Apple |
 | 10 | Native features: UPI intents, share sheet, voice, biometrics | ⬜ |
 | 11 | Release: store builds, privacy, production backend rollout | ⬜ |
 
@@ -49,7 +49,7 @@ node scripts/dev-redis.mjs --chaos                # separate terminal: in-memory
 export DATABASE_URL=postgresql://postgres@localhost:55432/splitkaro_test
 export DIRECT_URL=$DATABASE_URL REDIS_URL=redis://127.0.0.1:6399 ALLOW_DEV_LOGIN=1 \
   WHATSAPP_ACCESS_TOKEN=dummy TELEGRAM_BOT_TOKEN=dummy GEMINI_API_KEY=dummy \
-  REALTIME_REVALIDATE_MS=3000 WHATSAPP_APP_SECRET=e2e-wa-app-secret E2E_SERVER_LOG=<file next dev writes to>
+  REALTIME_REVALIDATE_MS=3000 WHATSAPP_APP_SECRET=e2e-wa-app-secret E2E_SERVER_LOG=<file next dev writes to>   EXPO_PUSH_API_URL=http://127.0.0.1:3199 PUSH_RECEIPT_DELAY_MS=0 PUSH_RECEIPT_INTERVAL_S=1
 npx prisma migrate deploy && node scripts/seed-test-users.mjs
 npx next dev -H 0.0.0.0 -p 3100                   # same shell, so the env overrides .env
 node scripts/e2e-mobile-auth.mjs                  # 45 checks, against http://localhost:3100
@@ -58,7 +58,7 @@ node scripts/e2e-correctness.mjs                  # Phase 4 correctness suite (e
 node scripts/e2e-correctness.mjs resilience       # Redis chaos checks; needs dev-redis --chaos, disrupts Redis, run alone
 ```
 
-`REALTIME_REVALIDATE_MS` shortens the SSE re-check interval for the realtime checks; the server honours it only outside production with a local DB. `WHATSAPP_APP_SECRET` lets the bots checks sign webhook payloads. Both must be set in the server's shell and the test shell.
+`REALTIME_REVALIDATE_MS` shortens the SSE re-check interval for the realtime checks; the server honours it only outside production with a local DB. Since Phase 9, `EXPO_PUSH_API_URL` sends pushes to the mock that the `push` area starts on port 3199 (`E2E_EXPO_MOCK_PORT`), and the two `PUSH_RECEIPT_*` variables make receipts checkable at once; same local-only guard. **For a real push to a phone, start the server without these three**, or pushes go to the mock (or to nothing). `WHATSAPP_APP_SECRET` lets the bots checks sign webhook payloads. Both must be set in the server's shell and the test shell.
 
 Keep the two `export` lines separate: in one line, `DIRECT_URL=$DATABASE_URL` expands before `DATABASE_URL` is set, and `prisma migrate deploy` uses `DIRECT_URL`.
 
@@ -88,6 +88,7 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - The e2e script deletes **every** `MobileSession` row in the test DB, so any app signed in to the same server is signed out by it.
 - The local cluster runs in IST while Prisma stores UTC, so use `now() at time zone 'utc'` in manual SQL.
 - Stop the cluster when done: `pg_ctl -D <scratch>/pgdata stop`.
+- **Give every `next dev` restart a new log file** (Phase 9). Killing only the server's child leaves the `npx` wrapper holding the old file handle; its last write lands past the new server's data and fills the gap with NULs, so the log-reading checks (bots, security) fail. Kill the whole tree (`taskkill /T`) and use a fresh `E2E_SERVER_LOG`.
 
 ### Conventions
 - **Backend** (`expense-ai/`): follow `expense-ai/CLAUDE.md`. Auth in routes is `getAuthSession()` from `@/lib/session` (cookie or bearer), never `getServerSession` directly. Error bodies are `{ message }`, matching every existing route.
@@ -1148,6 +1149,59 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - An expense added on the web appears on a foregrounded phone within seconds.
 - A backgrounded phone gets a push, and tapping it opens the right group.
 - Logout stops pushes to that device.
+
+**Decisions (user, 2026-10-24, at the start of Phase 9):**
+- **Q19: small fix only.** Creating a group tells the creator's open stream at once. No `id:` lines and no replay: the app refetches what's on screen after every reconnect.
+- **Redis is on the free plan (30 connections).** Keep one connection per open stream for now; the app closes its stream when backgrounded. Sharing one subscriber per server instance is a Phase 11 item.
+- **Firebase (FCM) is set up in this chat**, guided one step at a time, after the push code is built. iOS push stays blocked until Apple is paid.
+- **Push text is in the device's language, with details** ("Diya added Dinner, ₹1,200, in Goa Trip"). The phone registers its app language with its token, and the server writes the text from the web's locale files. UPI IDs and emails never appear. Events: an expense or payment that involves you is added, edited, deleted or undone; you're added to or removed from a group; a group is deleted. The person who did it gets no push.
+- **Deep links stay on the custom scheme** (`splitkaroai://group/<id>`, as since Phase 6). Verified Android App Links need the Play signing key's SHA-256 in `assetlinks.json` on the live site, so they wait for Phase 11 (with Q25's in-app bot-link screen).
+
+**Handoff:**
+- **Backend** (`expense-ai/`; **one additive migration**, this branch only):
+  - **Migration `20261024150441_add_device_tokens`:** two new tables. `DeviceToken` (token unique, platform, locale, user, and a **unique `mobileSessionId` with `ON DELETE CASCADE`**, so logout, sign out of all devices and reuse revocation delete the device's token). `PushTicket` (Expo ticket id → device token, for receipts). Applied only to the throwaway local DB; it reaches Supabase with the Phase 11 rollout.
+  - **`PUT`/`DELETE /api/mobile/push-token`:** mobile bearer with `sid` only (a cookie gets 403). One row per token and per session: a token registered by another account moves to it, a new token for the session replaces the old one. Validation, races (P2002 retry) and a session deleted mid-insert (401) are covered.
+  - **`src/lib/push-service.ts`:** builds per-recipient text from the web locale files (`push.*`, en/hi/or, drafted by Claude: add them to the native-speaker review) in each device's registered language, and sends through Expo's API **after the response** (`after()`), so a push never slows or fails a write. Who gets what is the table in `API_CONTRACT.md` §3.3. The actor is never notified, and only installs with an unexpired session are.
+  - **Pruning:** `DeviceNotRegistered` tickets delete the token at once; receipts are checked after a later send, at most once a minute across instances (Redis key `push:receipts:checked`), and a ticket still unanswered after 2 h is dropped.
+  - Push calls were added to: both expense create routes, expense PUT/DELETE (group: payer and split before **and** after an edit), the Telegram/WhatsApp group saves (via `notifyGroupExpenseCreated(expense, actorId)`), both settlement routes, settlement undo (`UndoneSettlement` now carries `amount`), add member, remove member, and group delete (the name is read inside the transaction).
+  - **Q19:** `POST /api/groups` publishes `GROUP_CREATED` `{groupId}` on the creator's user channel; `realtime.ts` subscribes on it like `MEMBER_ADDED`.
+  - **Test overrides** (local DB and non-production only): `EXPO_PUSH_API_URL`, `PUSH_RECEIPT_DELAY_MS`, `PUSH_RECEIPT_INTERVAL_S`; see the recipe above.
+- **Tests:** new `push` area in `scripts/e2e-correctness.mjs` (54 checks) with a local Expo mock: registration (auth, cookie and no-`sid` refusals, 8 bad bodies, idempotency, token replacement and moves, 4 parallel registrations, unregister, logout and revoke-all cascades, two installs), delivery for every trigger with exact recipients and en/hi/or text, no PII, paths, expired sessions, leaving pushes nothing, both pruning paths, an Expo 500 and a hanging Expo (the write still answers in under 3 s), and `GROUP_CREATED` subscribing the stream within 800 ms.
+- **App** (`mobile/`; `mobile/README.md` §12 realtime and §13 push):
+  - **Realtime** (built by a delegated agent, reviewed by me): `src/realtime/` (an `expo/fetch` SSE parser, the event → query-key map with 400 ms coalescing, and a connection manager), and `openEventStream()` in `src/api/client.ts`. One stream at a time, only while signed in, active and online. 10 s connect and 40 s idle watchdogs, 1-30 s jittered backoff with the server's `retry:` as a floor, a reconnect 45 s before the access token expires, `reauth` handling, and everything on screen refetched after each `connected`. The dev diagnostics card shows the stream state.
+  - **Push:** `src/notifications/push.ts`. Channel `activity`, one automatic permission ask per install (Android 13+), made only once the app is in front, registration with the app language, re-registration on language change, FCM rotation and daily, run one at a time. Taps open only whitelisted paths; the last tap is cleared on sign-in and sign-out. Foreground pushes show as a banner without sound. The Me tab has a Notifications card (on; off with Turn on; blocked with Open settings).
+  - **Offline sign-out (from the review):** a logout that can't reach the server is kept in a SecureStore "pending revoke" list and retried at the next start and when the phone is back online. This also closes the Phase 1 leftover about offline logouts leaving the server session alive.
+  - **New package:** `expo-notifications` (native: **a new dev build is needed**; Phase 9's is on the Redmi). `app.json`: the `expo-notifications` plugin (placeholder monochrome icon, brand green, default channel) and `android.googleServicesFile`. `google-services.json` is committed (public identifiers only, per Expo's docs). 7 new `mobile.notifications.*` keys in en/hi/or (Hindi and Odia drafted by Claude: add them to the review), plus `mobile.dev.realtime`.
+- **Firebase** (guided, step by step): Firebase was added to `split-karo-491319` (Spark, free, no Analytics), the Android app `com.splitkaro.app` was registered, and its FCM V1 service-account key was uploaded to Expo. IDs are in `ACCOUNTS.md` §1. The user was asked to delete the downloaded key file.
+- **Acceptance run** (2026-10-24/25, Redmi 9 M2004J19C, Android 12/MIUI, local dev build against the local test server **without** the push overrides, so pushes went through Expo and FCM for real):
+  - **An expense added elsewhere appears on a foregrounded phone within seconds:** Diya added one over the API while Goa Trip was open; it was on screen about 5 s after the 201, measured with screen dumps that take 2-3 s each.
+  - **A backgrounded phone gets a push:** "Goa Trip (test): diya added Dinner at Thalassa, ₹1,200" (channel `activity`, brand colour), and with the app process killed too ("Flat 402 (test): diya added Wifi bill, ₹600").
+  - **Tapping it opens the right group:** with the app in the background, a tap from Home opened Goa Trip. **With the app killed (cold start), the dev build lands on Home**: the dev launcher restarts the activity and drops the notification. A **release build** (`--variant release`, installed temporarily) opened the group screen on a cold-start tap. Its data didn't load only because release builds block the test server's plain HTTP.
+  - **Logout stops pushes:** after sign-out the user's session and token were gone, and an expense Diya added produced no notification in 15 s. **Offline sign-out:** with the server unreachable the token survived the sign-out; after reconnecting and restarting, the app's retried logout (204) deleted the session and token.
+  - Before sign-out the Me tab showed "Notifications: On" and "Live updates: connected".
+  - **Android 13+ permission, on the `Pixel_6_API_36_Play` emulator (Android 16), after the phone run:**
+    - **Bug found and fixed:** Android 13+ reports a never-asked permission as "denied, can ask again", not "undetermined", so the first version never asked by itself: every Android 13+ user would have needed the Me tab to get pushes. The app now asks once per install (remembered in AsyncStorage). A second bug showed up right after: an ask made during start-up (the dev launcher restarts the activity) showed no dialog but used up that one ask. The ask now waits until the app is active, 1.5 s after the signed-in screens mount.
+    - After clearing the app's data: signing in showed "Allow SplitKaro AI to send you notifications?" by itself; Allow → Me tab "On".
+    - Don't allow → "Off" with Turn on; Turn on → the prompt again; Don't allow → "Blocked in your phone settings." (Android marks it user-fixed); Open settings → the app's settings page; enabling it there and pressing Back → "On".
+    - The emulator can't fetch a push token (`AUTHENTICATION_FAILED` from Play services: no Google account on it), so registration there was checked on the phone only.
+  - **Real Expo receipts:** a push to the phone at 05:16 UTC got a real ticket; a send at 05:34 fetched its receipt (`ok`), cleared the ticket and kept the token, with no Expo errors logged.
+  - **Bug found on the phone and fixed:** `addPushTokenListener` fires on every token read, and the first version re-registered from it: about 14 PUTs a second (each also a call to Expo). It now compares with the last token; after a cold start there was exactly one registration.
+  - **Suites** (final, fresh server): `e2e-correctness.mjs` **1829/1829** (1775 + 54 `push`), `resilience` **140/140**, `e2e-security.mjs` **532/532**, `e2e-mobile-auth.mjs` **45/45**. No auth route changed, so the Google suite wasn't rerun.
+  - **Checks:** backend `tsc` and eslint on every changed file clean; app `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` clean (rerun after the permission fix).
+  - **Review:** one independent review of the whole diff found no serious defects and 5 items, all fixed: offline sign-out leaving pushes on (above), a stale tap replayed after the next sign-in, no re-registration after the server pruned a token, out-of-order language registrations, and receipt checks starving behind unanswered tickets. The fixes were re-checked by typecheck, lint and the suites; the offline sign-out fix also on the phone.
+- **Not verified:**
+  - **iOS** (no Mac; APNs needs the Apple account).
+  - **A cold-start tap in a release build against a real server** (the release check had no data). Recheck in Phase 11.
+  - **A TalkBack pass** on the Notifications card.
+- **Open for the user:**
+  - Set MIUI Sleep back from "Never" if it was changed for testing.
+  - Native-speaker review: the `push.*` web keys and the new `mobile.notifications.*` keys.
+- **Leftovers / notes for later phases:**
+  - **Phase 11:** check a cold-start tap in the release build; replace the placeholder notification icon; register App Links (`assetlinks.json` with the Play signing SHA-256) and decide the bot-link screen (Q25); share one Redis subscriber per server instance (free plan: 30 connections, one per open stream); `EXPO_ACCESS_TOKEN` only if Expo's enhanced push security is turned on.
+  - Lost-update "expected version" check: **kept deferred** (user, 2026-10-25, end of Phase 9). Only the adder edits (Q33), and live updates show the other change within seconds; last write still wins. Revisit only if it causes a real problem.
+  - With no sends, receipts aren't checked (no scheduler); stale tokens are caught at the next send's ticket instead.
+  - Hot reload didn't replace the push module once on the phone (an old listener kept looping until a cold restart). After module-level changes, force-stop the app.
+  - **MIUI:** USB installs need a tap on the phone ("Install via USB"), or they fail with `INSTALL_FAILED_USER_RESTRICTED`. `am kill` (not force-stop) imitates MIUI killing the app; a force-stopped app gets no FCM messages.
 
 ---
 

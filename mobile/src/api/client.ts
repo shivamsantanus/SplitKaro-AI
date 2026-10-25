@@ -5,7 +5,9 @@ import { Platform } from 'react-native';
 import { IDEMPOTENCY_KEY_HEADER, type AuthTokens, type AuthUser } from '@/api/types';
 import {
   clearStoredSession,
+  readPendingRevokes,
   readStoredSession,
+  writePendingRevokes,
   writeStoredSession,
   type StoredSession,
 } from '@/auth/token-storage';
@@ -86,17 +88,27 @@ type SendOptions = {
   body?: unknown;
   token?: string;
   signal?: AbortSignal;
-  timeoutMs?: number;
+  // null: no total timeout, for the event stream, which lives as long as the caller's signal.
+  timeoutMs?: number | null;
   idempotencyKey?: string;
+  accept?: string;
 };
 
 async function send(
   path: string,
-  { method = 'GET', body, token, signal, timeoutMs = REQUEST_TIMEOUT_MS, idempotencyKey }: SendOptions,
+  {
+    method = 'GET',
+    body,
+    token,
+    signal,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    idempotencyKey,
+    accept = 'application/json',
+  }: SendOptions,
 ) {
   // Native fetch has no default timeout, so a black-holed server would hang forever.
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const headers: Record<string, string> = { Accept: 'application/json' };
+  const timeout = timeoutMs === null ? null : AbortSignal.timeout(timeoutMs);
+  const headers: Record<string, string> = { Accept: accept };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
   if (idempotencyKey) headers[IDEMPOTENCY_KEY_HEADER] = idempotencyKey;
@@ -106,7 +118,7 @@ async function send(
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout ?? undefined),
       // Bearer only: a stray cookie session would mask bugs in the token path.
       credentials: 'omit',
     });
@@ -114,7 +126,7 @@ async function send(
     // Caller cancellation (e.g. TanStack Query) must surface as-is so it is ignored.
     if (signal?.aborted) throw error;
     // expo/fetch rejects with an unexported FetchError, so classify by state, not type.
-    throw new NetworkError(timeout.aborted ? 'timeout' : 'unreachable', error);
+    throw new NetworkError(timeout?.aborted ? 'timeout' : 'unreachable', error);
   }
 }
 
@@ -281,6 +293,44 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return readJson<T>(res);
 }
 
+// GET /api/events (API_CONTRACT §3.1): the same token rules as apiRequest, but no total timeout,
+// so the caller's signal and watchdogs bound it. The caller owns (and must cancel) the body.
+export async function openEventStream(
+  signal: AbortSignal,
+): Promise<{ response: Response; accessExpiresInMs: number }> {
+  const startedIn = generation;
+  const open = (token: string) =>
+    send('/api/events', { token, signal, timeoutMs: null, accept: 'text/event-stream' });
+
+  let current = await sessionForRequest();
+  if (generation !== startedIn) throw new SessionEndedError();
+  let res = await open(current.accessToken);
+
+  if (res.status === 401) {
+    await res.body?.cancel().catch(() => {});
+    const latest = session;
+    if (generation !== startedIn || !latest) throw new SessionEndedError();
+    current = latest.accessToken !== current.accessToken ? latest : await refreshSession();
+    if (generation !== startedIn) throw new SessionEndedError();
+    res = await open(current.accessToken);
+  }
+
+  if (!res.ok) {
+    const error = await readError(res);
+    // The stream answers 404 "User not found" only when the account itself is gone.
+    if (res.status === 404 && error.message === 'User not found') {
+      await endSession(startedIn);
+      throw new SessionEndedError();
+    }
+    throw error;
+  }
+  if (generation !== startedIn) {
+    await res.body?.cancel().catch(() => {});
+    throw new SessionEndedError();
+  }
+  return { response: res, accessExpiresInMs: msUntilAccessExpiry(current) };
+}
+
 // A fresh key for one logical create; keep it until that submission succeeds or is abandoned.
 export function newIdempotencyKey() {
   return Crypto.randomUUID();
@@ -345,6 +395,7 @@ async function completeSignIn(res: Response): Promise<AuthUser> {
   return tokens.user;
 }
 
+// True once the server has answered for the token (any non-5xx: revoked, or already unknown to it).
 async function revokeOnServer(refreshToken: string) {
   try {
     const res = await send('/api/mobile/auth/logout', {
@@ -353,10 +404,31 @@ async function revokeOnServer(refreshToken: string) {
       timeoutMs: LOGOUT_TIMEOUT_MS,
     });
     await res.body?.cancel();
+    return res.status < 500;
   } catch {
-    // Offline or server down: the device no longer holds the token, and the
-    // server session expires on its own.
+    return false;
   }
+}
+
+let pendingRevokeRun: Promise<void> | null = null;
+
+// Retries logouts that failed offline: until the server revokes them, that session keeps the
+// phone's push token, so a signed-out phone would keep getting notifications.
+export function retryPendingRevokes() {
+  pendingRevokeRun ??= enqueueStorage(async () => {
+    const pending = await readPendingRevokes();
+    if (pending.length === 0) return;
+    const left: string[] = [];
+    for (const token of pending) {
+      if (!(await revokeOnServer(token))) left.push(token);
+    }
+    // Read again: a sign-out may have queued another token meanwhile.
+    const latest = await readPendingRevokes();
+    await writePendingRevokes([...left, ...latest.filter((token) => !pending.includes(token))]);
+  }).finally(() => {
+    pendingRevokeRun = null;
+  });
+  return pendingRevokeRun;
 }
 
 // Clears local state first so signing out always works, even offline, then tells
@@ -365,7 +437,9 @@ async function revokeOnServer(refreshToken: string) {
 export async function signOut() {
   const current = session;
   await endSession(generation);
-  if (current) await revokeOnServer(current.refreshToken);
+  if (current && !(await revokeOnServer(current.refreshToken))) {
+    await enqueueStorage(async () => writePendingRevokes([...(await readPendingRevokes()), current.refreshToken]));
+  }
 }
 
 // Only the dev diagnostics card calls these, and it renders under __DEV__. They touch

@@ -857,6 +857,7 @@ async function handleGroupSave(phone: string, userId: string): Promise<void> {
   }
 
   const { fields, dateReplaced } = toBotSaveFields(pending.expense);
+  let saved: { id: string; groupId: string | null };
   try {
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -872,7 +873,7 @@ async function handleGroupSave(phone: string, userId: string): Promise<void> {
         ? equalSplits(fields.amount, pending.selectedMemberIds, { preferUserId: userId })
         : undefined;
 
-    await groupExpenseService.create({
+    saved = await groupExpenseService.create({
       groupId: pending.groupId,
       requesterId: userId,
       actorName: user.name,
@@ -898,7 +899,7 @@ async function handleGroupSave(phone: string, userId: string): Promise<void> {
     throw error;
   }
 
-  await notifyGroupExpenseCreated(pending.groupId);
+  await notifyGroupExpenseCreated(saved, userId);
 
   await sendMessage(
     phone,

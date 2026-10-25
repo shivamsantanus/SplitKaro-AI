@@ -53,3 +53,26 @@ export async function clearStoredSession() {
     // Nothing more to do: a failed delete leaves tokens the server will reject or revoke.
   }
 }
+
+// Refresh tokens whose logout never reached the server (signed out offline). Until the server revokes
+// them their session, and that device's push token, stay alive, so the revoke is retried later.
+const PENDING_REVOKE_KEY = 'splitkaro.pendingRevoke.v1';
+const PENDING_REVOKE_MAX = 5;
+
+export async function readPendingRevokes(): Promise<string[]> {
+  try {
+    const parsed: unknown = JSON.parse((await SecureStore.getItemAsync(PENDING_REVOKE_KEY)) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((token): token is string => typeof token === 'string' && token.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function writePendingRevokes(tokens: string[]) {
+  try {
+    if (tokens.length === 0) await SecureStore.deleteItemAsync(PENDING_REVOKE_KEY);
+    else await SecureStore.setItemAsync(PENDING_REVOKE_KEY, JSON.stringify(tokens.slice(-PENDING_REVOKE_MAX)));
+  } catch {
+    // Best effort: the server session still expires on its own.
+  }
+}

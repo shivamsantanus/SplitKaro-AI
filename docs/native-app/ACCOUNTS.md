@@ -21,6 +21,8 @@ Start a chat with: *"Read `docs/native-app/ACCOUNTS.md` and set up the remaining
 | OAuth Android client "SplitKaro Android" | package `com.splitkaro.app`, SHA-1 `9D:05:27:7C:08:F4:AD:3E:89:EA:2F:EA:92:DB:53:26:6A:30:FB:23` (the private debug key on this PC, `%USERPROFILE%\.android\splitkaro-debug.keystore`) | Local `npx expo run:android` builds |
 | OAuth Android client "SplitKaro Android (EAS)" | package `com.splitkaro.app`, SHA-1 `DE:0E:AA:84:21:BB:7D:28:62:29:C6:2C:96:5F:18:D9:2C:E6:2A:54` | EAS cloud builds |
 | **Expo account** | User `luckythesinner`; team **`luckythesinners-team`** owns project `splitkaro-ai` (`ef9d6f71-9fcb-4d0f-a50f-2dadeeb35551`). Free plan. EAS holds the Android keystore. | EAS builds, and later EAS Submit, Update and push |
+| **Firebase on Split-Karo** (Phase 9, 2026-10-24) | Firebase added to the existing `split-karo-491319` project, Spark (free) plan, Google Analytics not used. Android app "SplitKaro Android" `com.splitkaro.app`, app id `1:701058166095:android:d927218dfc4fd005ce293a`. Its `google-services.json` is committed at `mobile/google-services.json` (public identifiers only). | FCM, which Expo's push service uses for Android |
+| FCM V1 service account key | Generated in Firebase > Project settings > Service accounts (the `firebase-adminsdk-fbsvc` account) and uploaded to expo.dev > splitkaro-ai > Credentials > Android > `com.splitkaro.app` > FCM V1 service account key. **The JSON is secret:** Expo holds the only copy; it isn't in the repo. To rotate: generate a new key, upload it, then delete the old key in Google Cloud > IAM > Service accounts. | Expo sending Android pushes |
 | Google Cloud project `94765799379` | Auto-created by Firebase; has an auto-created web client. **Not used by the app.** | Nothing yet; candidate for cleanup (step 2.1) |
 
 ### Web app (already live, untouched by the native work)
@@ -78,7 +80,7 @@ Needed for any iOS build, TestFlight, the App Store and **Sign in with Apple**.
 - **Open decision first:** how to handle Sign in with Apple's hidden (private relay) emails
   (Phase 2's iOS question).
 
-### 2.4 Firebase in the Split-Karo project (free) — needed for Android push (Phase 9)
+### 2.4 Firebase in the Split-Karo project (free) — ✅ DONE in Phase 9 (2026-10-24), see section 1
 
 - Expo push notifications on Android go through **FCM**, which needs a Firebase project. Add
   Firebase to the **existing Split-Karo** Google Cloud project, so everything stays in one place.

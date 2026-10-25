@@ -445,3 +445,69 @@ screen gives admins "Make admin" (not for guests) and "Remove".
 | Profile and sign-out-everywhere | `src/hooks/mutations/use-account-mutations.ts` |
 | Month stepper, include-group switch, transaction row | `src/components/personal/` |
 | Activity and People segments | `src/components/groups/activity-list.tsx`, `people-list.tsx` |
+
+## 12. Realtime (Phase 9)
+
+While the app is in the foreground, online and signed in, it keeps one `GET /api/events`
+stream open (API_CONTRACT §3) and refetches what each event changed. It closes on
+background, offline and sign-out, and reopens on return. Personal transactions publish
+nothing, so focus refetching still covers them.
+
+| Piece | File |
+|---|---|
+| Opening the stream with the bearer token (refresh-and-retry, no 15 s timeout, 404 signs out) | `openEventStream()` in `src/api/client.ts` |
+| Event-stream parser (`expo/fetch` chunks, `retry:`, comments) | `src/realtime/sse-parser.ts` |
+| Event → query keys, 400 ms coalescing | `src/realtime/event-invalidation.ts` |
+| Lifecycle, watchdogs, backoff, `useRealtimeStatus()` | `src/realtime/connection.ts` |
+| Mounted once for signed-in users | `<RealtimeConnection />` in `src/app/(app)/_layout.tsx` |
+
+- **Watchdogs:** no `connected` within 10 s, or no bytes for 40 s (the server pings every 15 s): drop and reconnect.
+- **Backoff:** 1 s doubling to 30 s with jitter, never below the last `retry:` (15 s after a
+  "reconnect later" frame); reset by a `connected`.
+- **Tokens:** the stream reconnects 45 s before the access token expires, so the reopen
+  refreshes it. `reauth` `expired`/`revoked` reconnects at once (a 401 from the refresh signs
+  out); `gone` signs out.
+- **After every `connected`:** everything that may be on screen is invalidated, except the
+  personal insights (each refetch is an AI call).
+- **A group deleted, or one we left or were removed from:** its cached queries are dropped; an
+  open screen for it refetches once, gets the 403 and shows "Group not available".
+
+## 13. Push notifications and deep links (Phase 9)
+
+The server sends pushes through Expo's push service, which reaches Android through FCM
+(Firebase on the Split-Karo project; see `docs/native-app/ACCOUNTS.md`). iOS needs the
+Apple account and isn't set up.
+
+| Piece | File |
+|---|---|
+| FCM config (public identifiers, committed) | `google-services.json`, `android.googleServicesFile` in `app.json` |
+| Notification icon, colour, default channel | the `expo-notifications` plugin in `app.json` |
+| Registration, the Me-tab permission state, tap routing | `src/notifications/push.ts` |
+| Mounted once for signed-in users | `usePushRegistration()` and `useNotificationTaps()` in `src/app/(app)/_layout.tsx` |
+| Retrying a logout that failed offline | `retryPendingRevokes()` in `src/api/client.ts` |
+
+- **Registration:** after sign-in the app creates the Android channel `activity`, asks for
+  permission once per install (Android 13+ only; see below), gets the Expo push token and `PUT`s it with
+  the app language to `/api/mobile/push-token`. It re-registers when the language changes,
+  when FCM rotates the token, and at least once a day. Registrations run one at a time.
+- **Android 13+ reports a never-asked permission as "denied, can ask again"**, not "undetermined",
+  so the one automatic ask is remembered in AsyncStorage (`push.permissionAsked`). It is made only
+  while the app is active, 1.5 s after the signed-in screens mount: an ask during start-up shows
+  no dialog (the dev launcher restarts the activity) but would still use up the one ask.
+- **`addPushTokenListener` fires every time the token is read**, not only on a change: compare
+  with the last value, or it loops (it did, once, at 14 requests a second).
+- **Stopping pushes:** the server deletes the token with its session, so sign-out and "sign
+  out of all devices" stop them. A sign-out that can't reach the server keeps the refresh
+  token in a "pending revoke" list (SecureStore) and retries at the next start and whenever
+  the phone comes back online.
+- **Taps:** `data.path` is `/group/<id>`, `/group/solo-transactions` or `/groups`; anything
+  else is ignored. The last tap is cleared on sign-in and sign-out, so it never replays for
+  another user. In the foreground a push shows as a banner without sound.
+- **Dev builds don't route a tap that cold-starts the app** (it lands on Home): the dev
+  launcher restarts the activity and drops the notification. A release build routes it
+  (checked on the Redmi in Phase 9). Test cold starts with `npx expo run:android --variant release`.
+- **Deep links** use the custom scheme: `splitkaroai://group/<id>`. Verified https App Links
+  wait for the Play signing key (Phase 11).
+- After changing `app.json` or `google-services.json`, run `npx expo prebuild --clean -p android`
+  and rebuild.
+

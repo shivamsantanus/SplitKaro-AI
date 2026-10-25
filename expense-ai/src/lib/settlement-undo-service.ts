@@ -15,7 +15,7 @@ const paymentNotFound = () => new RequestError(PAYMENT_NOT_FOUND, 404);
 
 const partySelect = { id: true, name: true, isPlaceholder: true } as const;
 
-export type UndoneSettlement = { groupId: string | null; payerId: string; receiverId: string };
+export type UndoneSettlement = { groupId: string | null; payerId: string; receiverId: string; amount: number };
 
 // Q31: deleting a payment restores the dues, because balances are recomputed from the ledger.
 // Undo is allowed when one side has since left: the reopened balance shows on their "(left)" row.
@@ -82,6 +82,6 @@ export async function undoSettlement(
       },
     });
 
-    return { groupId: current.groupId, payerId: current.payerId, receiverId: current.receiverId };
+    return { groupId: current.groupId, payerId: current.payerId, receiverId: current.receiverId, amount: current.amount };
   }, GROUP_TX_OPTIONS);
 }

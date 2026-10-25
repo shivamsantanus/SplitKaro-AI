@@ -3,6 +3,7 @@ import type { Prisma } from "@/generated/prisma";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushExpenseChange, pushExpenseSaved } from "@/lib/push-service";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import {
   notifySoloParticipants,
@@ -186,7 +187,7 @@ export async function DELETE(
         },
       });
 
-      return { groupId: current.groupId, participantIds };
+      return { groupId: current.groupId, participantIds, description: current.description, amount: current.amount };
     }, GROUP_TX_OPTIONS);
 
     if (deleted.groupId) {
@@ -194,6 +195,12 @@ export async function DELETE(
     } else {
       await notifySoloParticipants([user.id, ...deleted.participantIds], "EXPENSE_DELETED");
     }
+    pushExpenseChange("deleted", user.id, {
+      groupId: deleted.groupId,
+      description: deleted.description,
+      amount: deleted.amount,
+      involvedIds: deleted.participantIds,
+    });
 
     return NextResponse.json({ message: "Expense deleted successfully" }, { status: 200 });
   } catch (error) {
@@ -289,6 +296,8 @@ export async function PUT(
       }, GROUP_TX_OPTIONS);
 
       await notifyGroupChanged(groupId, "EXPENSE_UPDATED");
+      // Read before the lock, so a racing edit can only add or miss a notification, never block one.
+      pushExpenseSaved("edited", user.id, expenseId, [existing.paidById, ...existing.splits.map((split) => split.userId)]);
       return NextResponse.json(updated, { status: 200 });
     }
 
@@ -338,6 +347,12 @@ export async function PUT(
     }, GROUP_TX_OPTIONS);
 
     await notifySoloParticipants([user.id, ...participantIds], "EXPENSE_UPDATED");
+    pushExpenseChange("edited", user.id, {
+      groupId: null,
+      description: updated.description,
+      amount: updated.amount,
+      involvedIds: participantIds,
+    });
 
     return NextResponse.json(updated, { status: 200 });
   } catch (error) {

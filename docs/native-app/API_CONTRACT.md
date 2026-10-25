@@ -303,13 +303,15 @@ One set of rules for every expense, settlement, personal-transaction, group-name
 | POST | `/api/mobile/auth/dev` | Dev login | 200 `AuthTokens` | 404 unless dev login is enabled (§1.1) |
 | POST | `/api/mobile/auth/refresh` | Rotate the refresh token | 200 `AuthTokens` | No bearer needed |
 | POST | `/api/mobile/auth/logout` | Revoke this device | 204 | Idempotent |
-| DELETE | `/api/mobile/auth/sessions` | Revoke all devices | 200 `{revoked}` | |
+| DELETE | `/api/mobile/auth/sessions` | Revoke all devices | 200 `{revoked}` | Also deletes those devices' push tokens |
+| PUT | `/api/mobile/push-token` | Register this install's Expo push token and language (Phase 9) | 200 `{ok:true}` | Mobile bearer with a session id only (403 for a cookie); repeatable |
+| DELETE | `/api/mobile/push-token` | Stop pushes to this install | 204 | Optional `{token}`; without it, this session's token |
 | GET | `/api/me` | Profile | 200 `MeProfile` | |
 | PUT | `/api/me` | Edit name / UPI ID | 200 `MeProfile` | On a change: clears others' caches, `PROFILE_UPDATED` / `MEMBER_UPDATED` |
 | GET | `/api/friends` | People you share groups or payments with | 200 `Friend[]` | Cached 300 s |
 | GET | `/api/users/find?email=` | Look up a registered user | 200 `UserNameRef` | 20/min/user; rejects yourself |
 | GET | `/api/groups[?archived=true]` | Group list with your balances | 200 `GroupSummary[]` | Cached 120 s; solo entry last |
-| POST | `/api/groups` | Create a group | 201 `GroupRow` | No event; idempotency key |
+| POST | `/api/groups` | Create a group | 201 `GroupRow` | `GROUP_CREATED` to the creator only (Phase 9); idempotency key |
 | GET | `/api/groups/:groupId` | Group detail, or `solo-transactions` | 200 `GroupDetailResponse` | Cached 120 s / 300 s; membership checked before the cache |
 | GET | `/api/groups/:groupId/summary` | Detail without expenses and settlements, plus Insights stats (Phase 6) | 200 `GroupSummaryResponse` | Same checks and cache entry as the detail |
 | GET | `/api/groups/:groupId/feed[?limit=&cursor=]` | Expenses and settlements merged, one page (Phase 6) | 200 `GroupFeedPage` | Same checks and cache entry as the detail; keyset paging |
@@ -439,6 +441,17 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 - **200:** `{ revoked: number }`.
 - **Errors:** 401; 404 `User not found`; 500.
 - Revokes every app install, this one included. Access tokens stay valid for up to 15 minutes.
+- Since Phase 9 each install's push token goes with its session (cascade), so revoked installs get no more pushes.
+
+**`PUT /api/mobile/push-token`** (Phase 9, `src/app/api/mobile/push-token/route.ts`)
+- **Auth:** a mobile bearer token that carries its session id (`sid`), and that session must still exist. A web cookie or an old token without `sid` gets 403 `Push notifications need the app's sign-in`; a missing, expired or revoked one gets 401.
+- **Body:** `{ token, platform, locale }` (`PushTokenRegistration`). 400 `Invalid request body` (not an object), `Invalid push token` (not `ExponentPushToken[…]`/`ExpoPushToken[…]`, at most 200 characters inside the brackets, no spaces), `Invalid platform` (`android`/`ios`), `Invalid language` (`en`/`hi`/`or`).
+- **200:** `{ ok: true }`. Safe to repeat; the app calls it after sign-in, when the language changes and when the token rotates.
+- One row per token **and** one per session: registering a token another account had (the phone changed hands) moves it, and a new token for this session replaces the old one.
+- The row is deleted with its `MobileSession` (logout, sign out of all devices, reuse revocation), so a signed-out phone stops getting pushes even if the app never unregistered.
+
+**`DELETE /api/mobile/push-token`** (Phase 9)
+- Same auth. Optional body `{ token }`: deletes that token if it is yours. Without a body: deletes this session's token. **204** either way.
 
 #### B. Profile and people
 
@@ -1174,7 +1187,7 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
   - `MEMBER_LEFT`, `MEMBER_REMOVED` or, since Phase 4, `GROUP_DELETED` with `groupId` on `user:<you>`: the stream unsubscribes from that group and drops any later `group:<gid>` frames.
   - `GROUP_DELETED` on `group:<gid>` is forwarded, and the stream then unsubscribes from that channel.
   - `MEMBER_ADDED` with `groupId` on `user:<you>`: the stream subscribes to the new group, with no reconnect.
-  - **Groups you create yourself stay silent until you reconnect or the next re-validation tick**, because creating a group publishes no event.
+  - `GROUP_CREATED` with `groupId` on `user:<you>` (Phase 9): the stream subscribes to the group you just created, like `MEMBER_ADDED`. Before Phase 9 a new group stayed silent until the next re-validation tick.
 - Malformed pub/sub messages are dropped.
 
 **Lifecycle**
@@ -1240,12 +1253,12 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 | `MEMBER_REMOVED` | `user:<target>` with groupId; plus `group:<gid>` | `DELETE .../members/:memberId` | Others: `["group",gid]`, `["groups"]`, `["friends"]`, `["activities"]`. **If `userId` is you:** drop `["group",gid]`, leave that screen, invalidate `["groups"]`, `["analytics"]`, `["personal"]`. The stream unsubscribes from the group itself. |
 | `MEMBER_LEFT` | `user:<self>` with groupId; plus `group:<gid>` | `POST .../leave` | same as `MEMBER_REMOVED` |
 | `PROFILE_UPDATED` | `user:<self>` `{type, userId}` | `PUT /api/me` when the name or UPI ID changed | `["me"]`, and as any user-channel event |
+| `GROUP_CREATED` (Phase 9) | `user:<creator>` `{type, userId, groupId}` | `POST /api/groups` | `["groups"]`, `["group",gid]`, `["activities"]`. The creator's stream subscribes to the new group itself. |
 | `MEMBER_UPDATED` | `group:<gid>` for every group you are in (on a name change also groups where you have expenses or settlements); on a name change also `user:<id>` `{type, userId}` for each real individual-payment counterpart | `PUT /api/me` when the name or UPI ID changed | group: `["group",gid]`, `["groups"]`, `["activities"]`; user: `["group","solo-transactions"]`, `["friends"]`, `["activities"]` |
 
 **Server caches cleared before each event:** group events clear `invalidateGroupCaches` (for leave and remove also the departed user's keys, detail key included; for group delete every member and ledger participant; for a group settlement also the payer's and receiver's own keys). Individual-payment events clear `invalidateUserCaches` for every recipient. `PROFILE_UPDATED` / `MEMBER_UPDATED` clear the caches that show you to others.
 
 **Mutations that publish nothing:**
-- `POST /api/groups` (create)
 - every personal-transaction route, and personal saves from the bots (they clear caches only)
 - `POST /api/solo/guests`
 - a `PUT /api/groups/:id` that changes nothing
@@ -1263,9 +1276,31 @@ Because of these, refetch on app focus.
 - **What the web misses**, which mobile should add:
   - `["personal"]` on expense events (summaries include group shares);
   - `["me"]` on `PROFILE_UPDATED`;
-  - an SSE reconnect after creating a group (or wait for the next re-validation tick, about 60 s).
+  - nothing after creating a group since Phase 9: `GROUP_CREATED` subscribes the stream (the web treats it as a generic `groupId` event).
 
-### 3.3 Server cache keys (`src/lib/cache-invalidation.ts`)
+### 3.3 Push notifications (Phase 9, `src/lib/push-service.ts`)
+
+- **Transport:** Expo's push service (`https://exp.host/--/api/v2/push/send`), which reaches Android through FCM (Firebase project `split-karo-491319`, key held by Expo). iOS needs APNs, so it waits for the Apple account. `EXPO_ACCESS_TOKEN` is sent only if set (Expo's optional "enhanced push security").
+- **When, and to whom** (never the person who did it; only installs whose `MobileSession` hasn't expired):
+
+| Trigger | Recipients | Text (`push.*` in the web locales) | Tap opens |
+|---|---|---|---|
+| Expense added (both group routes, individual payments, Telegram/WhatsApp group saves) | the payer and everyone in the split | `expenseAdded` "{actor} added {description}, {amount}" | `/group/<gid>` or `/group/solo-transactions` |
+| Expense edited | payer and split, before **and** after the edit | `expenseEdited` | same |
+| Expense deleted | payer and split at deletion | `expenseDeleted` | same |
+| Payment recorded (both routes) | the receiver; the payer when someone else recorded it | `paymentToYou` / `paymentConfirmed` (recorded by the receiver) / `paymentRecordedForYou` (by an admin) | the group |
+| Payment undone | the payer and the receiver | `paymentUndoneToYou` / `paymentUndoneFromYou` | the group |
+| Added to a group by email | each added user | `addedToGroup` | the group |
+| Removed from a group | that user | `removedFromGroup` | `/groups` |
+| Group deleted | every real member | `groupDeleted` | `/groups` |
+
+- Not pushed: leaving a group, renames and role changes, profile edits, guests, personal transactions.
+- **Content:** the title is the group's name (or "Individual payments", translated); the body uses names (`displayName`, never an email), the description and the amount with lakh grouping. `data` is only `{ path }`. Android channel `activity`, priority high, TTL 3 days. Each device gets its registered language.
+- **Never blocks a request:** it runs after the response (`after()`), and every error is logged by name only and dropped. Expo has a 10 s timeout.
+- **Pruning:** a `DeviceNotRegistered` ticket deletes the token at once. Accepted tickets are stored (`PushTicket`); their receipts are checked after a later send, at most once a minute across instances (Redis key `push:receipts:checked`), once they are 15 minutes old, and a `DeviceNotRegistered` receipt deletes the token. A ticket with no receipt after 2 h is dropped.
+- **Test overrides** (only off production with a local DB): `EXPO_PUSH_API_URL` (a local mock), `PUSH_RECEIPT_DELAY_MS`, `PUSH_RECEIPT_INTERVAL_S`.
+
+### 3.4 Server cache keys (`src/lib/cache-invalidation.ts`)
 
 | Key | Written by | TTL | Cleared by |
 |---|---|---|---|
@@ -1650,7 +1685,7 @@ Each defines a full 50-950 ramp. Labels: `profile.themeEmerald` … `profile.the
 
 36. Listen for the named events (`update`, `connected`, `ping`, `reauth`), not `message`. Handle the "reconnect later" frame (a `retry:` line and a comment, then close) by waiting before reconnecting.
 37. After every reconnect, refetch everything on screen.
-38. Reconnect after creating a group (no event is published), or wait for the next re-validation tick (about 60 s). The stream subscribes and unsubscribes by itself on `MEMBER_ADDED`, `MEMBER_LEFT`, `MEMBER_REMOVED` and `GROUP_DELETED` on your user channel.
+38. The stream subscribes and unsubscribes by itself on `MEMBER_ADDED`, `GROUP_CREATED` (Phase 9), `MEMBER_LEFT`, `MEMBER_REMOVED` and `GROUP_DELETED` on your user channel, so no reconnect is needed after creating a group.
 39. Individual-payment events have no `groupId`; map them to `["group","solo-transactions"]` yourself.
 40. Personal data and bot-created personal transactions emit no events. Refetch on app focus. (Bot-created group expenses publish `EXPENSE_ADDED` since Phase 4.)
 
@@ -1704,7 +1739,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q18.** Live solo expenses that include group guests, other users' guests or duplicate split users will now reject PUT edits under the new solo-participants validation. Phase 4 adds two more legacy shapes that refuse edits: individual payments whose only participant is the payer (400), and group expenses that involve a former member (409 `EXPENSE_HAS_FORMER_MEMBER`, by decision). Should we size this with a read-only count on a Supabase snapshot or replica before deploying?
 
-**Q19.** Realtime transport. Should the server add `id:` fields (for replay) and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect, and since Phase 4 GROUP_DELETED, sends `retry:` lines, re-validates every 60 s and picks up a group you create at the next tick.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
+**Q19. Resolved in Phase 9 (2026-10-24, decided: small fix only):** `POST /api/groups` now sends `GROUP_CREATED` to the creator, whose stream subscribes at once. No `id:` lines or replay: the app refetches what's on screen after every reconnect. Redis is on the free plan (30 connections) and each open stream holds one; the app closes its stream when backgrounded, and sharing one subscriber per server instance is a Phase 11 item. Original question: Realtime transport. Should the server add `id:` fields (for replay) and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect, and since Phase 4 GROUP_DELETED, sends `retry:` lines, re-validates every 60 s and picks up a group you create at the next tick.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
 
 **Q20. Resolved in Phase 6 (2026-10-22, user: add cursor pagination):** `GET /api/groups/:id/summary` and `GET /api/groups/:id/feed` (§2.2C), read from the cached detail; the web is unchanged. The personal transactions list is still unpaged (Phase 8 sends month and year anyway). Original question: No endpoint paginates (group detail returns every expense, the transactions list without a month returns all history). Acceptable for launch, or should cursor pagination be added (additive and non-breaking) before Phase 6?
 

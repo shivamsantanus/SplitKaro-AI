@@ -5,6 +5,7 @@ import type { Prisma } from "@/generated/prisma";
 import { GROUP_TX_OPTIONS, assertCanExitGroup, lockGroupForUpdate } from "@/lib/group-ledger";
 import { publishUserEvent } from "@/lib/realtime";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushMemberRemoved } from "@/lib/push-service";
 import { displayName, emailMatches } from "@/lib/users";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 
@@ -204,6 +205,7 @@ export async function DELETE(
     // The removed member is no longer read as a member, so their keys are cleared by id.
     await notifyGroupChanged(groupId, "MEMBER_REMOVED", { departedUserIds: [memberId] });
     await publishUserEvent(memberId, "MEMBER_REMOVED", { groupId });
+    pushMemberRemoved(requester.id, groupId, memberId);
 
     return NextResponse.json({ message: "Member removed successfully" });
   } catch (error) {

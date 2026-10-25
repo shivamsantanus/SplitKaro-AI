@@ -20,7 +20,8 @@ export type Mutation =
   | { type: 'personalChanged' }
   | { type: 'profileUpdated' };
 
-function keysFor(mutation: Mutation): QueryKey[] {
+// Exported for realtime, which batches keys from many events before invalidating them once.
+export function keysFor(mutation: Mutation): QueryKey[] {
   switch (mutation.type) {
     case 'groupCreated':
       return [queryKeys.allGroups];

@@ -4,6 +4,7 @@ import prisma from "@/lib/prisma";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
 import { invalidateUserCaches } from "@/lib/cache-invalidation";
+import { publishUserEvent } from "@/lib/realtime";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { beginIdempotent } from "@/lib/idempotency";
 import { buildGroupLedger, buildViewerBalances, loadGroupLedgers, type LedgerDebtRow } from "@/lib/group-ledger";
@@ -83,6 +84,8 @@ export async function POST(req: Request) {
 
     if (idem.kind === "claimed") await idem.complete(201, group);
     await invalidateUserCaches(user.id);
+    // Lets the creator's open realtime streams subscribe to the new group now, not at their next re-check.
+    await publishUserEvent(user.id, "GROUP_CREATED", { groupId: group.id });
     return NextResponse.json(group, { status: 201 });
   } catch (error) {
     return errorResponse("Group creation error", error);

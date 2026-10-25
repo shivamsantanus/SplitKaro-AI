@@ -12,6 +12,7 @@ import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { notifySoloParticipants, validateSoloParticipants } from "@/lib/solo-participants";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { beginIdempotent } from "@/lib/idempotency";
+import { pushExpenseChange } from "@/lib/push-service";
 import { parseCategory, parseMoney, parseTransactionDate } from "@/lib/validation";
 
 export async function POST(req: Request) {
@@ -65,7 +66,7 @@ export async function POST(req: Request) {
         });
 
         await claim?.complete(201, expense);
-        await notifyGroupExpenseCreated(groupId);
+        await notifyGroupExpenseCreated(expense, user.id);
         return NextResponse.json(expense, { status: 201 });
       }
 
@@ -128,6 +129,12 @@ export async function POST(req: Request) {
       await claim?.complete(201, expense);
       // The payer may be neither the caller nor in the splits ("A paid for me"), so it is added explicitly.
       await notifySoloParticipants([user.id, ...participantIds], "EXPENSE_ADDED");
+      pushExpenseChange("added", user.id, {
+        groupId: null,
+        description: expenseDescription,
+        amount: expenseAmount,
+        involvedIds: participantIds,
+      });
 
       return NextResponse.json(expense, { status: 201 });
     } catch (error) {

@@ -5,6 +5,7 @@ import { findUserByEmailWithSelect } from "@/lib/users";
 import { notifySoloParticipants } from "@/lib/solo-participants";
 import { undoSettlement } from "@/lib/settlement-undo-service";
 import { errorResponse } from "@/lib/http";
+import { pushSettlementChange } from "@/lib/push-service";
 
 export async function DELETE(
   req: Request,
@@ -28,6 +29,7 @@ export async function DELETE(
     } else {
       await notifySoloParticipants([user.id, undone.payerId, undone.receiverId], "SETTLEMENT_DELETED");
     }
+    pushSettlementChange("undone", user.id, undone);
 
     return NextResponse.json({ message: "Payment deleted" }, { status: 200 });
   } catch (error) {

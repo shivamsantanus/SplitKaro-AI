@@ -4,6 +4,7 @@ import { RequestError } from "@/lib/http";
 import { displayName } from "@/lib/users";
 import { GROUP_TX_OPTIONS, lockGroupForShare } from "@/lib/group-ledger";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushExpenseSaved } from "@/lib/push-service";
 import {
   LIMITS,
   cleanText,
@@ -85,8 +86,10 @@ function isPrismaError(error: unknown, code: string) {
 }
 
 // Bots save through groupExpenseService.create and then call this, like the expense routes.
-export async function notifyGroupExpenseCreated(groupId: string): Promise<void> {
-  await notifyGroupChanged(groupId, "EXPENSE_ADDED");
+export async function notifyGroupExpenseCreated(expense: { id: string; groupId: string | null }, actorId: string): Promise<void> {
+  if (!expense.groupId) return;
+  await notifyGroupChanged(expense.groupId, "EXPENSE_ADDED");
+  pushExpenseSaved("added", actorId, expense.id);
 }
 
 export const groupExpenseService = {

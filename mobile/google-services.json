@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "701058166095",
+    "project_id": "split-karo-491319",
+    "storage_bucket": "split-karo-491319.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:701058166095:android:d927218dfc4fd005ce293a",
+        "android_client_info": {
+          "package_name": "com.splitkaro.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBdIHK1-oPelOy1Pta5gMUvodczzuRVVrQ"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

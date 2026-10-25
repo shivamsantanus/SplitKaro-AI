@@ -3,6 +3,7 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { publishUserEvent } from "@/lib/realtime";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushMembersAdded } from "@/lib/push-service";
 import { displayName, emailMatches, findUserByEmailWithSelect, normalizeEmail } from "@/lib/users";
 import { errorResponse, invalidBody, readJsonObject, RequestError } from "@/lib/http";
 import { isRateLimited } from "@/lib/rate-limit";
@@ -238,6 +239,7 @@ export async function POST(
     if (addedUserIds) {
       await notifyGroupChanged(groupId, "MEMBER_ADDED");
       await Promise.all(addedUserIds.map((userId) => publishUserEvent(userId, "MEMBER_ADDED", { groupId })));
+      pushMembersAdded(currentUser.id, groupId, addedUserIds);
     }
 
     return NextResponse.json(result.body, { status: result.status });

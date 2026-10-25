@@ -735,5 +735,20 @@
     "unavailable": "अभी लिंक करना संभव नहीं है। कृपया कुछ मिनट बाद फिर से कोशिश करें।",
     "sessionExpired": "आपका सत्र समाप्त हो गया है। फिर से साइन इन करें और लिंक दोबारा खोलें।",
     "genericError": "कुछ गलत हो गया। कृपया फिर से कोशिश करें।"
+  },
+
+  "push": {
+    "individualPayments": "व्यक्तिगत भुगतान",
+    "expenseAdded": "{actor} ने {description} जोड़ा, {amount}",
+    "expenseEdited": "{actor} ने {description} बदला, {amount}",
+    "expenseDeleted": "{actor} ने {description} हटाया, {amount}",
+    "paymentToYou": "{payer} ने आपको {amount} चुकाए",
+    "paymentConfirmed": "{actor} ने आपका {amount} का भुगतान दर्ज किया",
+    "paymentRecordedForYou": "{actor} ने दर्ज किया कि आपने {receiver} को {amount} चुकाए",
+    "paymentUndoneToYou": "{actor} ने आपको मिले {amount} के भुगतान को रद्द किया",
+    "paymentUndoneFromYou": "{actor} ने आपके {amount} के भुगतान को रद्द किया",
+    "addedToGroup": "{actor} ने आपको {group} में जोड़ा",
+    "removedFromGroup": "{actor} ने आपको {group} से हटाया",
+    "groupDeleted": "{actor} ने {group} ग्रुप हटा दिया"
   }
 }

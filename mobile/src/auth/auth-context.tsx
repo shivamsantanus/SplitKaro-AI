@@ -1,9 +1,10 @@
-import { useQueryClient } from '@tanstack/react-query';
+import { onlineManager, useQueryClient } from '@tanstack/react-query';
 import { createContext, use, useEffect, useState, type ReactNode } from 'react';
 
 import {
   fetchGoogleSignInNonce,
   restoreSession,
+  retryPendingRevokes,
   signInWithDevLogin,
   signInWithGoogleIdToken,
   signOut as signOutOfApp,
@@ -55,11 +56,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (async () => {
       const signedIn = await restoreSession();
       if (!cancelled) setStatus(signedIn ? 'signedIn' : 'signedOut');
+      void retryPendingRevokes();
     })();
+    const unsubscribeOnline = onlineManager.subscribe((online) => {
+      if (online) void retryPendingRevokes();
+    });
 
     return () => {
       cancelled = true;
       unsubscribe();
+      unsubscribeOnline();
     };
   }, [queryClient]);
 

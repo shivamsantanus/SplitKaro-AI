@@ -13,6 +13,7 @@
     },
     "android": {
       "package": "com.splitkaro.app",
+      "googleServicesFile": "./google-services.json",
       "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#16a34a",
@@ -33,6 +34,14 @@
         }
       ],
       "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/android-icon-monochrome.png",
+          "color": "#16a34a",
+          "defaultChannel": "activity"
+        }
+      ],
       "./plugins/with-local-debug-keystore",
       "./plugins/with-windows-cmake-object-path",
       "expo-status-bar"

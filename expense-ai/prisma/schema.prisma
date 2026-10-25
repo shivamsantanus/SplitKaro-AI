@@ -46,6 +46,7 @@ model User {
   activities          Activity[]
   placeholderGuests   User[]          @relation("UserPlaceholders")
   mobileSessions      MobileSession[]
+  deviceTokens        DeviceToken[]
 
   @@index([placeholderGroupId])
   @@index([placeholderOwnerId])
@@ -72,7 +73,42 @@ model MobileSession {
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
   userId String
 
+  deviceToken DeviceToken?
+
   @@index([userId, expiresAt])
+}
+
+// The Expo push token of one signed-in app install. Tied to its MobileSession, so a logout,
+// "sign out of all devices" or reuse revocation stops that device's pushes even if the app
+// never got to unregister. locale picks the language the server writes notifications in.
+model DeviceToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  platform  String
+  locale    String   @default("en")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId          String
+  mobileSession   MobileSession @relation(fields: [mobileSessionId], references: [id], onDelete: Cascade)
+  mobileSessionId String        @unique
+  pushTickets     PushTicket[]
+
+  @@index([userId])
+}
+
+// An Expo push ticket awaiting its receipt (available after about 15 minutes, kept for 24 h),
+// so tokens that FCM or APNs later rejects get pruned.
+model PushTicket {
+  id        String   @id
+  createdAt DateTime @default(now())
+
+  deviceToken   DeviceToken @relation(fields: [deviceTokenId], references: [id], onDelete: Cascade)
+  deviceTokenId String
+
+  @@index([createdAt])
+  @@index([deviceTokenId])
 }
 
 model Group {

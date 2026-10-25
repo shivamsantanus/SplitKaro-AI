@@ -26,6 +26,8 @@ import { LANGUAGE_NAMES, LANGUAGES, type TranslationKey } from '@/i18n/translati
 import { formatMonthYear } from '@/lib/dates';
 import { NAME_MAX } from '@/lib/money';
 import { maskUpi } from '@/lib/upi';
+import { usePushPermission } from '@/notifications/push';
+import { useRealtimeStatus } from '@/realtime/connection';
 import { ACCENT_NAMES, ACCENTS, type ThemeMode } from '@/theme/palette';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
@@ -76,6 +78,7 @@ export default function MeScreen() {
 
       <LanguageCard />
       <AppearanceCard />
+      <NotificationsCard />
       <ActiveGroups />
 
       <Button
@@ -286,6 +289,36 @@ function LanguageCard() {
   );
 }
 
+function NotificationsCard() {
+  const { t } = useLanguage();
+  const { permission, enable } = usePushPermission();
+  if (permission === null) return null;
+
+  const text =
+    permission === 'granted'
+      ? t('mobile.notifications.on')
+      : permission === 'blocked'
+        ? t('mobile.notifications.blocked')
+        : t('mobile.notifications.off');
+
+  return (
+    <Card testID="me-notifications">
+      <Text variant="label" tone="secondary">
+        {t('mobile.notifications.title')}
+      </Text>
+      <Text testID="me-notifications-status">{text}</Text>
+      {permission !== 'granted' && (
+        <Button
+          testID="me-notifications-enable"
+          title={permission === 'blocked' ? t('mobile.notifications.openSettings') : t('mobile.notifications.turnOn')}
+          variant="secondary"
+          onPress={() => void enable()}
+        />
+      )}
+    </Card>
+  );
+}
+
 function AppearanceCard() {
   const { t } = useLanguage();
   const { colors, mode, setMode, accent, setAccent } = useTheme();
@@ -380,6 +413,7 @@ function DevDiagnostics() {
   const { t } = useLanguage();
   const [output, setOutput] = useState('');
   const [busy, setBusy] = useState(false);
+  const realtime = useRealtimeStatus();
 
   const fireParallel = async () => {
     setBusy(true);
@@ -401,6 +435,7 @@ function DevDiagnostics() {
       <Text variant="label" tone="secondary">
         {t('mobile.dev.title')}
       </Text>
+      <Text testID="dev-realtime">{t('mobile.dev.realtime', { status: realtime })}</Text>
       <Button testID="dev-kitchen-sink" title={t('mobile.dev.openKitchenSink')} variant="secondary" onPress={() => router.push('/kitchen-sink')} />
       <Button testID="dev-expire" title={t('mobile.dev.expireToken')} variant="secondary" onPress={run(devSessionTools.expireAccessToken)} />
       <Button testID="dev-corrupt" title={t('mobile.dev.corruptToken')} variant="secondary" onPress={run(devSessionTools.corruptAccessToken)} />

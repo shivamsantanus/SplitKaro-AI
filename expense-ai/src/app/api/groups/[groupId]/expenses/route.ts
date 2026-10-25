@@ -78,7 +78,7 @@ export async function POST(
       });
 
       await claim?.complete(201, expense);
-      await notifyGroupExpenseCreated(groupId);
+      await notifyGroupExpenseCreated(expense, user.id);
 
       return NextResponse.json(expense, { status: 201 });
     } catch (error) {

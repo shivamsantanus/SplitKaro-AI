@@ -5,6 +5,7 @@ import { publishUserEvent } from "@/lib/realtime";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { getGroupDetail } from "@/lib/group-detail-service";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushGroupDeleted } from "@/lib/push-service";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import {
   GROUP_TX_OPTIONS,
@@ -69,7 +70,7 @@ export async function DELETE(
     });
     if (!user) return NextResponse.json({ message: "User not found" }, { status: 404 });
 
-    const { participantIds, realMemberIds } = await prisma.$transaction(async (tx) => {
+    const { participantIds, realMemberIds, groupName } = await prisma.$transaction(async (tx) => {
       // Non-members get the same 404 as a missing group, so the answer reveals nothing.
       const locked = await lockGroupForUpdate(tx, groupId);
       if (!locked) throw new RequestError(GROUP_NOT_FOUND, 404);
@@ -90,6 +91,7 @@ export async function DELETE(
         where: { groupId },
         select: { userId: true, user: { select: { isPlaceholder: true } } },
       });
+      const { name: groupName } = await tx.group.findUniqueOrThrow({ where: { id: groupId }, select: { name: true } });
 
       // Guests cascade with the group; one still referenced outside it (legacy rows) is detached
       // instead, so the RESTRICT foreign keys keep that outside history intact.
@@ -123,12 +125,14 @@ export async function DELETE(
       return {
         participantIds: Array.from(new Set([...ledger.participantIds, ...groupMembers.map((member) => member.userId)])),
         realMemberIds: groupMembers.filter((member) => !member.user.isPlaceholder).map((member) => member.userId),
+        groupName,
       };
     }, GROUP_TX_OPTIONS);
 
     // After the commit, with ids captured before the cascade, so a racing read can't re-cache the group.
     await notifyGroupChanged(groupId, "GROUP_DELETED", { departedUserIds: participantIds });
     await Promise.all(realMemberIds.map((memberId) => publishUserEvent(memberId, "GROUP_DELETED", { groupId })));
+    pushGroupDeleted(user.id, groupName, realMemberIds);
     return NextResponse.json({ message: "Group deleted successfully" }, { status: 200 });
   } catch (error) {
     return errorResponse("Delete group error", error);

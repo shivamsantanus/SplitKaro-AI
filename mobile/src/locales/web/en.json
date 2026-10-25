@@ -735,5 +735,20 @@
     "unavailable": "Linking is unavailable right now. Please try again in a few minutes.",
     "sessionExpired": "Your session has expired. Sign in again and reopen the link.",
     "genericError": "Something went wrong. Please try again."
+  },
+
+  "push": {
+    "individualPayments": "Individual payments",
+    "expenseAdded": "{actor} added {description}, {amount}",
+    "expenseEdited": "{actor} edited {description}, {amount}",
+    "expenseDeleted": "{actor} deleted {description}, {amount}",
+    "paymentToYou": "{payer} paid you {amount}",
+    "paymentConfirmed": "{actor} recorded your payment of {amount}",
+    "paymentRecordedForYou": "{actor} recorded that you paid {receiver} {amount}",
+    "paymentUndoneToYou": "{actor} undid a payment of {amount} to you",
+    "paymentUndoneFromYou": "{actor} undid your payment of {amount}",
+    "addedToGroup": "{actor} added you to {group}",
+    "removedFromGroup": "{actor} removed you from {group}",
+    "groupDeleted": "{actor} deleted the group {group}"
   }
 }

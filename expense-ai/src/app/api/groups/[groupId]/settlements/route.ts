@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import { groupSettlementService } from "@/lib/group-settlement-service";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushSettlementChange } from "@/lib/push-service";
 import { beginIdempotent } from "@/lib/idempotency";
 import { findUserByEmailWithSelect } from "@/lib/users";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
@@ -83,6 +84,12 @@ export async function POST(
     // A former member on either side has no member row, so their caches are cleared explicitly.
     await notifyGroupChanged(groupId, "SETTLEMENT_ADDED", {
       departedUserIds: [settlement.payerId, settlement.receiverId],
+    });
+    pushSettlementChange("added", user.id, {
+      groupId: settlement.groupId,
+      payerId: settlement.payerId,
+      receiverId: settlement.receiverId,
+      amount: settlement.amount,
     });
 
     return NextResponse.json(settlement, { status: 201 });

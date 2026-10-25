@@ -735,5 +735,20 @@
     "unavailable": "ବର୍ତ୍ତମାନ ଲିଙ୍କ କରିହେବ ନାହିଁ। ଦୟାକରି କିଛି ମିନିଟ୍ ପରେ ପୁଣି ଚେଷ୍ଟା କରନ୍ତୁ।",
     "sessionExpired": "ଆପଣଙ୍କ ସେସନ୍ ସମାପ୍ତ ହୋଇଛି। ପୁଣି ସାଇନ୍ ଇନ୍ କରି ଲିଙ୍କଟି ପୁଣି ଖୋଲନ୍ତୁ।",
     "genericError": "କିଛି ଭୁଲ ହୋଇଗଲା। ଦୟାକରି ପୁଣି ଚେଷ୍ଟା କରନ୍ତୁ।"
+  },
+
+  "push": {
+    "individualPayments": "ବ୍ୟକ୍ତିଗତ ଦେୟ",
+    "expenseAdded": "{actor} {description} ଯୋଡ଼ିଲେ, {amount}",
+    "expenseEdited": "{actor} {description} ବଦଳାଇଲେ, {amount}",
+    "expenseDeleted": "{actor} {description} ହଟାଇଲେ, {amount}",
+    "paymentToYou": "{payer} ଆପଣଙ୍କୁ {amount} ଦେଲେ",
+    "paymentConfirmed": "{actor} ଆପଣଙ୍କ {amount} ଦେୟ ରେକର୍ଡ କଲେ",
+    "paymentRecordedForYou": "{actor} ରେକର୍ଡ କଲେ ଯେ ଆପଣ {receiver}ଙ୍କୁ {amount} ଦେଲେ",
+    "paymentUndoneToYou": "{actor} ଆପଣଙ୍କୁ ମିଳିଥିବା {amount} ଦେୟ ବାତିଲ କଲେ",
+    "paymentUndoneFromYou": "{actor} ଆପଣଙ୍କ {amount} ଦେୟ ବାତିଲ କଲେ",
+    "addedToGroup": "{actor} ଆପଣଙ୍କୁ {group}ରେ ଯୋଡ଼ିଲେ",
+    "removedFromGroup": "{actor} ଆପଣଙ୍କୁ {group}ରୁ ହଟାଇଲେ",
+    "groupDeleted": "{actor} {group} ଗ୍ରୁପ୍ ହଟାଇଲେ"
   }
 }

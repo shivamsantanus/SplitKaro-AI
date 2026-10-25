@@ -1240,6 +1240,25 @@ export type Activity =
 // Up to 30, newest first.
 export type ActivitiesResponse = Activity[];
 
+// ---------- Push notifications (Phase 9) ----------
+
+// PUT /api/mobile/push-token: needs a mobile bearer token carrying its session id (403 for a web cookie).
+// One row per session and per token; the row is deleted with its MobileSession (logout, revoke-all).
+export interface PushTokenRegistration {
+  token: string; // ExponentPushToken[...] or ExpoPushToken[...]
+  platform: "android" | "ios";
+  locale: "en" | "hi" | "or"; // the language the server writes this device's notifications in
+}
+export interface PushTokenRegistered {
+  ok: true;
+}
+// DELETE /api/mobile/push-token with { token?: string } -> 204. Without a token it removes this session's row.
+
+// The data of every push. path is an app route: "/group/<id>", "/group/solo-transactions" or "/groups".
+export interface PushData {
+  path: string;
+}
+
 // ---------- Realtime (GET /api/events, SSE) ----------
 
 export type RealtimeEventType =
@@ -1247,6 +1266,8 @@ export type RealtimeEventType =
   | "EXPENSE_UPDATED"
   | "EXPENSE_DELETED"
   | "SETTLEMENT_ADDED"
+  | "SETTLEMENT_DELETED"
+  | "GROUP_CREATED"
   | "GROUP_UPDATED"
   | "MEMBER_ADDED"
   | "MEMBER_ROLE_UPDATED"
@@ -1265,20 +1286,27 @@ export interface GroupChannelEvent {
 }
 
 // Channel user:<userId>. userId is the recipient, not the actor.
-// EXPENSE_* and SETTLEMENT_ADDED here are individual-payment events. PROFILE_UPDATED goes to yourself after
+// EXPENSE_* and SETTLEMENT_ADDED/DELETED here are individual-payment events. PROFILE_UPDATED goes to yourself after
 // PUT /api/me; MEMBER_UPDATED to individual-payment counterparts after a name change.
 export interface UserChannelEvent {
-  type: "EXPENSE_ADDED" | "EXPENSE_UPDATED" | "EXPENSE_DELETED" | "SETTLEMENT_ADDED" | "PROFILE_UPDATED" | "MEMBER_UPDATED";
+  type:
+    | "EXPENSE_ADDED"
+    | "EXPENSE_UPDATED"
+    | "EXPENSE_DELETED"
+    | "SETTLEMENT_ADDED"
+    | "SETTLEMENT_DELETED"
+    | "PROFILE_UPDATED"
+    | "MEMBER_UPDATED";
   userId: UUID;
   timestamp: ISODateString;
   groupId?: undefined;
 }
 
-// Channel user:<userId>, membership changes that name the group. The stream subscribes on MEMBER_ADDED
-// and unsubscribes on MEMBER_REMOVED / MEMBER_LEFT / GROUP_DELETED by itself. GROUP_DELETED (Phase 4) is also sent
+// Channel user:<userId>, membership changes that name the group. The stream subscribes on MEMBER_ADDED and
+// GROUP_CREATED (Phase 9: sent to the creator only) and unsubscribes on MEMBER_REMOVED / MEMBER_LEFT / GROUP_DELETED by itself. GROUP_DELETED (Phase 4) is also sent
 // on group:<groupId>; remove the group's detail query instead of refetching it.
 export interface UserChannelMembershipEvent {
-  type: "MEMBER_ADDED" | "MEMBER_ROLE_UPDATED" | "MEMBER_REMOVED" | "MEMBER_LEFT" | "GROUP_DELETED";
+  type: "MEMBER_ADDED" | "GROUP_CREATED" | "MEMBER_ROLE_UPDATED" | "MEMBER_REMOVED" | "MEMBER_LEFT" | "GROUP_DELETED";
   userId: UUID;
   groupId: UUID;
   timestamp: ISODateString;

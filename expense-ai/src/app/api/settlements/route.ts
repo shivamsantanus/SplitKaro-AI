@@ -4,6 +4,7 @@ import prisma from "@/lib/prisma";
 import { groupSettlementService } from "@/lib/group-settlement-service";
 import { publishUserEvent } from "@/lib/realtime";
 import { invalidateUserCaches, notifyGroupChanged } from "@/lib/cache-invalidation";
+import { pushSettlementChange } from "@/lib/push-service";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
 import { validateSoloSettlement } from "@/lib/solo-participants";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
@@ -60,6 +61,12 @@ export async function POST(req: Request) {
       // A former member on either side has no member row, so their caches are cleared explicitly.
       await notifyGroupChanged(groupId, "SETTLEMENT_ADDED", {
         departedUserIds: [settlement.payerId, settlement.receiverId],
+      });
+      pushSettlementChange("added", user.id, {
+        groupId: settlement.groupId,
+        payerId: settlement.payerId,
+        receiverId: settlement.receiverId,
+        amount: settlement.amount,
       });
       return NextResponse.json(settlement, { status: 201 });
     }
@@ -120,6 +127,12 @@ export async function POST(req: Request) {
       publishUserEvent(settlement.payerId, "SETTLEMENT_ADDED"),
       publishUserEvent(settlement.receiverId, "SETTLEMENT_ADDED"),
     ]);
+    pushSettlementChange("added", user.id, {
+      groupId: settlement.groupId,
+      payerId: settlement.payerId,
+      receiverId: settlement.receiverId,
+      amount: settlement.amount,
+    });
 
     return NextResponse.json(settlement, { status: 201 });
   } catch (error) {

@@ -63,7 +63,8 @@
       "googleNeedsDevBuild": "Google sign-in needs a development build (npx expo run:android), not Expo Go.",
       "missingGoogleClientId": "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID is not set or is not a web client ID. Add it to mobile/.env.local (see mobile/README.md) and reload the app.",
       "googleMisconfigured": "Google rejected this build's configuration. Check that an Android OAuth client exists for this package and signing SHA-1, in the same project as the web client ID. Never register the public React Native debug key (SHA-1 5E:8F:16…); see mobile/README.md, \"Google sign-in\".",
-      "googleReauthFailed": "Google reported \"account reauth failed\". Offline, that's expected; online, it usually means this build's signing SHA-1 isn't registered (see mobile/README.md)."
+      "googleReauthFailed": "Google reported \"account reauth failed\". Offline, that's expected; online, it usually means this build's signing SHA-1 isn't registered (see mobile/README.md).",
+      "realtime": "Live updates: {status}"
     },
     "dashboard": {
       "fallbackName": "there",
@@ -187,6 +188,15 @@
       "unarchive": "Unarchive Group",
       "deleteHint": "Deleting removes the group and all its expenses for everyone. Every balance must be settled first.",
       "deleteMessage": "“{name}” and all its expenses will be deleted for everyone. This can't be undone."
+    },
+    "notifications": {
+      "title": "Notifications",
+      "channelName": "Expenses and payments",
+      "on": "On. You hear about expenses and payments that involve you.",
+      "off": "Off. Turn them on to hear when someone adds an expense or a payment that involves you.",
+      "blocked": "Blocked in your phone settings.",
+      "turnOn": "Turn on",
+      "openSettings": "Open settings"
     }
   }
 }

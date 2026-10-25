@@ -223,7 +223,7 @@ export async function createRealtimeStream(
 
           if (event.type === "MEMBER_LEFT" || event.type === "MEMBER_REMOVED" || event.type === "GROUP_DELETED") {
             dropGroupChannel(groupChannel);
-          } else if (event.type === "MEMBER_ADDED") {
+          } else if (event.type === "MEMBER_ADDED" || event.type === "GROUP_CREATED") {
             decidedByEvent.add(groupChannel);
             if (!groupChannels.has(groupChannel)) {
               groupChannels.add(groupChannel);
