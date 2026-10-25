@@ -511,3 +511,57 @@ Apple account and isn't set up.
 - After changing `app.json` or `google-services.json`, run `npx expo prebuild --clean -p android`
   and rebuild.
 
+
+## 14. Native features (Phase 10)
+
+New native modules: `expo-local-authentication`, `expo-sharing` (receiving shares, experimental
+in SDK 58) and `expo-speech-recognition` (community; versioned with the SDK, 58.x). After pulling,
+run `npx expo prebuild --clean -p android` and build a new dev build.
+
+| Piece | File |
+|---|---|
+| UPI pay link and the iOS app list | `src/lib/upi.ts` |
+| Pay with a UPI app, copy, "back from your UPI app?" | `src/app/(app)/settle.tsx` |
+| Reopening Settle after the phone killed the app mid-payment | `src/payments/pending-upi.ts` |
+| Shared text → Paste a Message | `src/sharing/incoming-share.ts`, `src/app/+native-intent.tsx` |
+| Speech to text for the AI parsers | `src/hooks/use-voice-input.ts`, `src/components/voice-button.tsx` |
+| App lock: setting, start-up state, lock screen | `src/security/app-lock.tsx` |
+
+- **UPI (Q22):** on Android the Settle screen's "Pay with a UPI app" opens
+  `upi://pay?pa=…&pn=…&am=…&cu=INR&tn=SplitKaro: <group>` with the amount in the field. Android
+  shows its UPI app chooser (or the default app). The UPI ID's Copy button and Record stay, because
+  apps may refuse a pre-filled payment to a person. iOS shows PhonePe, Google Pay and Paytm, opened
+  bare (their schemes are in `LSApplicationQueriesSchemes`), like the web. Nothing is recorded
+  automatically: the user taps Confirm Settlement after paying.
+- **Pending payment:** just before a UPI app opens, the Settle values (never the UPI ID) are saved
+  in AsyncStorage (`upi.pending`). Closing Settle or recording clears them (the navigation
+  `removed` event, not unmount: Android may destroy the activity mid-payment). If the phone kills
+  the app during the payment, the next start (within 10 minutes, same account) reopens Settle
+  with the "back from your UPI app?" note.
+- **Share sheet:** Android accepts `text/plain` (`ACTION_SEND`); iOS gets a share extension
+  for text (`expo-sharing` plugin; unbuilt until there is an Apple account). The share opens the
+  app with `splitkaroai://expo-sharing`; `+native-intent` sends a cold start to Home and makes a
+  share into the running app navigate nowhere. `useIncomingShare()` in the signed-in layout then
+  takes the text (once: it clears the payload), cuts it to 3000 characters and opens a new
+  `/personal-parse` with it (always a new screen, so rows under review on an open one aren't
+  lost). Nothing is parsed until the user taps Parse. Text shared while signed out waits in the
+  native module until sign-in (same process only). Reopening the app from Recents after the
+  phone killed it may prefill the last shared text again (the system replays the share intent).
+- **Voice:** a Speak button under "Describe it" (group expense) and on Paste a Message, plus
+  "Voice Note" on the Personal tab, which opens Paste a Message already listening. It uses the
+  phone's recogniser (Google's on Android, which may send audio to Google, like Chrome on the web)
+  in the app language (`en-IN`, `hi-IN`, `or-IN`), retrying once in `en-IN` if the phone lacks that
+  language. When the user stops or goes quiet, the transcript goes straight to the parser, as on
+  the web. The field keeps its text until speech replaces it, so a silent or failed session loses
+  nothing. Leaving the screen or the app cancels without sending anything.
+- **App lock:** off by default; the Me tab's switch asks for the fingerprint, face or screen lock
+  both to turn it on and to turn it off. It needs a phone screen lock (PIN, pattern or password);
+  the device PIN is always accepted as a fallback. When on, the app locks on every cold start, and
+  on return after more than 1 minute in the background (or if the clock went backwards meanwhile).
+  Time spent away while a prompt was open counts too, unless the prompt succeeded. The lock screen
+  is a `Modal`, which on Android is its own window above everything, native-stack modals
+  included; on iOS a `Modal` and a presented screen can stack the wrong way round, so check it
+  (or switch to `FullWindowOverlay`) before an iOS release. It offers Unlock and Log out.
+  **Signing in doesn't unlock:** Google sign-in offers the phone's own accounts with no password,
+  so "Log out, sign back in" must still face the lock. If the phone's own screen lock is
+  removed, the next unlock turns the app lock off.

@@ -1,8 +1,8 @@
 import * as Clipboard from 'expo-clipboard';
-import { router, Stack, useLocalSearchParams } from 'expo-router';
+import { router, Stack, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useHeaderHeight } from 'expo-router/react-navigation';
-import { useRef, useState } from 'react';
-import { KeyboardAvoidingView, StyleSheet, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { KeyboardAvoidingView, Linking, Platform, StyleSheet, View } from 'react-native';
 
 import { ApiError } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
@@ -19,6 +19,8 @@ import { useMe } from '@/hooks/queries/use-me';
 import { useLanguage } from '@/i18n/language-context';
 import { formatCurrency } from '@/lib/currency';
 import { amountInputText, fromPaise, parseAmountInput } from '@/lib/money';
+import { IOS_UPI_APPS, upiPayLink } from '@/lib/upi';
+import { clearPendingUpi, savePendingUpi } from '@/payments/pending-upi';
 import { Spacing } from '@/theme/tokens';
 
 type Params = {
@@ -31,6 +33,7 @@ type Params = {
   // Set when one side has left: the server caps the payment at the balance shown for them.
   cap?: string;
   formerName?: string;
+  returned?: string;
 };
 
 const param = (value: string | string[] | undefined) => (typeof value === 'string' ? value : '');
@@ -52,6 +55,9 @@ export default function SettleScreen() {
   });
   const [error, setError] = useState<string | undefined>();
   const [copied, setCopied] = useState(false);
+  const [upiError, setUpiError] = useState<string | undefined>();
+  // Reopened after the app was killed during a UPI payment (useResumePendingUpi): ask about it straight away.
+  const [openedUpi, setOpenedUpi] = useState(raw.returned === '1');
   const submitting = useRef(false);
 
   const viewerId = me.data?.id;
@@ -70,21 +76,66 @@ export default function SettleScreen() {
     setCopied(true);
   };
 
-  const submit = () => {
-    if (record.isPending || submitting.current) return;
+  // The amount field's paise, or null after showing why it can't be used.
+  const checkedAmount = () => {
     const amount = parseAmountInput(amountText);
     if ('problem' in amount) {
       setError(amountProblemMessage(amount.problem, t));
-      return;
+      return null;
     }
     if (cap !== null && amount.paise > Math.round(cap * 100)) {
       setError(t('groupDetail.errors.formerMemberTooLarge'));
-      return;
+      return null;
     }
     setError(undefined);
+    return amount.paise;
+  };
+
+  const openUpiApp = async (url: (upiId: string, amount: number) => string) => {
+    const paise = checkedAmount();
+    if (paise === null || !receiverUpi) return;
+    setUpiError(undefined);
+    savePendingUpi({
+      groupId,
+      payerId,
+      receiverId,
+      payerName: param(raw.payerName),
+      receiverName: param(raw.receiverName),
+      amount: String(fromPaise(paise)),
+      cap: param(raw.cap) || undefined,
+      formerName: param(raw.formerName) || undefined,
+    });
+    try {
+      await Linking.openURL(url(receiverUpi, fromPaise(paise)));
+      setOpenedUpi(true);
+    } catch {
+      // No app handles the link (no UPI app installed, or the iOS app is missing): the copy flow still works.
+      clearPendingUpi();
+      setUpiError(t('mobile.settle.noUpiApp'));
+    }
+  };
+
+  const payWithUpi = () =>
+    void openUpiApp((upiId, amount) =>
+      upiPayLink(upiId, param(raw.receiverName) || t('groupDetail.someone'), amount, summary.data?.name ?? ''),
+    );
+
+  // Closing this screen, or recording the payment, settles what to do about it. Not on unmount: Android may
+  // destroy the activity during the payment (unmounting everything), which is exactly when it must survive.
+  const navigation = useNavigation();
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('removed', clearPendingUpi);
+    // 'removed' fires after this screen's effects clean up, so the listener has to outlive them briefly.
+    return () => queueMicrotask(unsubscribe);
+  }, [navigation]);
+
+  const submit = () => {
+    if (record.isPending || submitting.current) return;
+    const paise = checkedAmount();
+    if (paise === null) return;
     submitting.current = true;
     record.mutate(
-      { payerId, receiverId, amount: fromPaise(amount.paise) },
+      { payerId, receiverId, amount: fromPaise(paise) },
       {
         onSuccess: () => router.back(),
         onError: (failure) =>
@@ -120,7 +171,7 @@ export default function SettleScreen() {
                 {receiverUpi}
               </Text>
               <Text variant="caption" tone="secondary">
-                {t('mobile.settle.upiHint')}
+                {t(Platform.OS === 'ios' ? 'mobile.settle.upiHintIos' : 'mobile.settle.upiHint')}
               </Text>
               <Button
                 testID="settle-upi-copy"
@@ -129,7 +180,35 @@ export default function SettleScreen() {
                 size="sm"
                 onPress={copyUpi}
               />
+              {Platform.OS === 'ios' ? (
+                <View style={styles.apps}>
+                  {IOS_UPI_APPS.map((app) => (
+                    <Button
+                      key={app.id}
+                      testID={`settle-upi-${app.id}`}
+                      title={app.name}
+                      variant="secondary"
+                      size="sm"
+                      onPress={() => void openUpiApp(() => app.url)}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <Button testID="settle-upi-pay" title={t('mobile.settle.payWithUpi')} size="sm" onPress={payWithUpi} />
+              )}
+              {upiError ? (
+                <Text variant="caption" tone="danger" testID="settle-upi-error">
+                  {upiError}
+                </Text>
+              ) : null}
             </Card>
+          ) : null}
+
+          {openedUpi ? (
+            <Banner
+              text={t('mobile.settle.backFromUpi', { button: t('groupDetail.settleModal.confirm') })}
+              testID="settle-upi-returned"
+            />
           ) : null}
 
           {cap !== null ? (
@@ -171,4 +250,5 @@ export default function SettleScreen() {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   form: { gap: Spacing.three },
+  apps: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
 });

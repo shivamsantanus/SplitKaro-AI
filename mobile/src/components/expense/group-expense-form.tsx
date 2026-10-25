@@ -14,7 +14,9 @@ import { Chip } from '@/components/ui/chip';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { Text } from '@/components/ui/text';
+import { VoiceButton } from '@/components/voice-button';
 import { useParseExpense, useSaveExpense } from '@/hooks/mutations/use-ledger-mutations';
+import { useVoiceInput } from '@/hooks/use-voice-input';
 import { useLanguage } from '@/i18n/language-context';
 import { inferExpenseCategory, normalizeExpenseCategory } from '@/lib/categories';
 import { formatCurrency } from '@/lib/currency';
@@ -100,11 +102,20 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
     setParsed(true);
   };
 
-  const runParse = () => {
-    const message = parseText.trim();
+  const runParse = (text = parseText) => {
+    const message = text.trim();
     if (!message || parse.isPending) return;
     parse.mutate(message, { onSuccess: ({ suggestion }) => applySuggestion(suggestion) });
   };
+  // As on the web, what was said goes straight to the parser; nothing is saved until Save.
+  const voice = useVoiceInput({
+    maxLength: PARSE_MAX,
+    onText: (text) => {
+      setParseText(text);
+      setParsed(false);
+    },
+    onDone: runParse,
+  });
 
   const buildSplits = (): SplitInput[] | string => {
     if (mode === 'equal') {
@@ -179,9 +190,10 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
             variant="secondary"
             size="sm"
             loading={parse.isPending}
-            disabled={!parseText.trim()}
-            onPress={runParse}
+            disabled={!parseText.trim() || voice.listening}
+            onPress={() => runParse()}
           />
+          <VoiceButton testID="expense-parse-voice" voice={voice} disabled={parse.isPending} />
         </Card>
       )}
 

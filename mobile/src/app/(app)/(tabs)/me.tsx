@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, View } from 'react-native';
 
 import { apiRequest, devSessionTools } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
@@ -28,6 +28,7 @@ import { NAME_MAX } from '@/lib/money';
 import { maskUpi } from '@/lib/upi';
 import { usePushPermission } from '@/notifications/push';
 import { useRealtimeStatus } from '@/realtime/connection';
+import { useAppLockSetting } from '@/security/app-lock';
 import { ACCENT_NAMES, ACCENTS, type ThemeMode } from '@/theme/palette';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
@@ -79,6 +80,7 @@ export default function MeScreen() {
       <LanguageCard />
       <AppearanceCard />
       <NotificationsCard />
+      <AppLockCard />
       <ActiveGroups />
 
       <Button
@@ -315,6 +317,39 @@ function NotificationsCard() {
           onPress={() => void enable()}
         />
       )}
+    </Card>
+  );
+}
+
+function AppLockCard() {
+  const { t } = useLanguage();
+  const { colors } = useTheme();
+  const lock = useAppLockSetting();
+
+  return (
+    <Card testID="me-app-lock">
+      <View style={styles.infoRow}>
+        <Text variant="bodyStrong" style={styles.flex}>
+          {t('mobile.lock.title')}
+        </Text>
+        <Switch
+          testID="me-app-lock-switch"
+          accessibilityLabel={t('mobile.lock.title')}
+          value={lock.on}
+          disabled={lock.busy}
+          onValueChange={(next) => void lock.change(next)}
+          trackColor={{ false: colors.borderStrong, true: colors.primary }}
+          thumbColor={lock.on ? colors.onPrimary : colors.textMuted}
+        />
+      </View>
+      <Text variant="caption" tone="secondary">
+        {t('mobile.lock.description')}
+      </Text>
+      {lock.problem ? (
+        <Text variant="caption" tone="danger" testID="me-app-lock-problem">
+          {lock.problem}
+        </Text>
+      ) : null}
     </Card>
   );
 }

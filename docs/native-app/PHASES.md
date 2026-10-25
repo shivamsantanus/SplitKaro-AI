@@ -21,7 +21,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 7 | Money (write): expenses, splits, settle up, individual payments | ✅ Done (2026-10-24), with the Q29/Q31/Q33 permission rules and the `createdById` migration on the backend, this branch only |
 | 8 | Personal finance, activity, friends, profile | ✅ Done (2026-10-24), plus the group admin tools Phase 7 left out; one additive backend change (overview `month`/`year`, Q15), this branch only |
 | 9 | Realtime (SSE) + push notifications + deep links | ✅ Done (2026-10-25), Android: Firebase (FCM) set up; one additive migration (`DeviceToken`, `PushTicket`), this branch only. iOS push waits for Apple |
-| 10 | Native features: UPI intents, share sheet, voice, biometrics | ⬜ |
+| 10 | Native features: UPI intents, share sheet, voice, biometrics | ✅ Done (2026-10-25), Android: pre-filled UPI link (Q22), text share into Paste a Message, voice for both AI parsers, optional app lock; no backend change. Receipt photo skipped by choice; iOS unverified (no Mac/Apple account) |
 | 11 | Release: store builds, privacy, production backend rollout | ⬜ |
 
 Phases 3–4 are backend-only and independent of the app phases. Phase 3 addresses suspected privacy leaks in the **live web app**, so consider running it before Phase 2. `Q<n>` references point to `API_CONTRACT.md` §8 Open questions.
@@ -1218,6 +1218,87 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - **Receipt photo:** optional; ask the user.
 
 **Acceptance:** each feature works on a real Android device. The iOS behaviour is verified on a device or simulator where possible, and any gap is reported.
+
+**Decisions (user, 2026-10-25, at the start of Phase 10):**
+- **Q22: pre-filled link on Android.** `upi://pay` with `pa`, `pn`, `am`, `cu=INR` and `tn` (as `generateUpiLink` builds it). Copy and "Already paid" stay visible, because some apps refuse pre-filled person-to-person payments.
+- **Receipt photo: skipped** for Phase 10; a later item.
+- **Shared text goes to the personal parse screen only** (Paste a Message, prefilled).
+- **App lock asks on every cold start, and on return after more than 1 minute in the background.** Quick switches (to a UPI app and back) don't re-lock.
+
+**Handoff:**
+- **Backend:** no change. No API route, schema or Redis code was touched, so the e2e suites weren't rerun.
+- **App** (`mobile/`; `mobile/README.md` §14 has the map):
+  - **New native packages** (a new dev build is needed; Phase 10's is on the Redmi): `expo-local-authentication`, `expo-sharing` (receiving is experimental in SDK 58) and `expo-speech-recognition` 58.0.0 (community, versioned with the SDK).
+  - **`app.json`:**
+    - the `expo-sharing` plugin (Android `text/plain`; iOS share extension for text);
+    - speech permission strings and the Face ID string;
+    - iOS `LSApplicationQueriesSchemes` for `phonepe`, `tez`, `paytmmp`.
+    - The manifest gains `RECORD_AUDIO`, `USE_BIOMETRIC` and a `RecognitionService` query (list them in Play Data Safety, Phase 11).
+  - **UPI (Q22)**, on the Settle screen's UPI card (shown to the payer only, as before):
+    - Android: "Pay with a UPI app" opens `upi://pay?pa&pn&am&cu=INR&tn=SplitKaro: <group>` with the amount from the field (validated first, cap included). iOS: three bare app buttons.
+    - Copy stays; a "back from your UPI app?" banner points at Confirm Settlement.
+    - A phone with no UPI app gets an inline message (`openURL` rejects).
+    - The **pending payment** (`src/payments/pending-upi.ts`): the Settle params, never the UPI ID, are saved before leaving. They are cleared on close, record, sign-in and sign-out. If the phone kills the app, the next start within 10 minutes reopens Settle with the banner.
+  - **Share sheet:**
+    - `+native-intent` lands a cold-start share on Home, and makes a share into the running app navigate nowhere.
+    - `useIncomingShare()` (signed-in layout) reads `getSharedPayloads()` itself and clears it, then opens a new Paste a Message prefilled (cut to 3000). It is always a new screen, so rows under review on an open one aren't lost. The library's `useIncomingShare` hook was skipped on purpose: it ignores a second share of identical text.
+    - A share made while signed out waits until sign-in (same process).
+  - **Voice** (`use-voice-input.ts`, `voice-button.tsx`):
+    - a Speak/Stop button under group "Describe it" and on Paste a Message, plus "Voice Note" on the Personal tab (opens Paste a Message already listening; the Personal actions are now Add Transaction, then Paste | Voice Note).
+    - It recognises in the app language (`en-IN`/`hi-IN`/`or-IN`, with one retry in `en-IN` on `language-not-supported`). The transcript goes straight to the parser, as on the web. Leaving the screen or the app aborts without sending.
+  - **App lock** (`src/security/app-lock.tsx`):
+    - Off by default, stored on the device (`pref.appLock`). The Me-tab switch asks for authentication to turn it on and to turn it off; it needs a phone screen lock, and the device PIN/pattern is always accepted.
+    - The lock screen is an RN `Modal`, so it covers native-stack modals too, with Unlock and Log out. It prompts on appearing and after each real trip away, but not after the device-PIN screen's own trip.
+    - **Signing in does not unlock** (Google sign-in offers the phone's accounts with no password). Relock uses the wall clock and a monotonic clock, and a clock set backwards locks. Time away while a prompt was open counts unless it succeeded. A phone whose screen lock was removed turns the app lock off at the next unlock.
+  - 20 new `mobile.*` keys in en/hi/or (`settle.*` ×4, `voice.*` ×5, `lock.*` ×11; Hindi and Odia drafted by Claude: add them to the native-speaker review).
+- **Docs:** `API_CONTRACT.md` Q22 resolved, plus the app's UPI and voice notes in §6.
+- **Acceptance run** (2026-10-25, Redmi 9 M2004J19C, Android 12/MIUI, new dev build, local test server with a scratch Gemini stand-in that logs each message it gets and answers with a naive parse; the user at the phone for fingerprints, speech and a real share):
+  - **UPI:**
+    - As diya in Goa Trip, "Pay with a UPI app" sent `upi://pay?pa=splitkaro.test.0000@okhdfcbank&pn=aarav&am=2066.67&cu=INR&tn=SplitKaro: Goa Trip (test)`. Android showed its chooser (GPay, PNB Digital Rupee). The test user's UPI ID was changed to a made-up one for this, local DB only.
+    - **Google Pay showed "Paying aarav, ₹2,066.67, SplitKaro: Goa Trip (test)"** (the user's photo), with "Could not load banking name" (made-up ID) and "No payment account registered on Google Pay" (no bank linked on that phone). No payment was attempted.
+    - Warm return: the banner showed.
+    - After `am kill` while the chooser was up: the next start reopened Settle with the banner and the changed amount (₹500). Confirm recorded one ₹500 settlement.
+    - An earlier return after about 90 minutes in GPay correctly landed on Home (pending older than 10 minutes).
+  - **Share:** checked with `adb am start -a SEND` (warm; a second share while the parse screen was open replaced its text with one screen on the stack; identical text twice; cold start; signed out, then the text opened right after sign-in), and parsed and saved one row.
+    - **A real share from Google Keep** (the MIUI Messages app has no Share, only Copy/Forward) delivered the user's SMS text. The screen was closed without saving.
+    - `cmd package query-activities` lists `com.splitkaro.app/.MainActivity` for `SEND text/plain`.
+    - **Dev builds only:** a share that cold-starts the app stops at the dev launcher's server list (no Metro URL). After loading the bundle, the shared text still arrived. A release build has no launcher step.
+  - **Voice:** after the user allowed the microphone, Voice Note heard "coffee 80 Rupees", the server got exactly that, and one ₹80 entry appeared for review. Group "Describe it" heard "iPad 900 for dinner" (the user said "I paid…") and filled ₹900 and the description. Leaving the screen 1 s into a session sent nothing, and the recorder stopped (`dumpsys audio`).
+  - **App lock:**
+    - Turning it on needed the fingerprint ("Turn on app lock"); turning it off too ("Turn off app lock").
+    - 10 s away: no lock. 70 s away: locked, prompt shown at once.
+    - Back on the prompt left the lock screen with Unlock and Log out; Unlock plus fingerprint opened the Me tab.
+    - A cold start (force-stop) showed the prompt over the lock screen, not over content (the user confirmed). It also asked before showing a cold-start share.
+  - **Odia:** the Personal actions and the App lock card fit.
+  - **Review:** one independent review of the diff found 10 items.
+    - Three were app-lock bypasses:
+      - Log out on the lock screen, then Google sign-in with the phone's account, unlocked the app.
+      - Setting the clock back stopped the relock.
+      - On iOS, the lock `Modal` and native-stack modals can stack wrongly.
+    - **Fixed:** the first two; leaving the app during a prompt never relocking; a new share replacing reviewed rows or racing a parse; voice wiping the field before anything was heard; the pending payment being cleared when Android destroys the activity (now the navigation `removed` event); and a voice retry starting after an abort.
+    - **Left, and documented:** the iOS Modal stacking (iOS is unbuildable here; README §14 says to check it or use `FullWindowOverlay`), the frame and Recents thumbnail before the lock draws, and a share replayed from Recents after process death (prefill only).
+  - **Re-checked on the phone after the fixes:**
+    - Settle closed with Back, then kill and restart: Home (pending cleared). A kill during the payment still reopened Settle.
+    - Two shares: two stacked screens, Back to the first.
+    - Speak then Stop in silence: the shared text stayed, "No speech detected", nothing sent.
+    - **Log out on the lock screen, then sign back in: the unlock prompt came straight back over the lock screen** (rerun with nobody touching the phone).
+  - **Checks:** app `npm run typecheck` and `CI=1 npx expo lint --max-warnings 0` clean. `expo-doctor`: only patch updates for six existing packages (`expo` 58.0.19 and others), none of them new; left as found.
+- **Not verified:**
+  - **iOS:** no Mac, no Apple account. That covers the share extension, Face ID, the bare UPI app buttons and speech permissions.
+  - Hindi/Odia speech and the `en-IN` fallback.
+  - The voice "unavailable" and "blocked" messages.
+  - Biometric lockout, and the PIN/pattern fallback (the user used a fingerprint).
+  - A TalkBack pass on the new controls.
+- **Open for the user:**
+  - Native-speaker review of the new `mobile.settle/voice/lock` keys.
+  - Google Pay's handling of a real, verified UPI ID (the test ID was made up, so GPay couldn't load the name). The PNB Digital Rupee app asked for location when it was picked from the chooser; that's that app, not SplitKaro.
+  - The phone is left signed in as diya on the new dev build, in English, with the app lock off and the microphone allowed.
+- **Leftovers / notes for later phases:**
+  - **iOS app lock:** RN's `Modal` presents from the root view controller, so with a native-stack modal open (Settle, expense…) it may not show, or a pushed modal may land above it. Check this on a device, or use `FullWindowOverlay`, before any iOS release.
+  - **The lock screen's status-bar icons are white on the light background:** the `Modal` is its own window and doesn't inherit the app's dark icons. Cosmetic.
+  - The app's content shows in the Recents thumbnail, and for a frame on return before the lock draws. A privacy cover or `FLAG_SECURE` is a Phase 11 decision.
+  - Receipt photos: skipped by decision.
+  - **Phase 11:** Play Data Safety must list audio (speech goes to Google's recogniser) and biometrics. Check the iOS share extension's App Group and Face ID on a real device once Apple is paid. Recheck a cold-start share in a release build.
 
 ---
 

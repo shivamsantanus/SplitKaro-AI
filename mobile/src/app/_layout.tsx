@@ -9,6 +9,7 @@ import { AuthProvider, useAuth } from '@/auth/auth-context';
 import { LanguageProvider } from '@/i18n/language-context';
 import { loadPreferences, type Preferences } from '@/preferences/preferences';
 import { queryClient } from '@/query/query-client';
+import { AppLockGate, loadAppLock } from '@/security/app-lock';
 import { INTER_FAMILY } from '@/theme/fonts';
 import { AppThemeProvider, useTheme } from '@/theme/theme-context';
 
@@ -31,7 +32,7 @@ function AppShell() {
   const [interLoaded, fontError] = useFonts(INTER_FAMILY);
 
   useEffect(() => {
-    loadPreferences().then(setPreferences);
+    Promise.all([loadPreferences(), loadAppLock()]).then(([loaded]) => setPreferences(loaded));
   }, []);
 
   // A font that fails to load falls back to the system font rather than holding the splash.
@@ -43,6 +44,7 @@ function AppShell() {
         <NavigationTheme>
           <SplashScreenController />
           <RootNavigator />
+          <AppLockGate />
         </NavigationTheme>
       </AppThemeProvider>
     </LanguageProvider>

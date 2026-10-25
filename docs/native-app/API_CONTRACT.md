@@ -1507,7 +1507,7 @@ The web route is in brackets after each screen.
 - Saves with `POST` or `PUT`.
 
 **Paste / share / voice**
-- Text, from a paste, the share sheet or speech (`en-IN`, on device), goes to `POST /api/personal/parse`.
+- Text, from a paste, the share sheet or speech, goes to `POST /api/personal/parse`. The web's speech is `en-IN`; the app's (Phase 10) follows the app language (`en-IN`, `hi-IN`, `or-IN`) and retries once in `en-IN` when the phone lacks that language.
 - Then an editable preview: amber marks uncertain rows (category OTHER or amount 0). Rows with a date outside 2000-01-01 … today + 365 days get a red ring and block the save; mobile should also flag `dateReplaced` rows.
 - Then `POST /batch` (at most 100 items, all or nothing, with an `Idempotency-Key`).
 - Typed input is capped at 3000 characters (the server rejects longer text); clip shared text to fit.
@@ -1528,8 +1528,8 @@ The web route is in brackets after each screen.
 - **iOS:** buttons that open the apps' bare launch schemes, `phonepe://`, `tez://` and `paytmmp://`. Declare `LSApplicationQueriesSchemes`.
 - **Android:**
   - The web opens a bare `upi://pay` with no parameters.
-  - `generateUpiLink` (`pa`, `pn`, `am`, `cu=INR`, `tn`) exists in `src/lib/upi.ts` but is unused; Phase 10 plans to use it.
-  - Declare an Android 11+ `<queries>` entry for the `upi` scheme.
+  - The app (Phase 10, Q22) opens the pre-filled link (`pa`, `pn`, `am`, `cu=INR`, `tn`), built like the web's unused `generateUpiLink`. It uses `Linking.openURL` without `canOpenURL`, so no `<queries>` entry is needed: a phone with no UPI app makes `openURL` reject, and the screen says so.
+- **The app's version** (Phase 10): the UPI card sits on the Settle screen, which stays open; on return it shows a "back from your UPI app?" note above the Record button. The pending payment below only matters when the phone killed the app meanwhile: the signed-in layout then reopens Settle with the saved values.
 - **Before leaving the app:** save a pending payment to AsyncStorage: `{amount, payerId, receiverId, receiverName, groupId, groupName, savedAt}`, **no UPI ID**.
 - **On return** (`AppState` becomes active, anywhere in the app; entries older than 10 minutes are dropped): ask "Did you pay ₹X to {name}?"
   - Yes: `POST /api/settlements`, then confetti.
@@ -1745,7 +1745,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q21. Resolved in Phase 8 (2026-10-24, decided: device-local):** language, theme, accent and the include-group switch stay in AsyncStorage on each device; no migration. Original question: Should preferences (language, theme, accent, include-group toggle) stay device-local, which needs no DB change, or sync to the account, which needs an additive migration on live data?
 
-**Q22.** Android UPI: keep the web's bare `upi://pay`, or use the existing but unused generateUpiLink with pa/pn/am/cu/tn pre-filled, as PHASES.md Phase 10 plans?
+**Q22. Resolved in Phase 10 (2026-10-25, decided: pre-filled on Android):** the app's Settle screen opens `upi://pay?pa=…&pn=…&am=…&cu=INR&tn=SplitKaro: <group>` (the web's `generateUpiLink`, copied to `mobile/src/lib/upi.ts`) with the amount from its field. Copy and Record stay visible, because some apps refuse pre-filled person-to-person payments. iOS opens PhonePe/Google Pay/Paytm bare, like the web. The web is unchanged (still bare `upi://pay`). Original question: Android UPI: keep the web's bare `upi://pay`, or use the existing but unused generateUpiLink with pa/pn/am/cu/tn pre-filled, as PHASES.md Phase 10 plans?
 
 **Q23. Resolved in Phase 5 (decided: translate everything):** the app sends every user-visible string through the locale files, reusing the web's unused keys where they fit (drift is reviewed as each screen is built in Phases 6-8). `categories` now covers every expense and income enum. Original question: Translations: should native translate the screens the web hard-codes in English (groups, group detail, individual payment, UPI sheet, payment confirmation) using the unused groupDetail/groups/soloExpenseModal keys, which may have drifted from the UI? The `categories` namespace also has `utilities` instead of `bills` and no income categories.
 

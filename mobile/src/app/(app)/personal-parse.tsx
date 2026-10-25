@@ -1,6 +1,6 @@
-import { router, Stack } from 'expo-router';
+import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { useHeaderHeight } from 'expo-router/react-navigation';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { KeyboardAvoidingView, ScrollView, StyleSheet, View } from 'react-native';
 
 import { ApiError } from '@/api/client';
@@ -16,7 +16,9 @@ import { Input } from '@/components/ui/input';
 import { Screen } from '@/components/ui/screen';
 import { Segmented } from '@/components/ui/segmented';
 import { Text } from '@/components/ui/text';
+import { VoiceButton } from '@/components/voice-button';
 import { useBatchCreatePersonal, useParsePersonal } from '@/hooks/mutations/use-personal-mutations';
+import { useVoiceInput } from '@/hooks/use-voice-input';
 import { useLanguage } from '@/i18n/language-context';
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '@/lib/categories';
 import { localDateString } from '@/lib/dates';
@@ -58,7 +60,9 @@ export default function PersonalParseScreen() {
   const headerHeight = useHeaderHeight();
   const parse = useParsePersonal();
   const save = useBatchCreatePersonal();
-  const [text, setText] = useState('');
+  // Text shared from another app (src/sharing/incoming-share.ts) arrives as a param; each share opens its own screen.
+  const params = useLocalSearchParams<{ text?: string; voice?: string }>();
+  const [text, setText] = useState(() => (typeof params.text === 'string' ? params.text.slice(0, TEXT_MAX) : ''));
   const [drafts, setDrafts] = useState<Draft[] | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
   const [formError, setFormError] = useState<string | undefined>();
@@ -66,8 +70,8 @@ export default function PersonalParseScreen() {
   const [dropped, setDropped] = useState(0);
   const submitting = useRef(false);
 
-  const runParse = () => {
-    const message = text.trim();
+  const runParse = (input = text) => {
+    const message = input.trim();
     if (!message) {
       setFormError(t('messageModal.errors.empty'));
       return;
@@ -82,6 +86,24 @@ export default function PersonalParseScreen() {
       },
     });
   };
+
+  // As on the web's voice entry, what was said goes straight to the parser; rows are still reviewed before saving.
+  const voice = useVoiceInput({
+    maxLength: TEXT_MAX,
+    onText: (spoken) => {
+      setText(spoken);
+      setFormError(undefined);
+    },
+    onDone: runParse,
+  });
+  // Opened from the Personal tab's "Voice Note": start listening at once, one time only.
+  const startVoice = params.voice === '1';
+  const voiceStarted = useRef(false);
+  useEffect(() => {
+    if (!startVoice || voiceStarted.current) return;
+    voiceStarted.current = true;
+    voice.toggle();
+  }, [startVoice, voice]);
 
   const change = (key: number, patch: Partial<Draft>) =>
     setDrafts((current) => current?.map((draft) => (draft.key === key ? { ...draft, ...patch } : draft)) ?? null);
@@ -122,7 +144,7 @@ export default function PersonalParseScreen() {
 
   return (
     <KeyboardAvoidingView style={styles.flex} behavior="padding" keyboardVerticalOffset={headerHeight}>
-      <Stack.Screen options={{ title: t('messageModal.title') }} />
+      <Stack.Screen options={{ title: t(startVoice ? 'voiceModal.title' : 'messageModal.title') }} />
       <Screen testID="parse-screen">
         {drafts === null ? (
           <Card>
@@ -144,8 +166,10 @@ export default function PersonalParseScreen() {
               testID="parse-submit"
               title={parse.isPending ? t('messageModal.parsing') : t('messageModal.idle.parseButton')}
               loading={parse.isPending}
-              onPress={runParse}
+              disabled={voice.listening}
+              onPress={() => runParse()}
             />
+            <VoiceButton testID="parse-voice" voice={voice} disabled={parse.isPending} />
           </Card>
         ) : (
           <View style={styles.stack}>

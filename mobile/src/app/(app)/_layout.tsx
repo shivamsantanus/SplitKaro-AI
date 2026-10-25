@@ -2,7 +2,9 @@ import { Stack } from 'expo-router';
 
 import { useLanguage } from '@/i18n/language-context';
 import { useNotificationTaps, usePushRegistration } from '@/notifications/push';
+import { useResumePendingUpi } from '@/payments/pending-upi';
 import { RealtimeConnection } from '@/realtime/realtime-connection';
+import { useIncomingShare } from '@/sharing/incoming-share';
 import { useTheme } from '@/theme/theme-context';
 
 export default function AppLayout() {
@@ -10,6 +12,8 @@ export default function AppLayout() {
   const { font } = useTheme();
   usePushRegistration();
   useNotificationTaps();
+  useIncomingShare();
+  useResumePendingUpi();
 
   return (
     <>

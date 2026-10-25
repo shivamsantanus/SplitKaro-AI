@@ -133,7 +133,11 @@
       "direction": "{payer} paid {receiver}",
       "upiLabel": "{name}’s UPI ID",
       "upiHint": "Pay in your UPI app, then come back and record it here.",
-      "rule": "Only the payer or the receiver can record a payment. Admins record a guest’s side."
+      "rule": "Only the payer or the receiver can record a payment. Admins record a guest’s side.",
+      "payWithUpi": "Pay with a UPI app",
+      "upiHintIos": "Copy the UPI ID, pay in your UPI app, then come back and record it here.",
+      "noUpiApp": "Couldn't open a UPI app on this phone. Copy the UPI ID and pay in any UPI app instead.",
+      "backFromUpi": "Back from your UPI app? If the payment went through, tap {button} to record it. Nothing is recorded until you do."
     },
     "activity": {
       "expenseAdded": "{actor} added “{description}”",
@@ -197,6 +201,26 @@
       "blocked": "Blocked in your phone settings.",
       "turnOn": "Turn on",
       "openSettings": "Open settings"
+    },
+    "voice": {
+      "speak": "Speak",
+      "stop": "Stop",
+      "unavailable": "Voice input isn't available on this phone. Turn on Google's speech services, or type instead.",
+      "blocked": "Microphone access is off for SplitKaro AI. Turn it on in your phone settings.",
+      "failed": "Couldn't catch that. Try again."
+    },
+    "lock": {
+      "title": "App lock",
+      "description": "Ask for your fingerprint, face or phone screen lock when SplitKaro AI opens, and after more than a minute away.",
+      "noDeviceLock": "Set up a screen lock (PIN, pattern or fingerprint) in your phone settings first.",
+      "prompt": "Unlock SplitKaro AI",
+      "turnOnPrompt": "Turn on app lock",
+      "turnOffPrompt": "Turn off app lock",
+      "lockedTitle": "SplitKaro AI is locked",
+      "lockedHint": "Unlock with your fingerprint, face or screen lock.",
+      "unlock": "Unlock",
+      "failed": "Couldn't confirm it's you. Try again.",
+      "lockout": "Too many tries. Wait a moment, then try again."
     }
   }
 }

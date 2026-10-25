@@ -9,7 +9,14 @@
     "scheme": "splitkaroai",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "bundleIdentifier": "com.splitkaro.app"
+      "bundleIdentifier": "com.splitkaro.app",
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": [
+          "phonepe",
+          "tez",
+          "paytmmp"
+        ]
+      }
     },
     "android": {
       "package": "com.splitkaro.app",
@@ -44,7 +51,37 @@
       ],
       "./plugins/with-local-debug-keystore",
       "./plugins/with-windows-cmake-object-path",
-      "expo-status-bar"
+      "expo-status-bar",
+      [
+        "expo-sharing",
+        {
+          "ios": {
+            "enabled": true,
+            "activationRule": {
+              "supportsText": true
+            }
+          },
+          "android": {
+            "enabled": true,
+            "singleShareMimeTypes": [
+              "text/plain"
+            ]
+          }
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow $(PRODUCT_NAME) to use the microphone, so you can say an expense instead of typing it.",
+          "speechRecognitionPermission": "Allow $(PRODUCT_NAME) to turn what you say into text for a new expense."
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Allow $(PRODUCT_NAME) to use Face ID to unlock the app."
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

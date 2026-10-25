@@ -45,16 +45,14 @@ export default function PersonalScreen() {
         <Text tone="secondary">{t('personal.subtitle', { name: firstName })}</Text>
       </View>
 
+      <Button
+        testID="personal-add"
+        title={t('personal.fab.addTransaction')}
+        size="sm"
+        icon={<Icon sf="plus" md="add" size={16} color={colors.onPrimary} />}
+        onPress={() => router.push('/transaction')}
+      />
       <View style={styles.actions}>
-        <View style={styles.flex}>
-          <Button
-            testID="personal-add"
-            title={t('personal.fab.addTransaction')}
-            size="sm"
-            icon={<Icon sf="plus" md="add" size={16} color={colors.onPrimary} />}
-            onPress={() => router.push('/transaction')}
-          />
-        </View>
         <View style={styles.flex}>
           <Button
             testID="personal-paste"
@@ -62,6 +60,16 @@ export default function PersonalScreen() {
             size="sm"
             variant="secondary"
             onPress={() => router.push('/personal-parse')}
+          />
+        </View>
+        <View style={styles.flex}>
+          <Button
+            testID="personal-voice"
+            title={t('personal.fab.voiceNote')}
+            size="sm"
+            variant="secondary"
+            icon={<Icon sf="mic.fill" md="mic" size={16} color={colors.primaryText} />}
+            onPress={() => router.push({ pathname: '/personal-parse', params: { voice: '1' } })}
           />
         </View>
       </View>
