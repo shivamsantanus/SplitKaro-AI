@@ -64,7 +64,10 @@
       "missingGoogleClientId": "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID is not set or is not a web client ID. Add it to mobile/.env.local (see mobile/README.md) and reload the app.",
       "googleMisconfigured": "Google rejected this build's configuration. Check that an Android OAuth client exists for this package and signing SHA-1, in the same project as the web client ID. Never register the public React Native debug key (SHA-1 5E:8F:16…); see mobile/README.md, \"Google sign-in\".",
       "googleReauthFailed": "Google reported \"account reauth failed\". Offline, that's expected; online, it usually means this build's signing SHA-1 isn't registered (see mobile/README.md).",
-      "realtime": "Live updates: {status}"
+      "realtime": "Live updates: {status}",
+      "sendTestError": "Send test error (Sentry)",
+      "sentrySent": "Test error sent to Sentry, event {id}.",
+      "sentryOff": "Crash reporting is off: EXPO_PUBLIC_SENTRY_DSN is missing or invalid, or this is a dev build without EXPO_PUBLIC_SENTRY_DEV=1."
     },
     "dashboard": {
       "fallbackName": "there",
@@ -221,6 +224,26 @@
       "unlock": "Unlock",
       "failed": "Couldn't confirm it's you. Try again.",
       "lockout": "Too many tries. Wait a moment, then try again."
+    },
+    "account": {
+      "deleteAccount": "Delete account",
+      "deleteHint": "Removes your account for good. Only possible once every balance is settled.",
+      "confirmTitle": "Delete your account?",
+      "confirmIntro": "This can't be undone. Your account can only be deleted when all your balances are settled: ₹0 in every group and with every friend.",
+      "pointName": "Your name will show as “Deleted user” in the groups and expenses you were part of. Everyone else's records stay as they are.",
+      "pointData": "Your email, UPI ID and WhatsApp and Telegram links are removed, and your personal transactions are deleted.",
+      "pointGroups": "You'll leave every group and be signed out on every device, the website included.",
+      "confirm": "Delete my account",
+      "deleting": "Deleting…",
+      "authPrompt": "Confirm it's you to delete your account",
+      "unsettledTitle": "Settle up first",
+      "unsettledMessage": "Your account can't be deleted while you have open balances. Nothing was deleted.",
+      "unsettledGroups": "Groups with open balances:",
+      "individualBalances": "Individual payments",
+      "individualHint": "Open balances outside groups. Settle them in Groups › People.",
+      "leftGroupHint": "You left this group. Ask a member to record the payment.",
+      "deleted": "Your account has been deleted.",
+      "notAvailable": "Account deletion isn't available yet. Try again later."
     }
   }
 }

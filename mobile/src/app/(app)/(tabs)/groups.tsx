@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { FlatList, RefreshControl, StyleSheet, View } from 'react-native';
@@ -40,7 +40,15 @@ export default function GroupsScreen() {
   const { colors } = useTheme();
   const online = useOnline();
   const me = useMe();
-  const [segment, setSegment] = useState<Segment>('groups');
+  // The Me tab can open People directly (balances blocking account deletion); `at` is new on every such tap,
+  // so a second tap still switches back to People after the user moved to another segment.
+  const { segment: requested, at } = useLocalSearchParams<{ segment?: string; at?: string }>();
+  const [segment, setSegment] = useState<Segment>(requested === 'people' ? 'people' : 'groups');
+  const [handledAt, setHandledAt] = useState(at);
+  if (at !== handledAt) {
+    setHandledAt(at);
+    if (requested === 'people') setSegment('people');
+  }
   const [showArchived, setShowArchived] = useState(false);
   const groups = useGroups(showArchived);
   const queryClient = useQueryClient();

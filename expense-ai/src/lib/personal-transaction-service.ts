@@ -3,6 +3,7 @@ import { inferExpenseCategory, normalizeExpenseCategory } from "@/lib/expense-ca
 import { inferIncomeCategory, normalizeIncomeCategory } from "@/lib/income-categories";
 import { Prisma, TransactionType } from "@/generated/prisma";
 import { RequestError } from "@/lib/http";
+import { lockUsersForWrite } from "@/lib/users";
 import { parseDescription, parseEditedDescription, parseEditedTransactionDate } from "@/lib/group-expense-service";
 import {
   LIMITS,
@@ -197,6 +198,11 @@ async function fetchGroupSplitTransactions(
   return rows.map(toDerivedGroupTransaction);
 }
 
+// Waits out an account deletion in flight (web, app or bot), so nothing is saved to an anonymised row.
+async function assertOwnerLive(tx: Prisma.TransactionClient, ownerId: string) {
+  if ((await lockUsersForWrite(tx, [ownerId])).length > 0) throw new RequestError("User not found", 404);
+}
+
 export const personalTransactionService = {
   async getById(transactionId: string, ownerId: string) {
     return prisma.personalTransaction.findFirst({
@@ -209,8 +215,9 @@ export const personalTransactionService = {
 
   async create(input: CreatePersonalTransactionInput) {
     const data = validateFields(input);
-    return prisma.personalTransaction.create({
-      data: { ownerId: input.ownerId, ...data },
+    return prisma.$transaction(async (tx) => {
+      await assertOwnerLive(tx, input.ownerId);
+      return tx.personalTransaction.create({ data: { ownerId: input.ownerId, ...data } });
     });
   },
 
@@ -224,9 +231,12 @@ export const personalTransactionService = {
       throw new RequestError(`You can add at most ${LIMITS.BATCH_MAX} transactions at once`);
     }
     const rows = inputs.map((input) => validateFields(input));
-    return prisma.$transaction(
-      rows.map((data) => prisma.personalTransaction.create({ data: { ownerId, ...data } }))
-    );
+    return prisma.$transaction(async (tx) => {
+      await assertOwnerLive(tx, ownerId);
+      const created = [];
+      for (const data of rows) created.push(await tx.personalTransaction.create({ data: { ownerId, ...data } }));
+      return created;
+    });
   },
 
   async update(input: UpdatePersonalTransactionInput) {

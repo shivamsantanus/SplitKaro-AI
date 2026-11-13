@@ -1,11 +1,12 @@
 import { router } from 'expo-router';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, View } from 'react-native';
 
-import { apiRequest, devSessionTools } from '@/api/client';
+import { ApiError, apiRequest, devSessionTools } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
 import type { MeProfile } from '@/api/types';
 import { useAuth } from '@/auth/auth-context';
+import { DevCrashTest } from '@/components/dev-crash-test';
 import { Avatar } from '@/components/ui/avatar';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
@@ -16,19 +17,27 @@ import { Input } from '@/components/ui/input';
 import { ListItem } from '@/components/ui/list-item';
 import { Screen } from '@/components/ui/screen';
 import { Segmented } from '@/components/ui/segmented';
+import { Sheet } from '@/components/ui/sheet';
 import { Text } from '@/components/ui/text';
-import { useSignOutEverywhere, useUpdateMe } from '@/hooks/mutations/use-account-mutations';
+import {
+  accountUnsettled,
+  useDeleteAccount,
+  useSignOutEverywhere,
+  useUpdateMe,
+  type AccountUnsettled,
+} from '@/hooks/mutations/use-account-mutations';
 import { useGroups } from '@/hooks/queries/use-groups';
 import { useMe } from '@/hooks/queries/use-me';
 import { useOnline } from '@/hooks/use-online';
 import { useLanguage } from '@/i18n/language-context';
-import { LANGUAGE_NAMES, LANGUAGES, type TranslationKey } from '@/i18n/translations';
+import { LANGUAGE_NAMES, LANGUAGES, type Translate, type TranslationKey } from '@/i18n/translations';
 import { formatMonthYear } from '@/lib/dates';
+import { groupDisplayName } from '@/lib/groups';
 import { NAME_MAX } from '@/lib/money';
 import { maskUpi } from '@/lib/upi';
 import { usePushPermission } from '@/notifications/push';
 import { useRealtimeStatus } from '@/realtime/connection';
-import { useAppLockSetting } from '@/security/app-lock';
+import { confirmOwnerIfLocked, useAppLockSetting } from '@/security/app-lock';
 import { ACCENT_NAMES, ACCENTS, type ThemeMode } from '@/theme/palette';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
@@ -102,6 +111,8 @@ export default function MeScreen() {
           {errorMessage(everywhere.error, t)}
         </Text>
       ) : null}
+
+      <DeleteAccount />
 
       {__DEV__ && <DevDiagnostics />}
     </Screen>
@@ -271,6 +282,158 @@ function UpiField({ profile }: { profile: MeProfile }) {
         <Button testID="me-upi-save" title={t('profile.saveUpi')} size="sm" loading={update.isPending} onPress={save} />
       </View>
     </View>
+  );
+}
+
+// An older server has no DELETE /api/me yet: Next answers 405 for a method the route doesn't export.
+function deletionErrorMessage(error: unknown, t: Translate) {
+  if (error instanceof ApiError && error.status === 405) return t('mobile.account.notAvailable');
+  return errorMessage(error, t);
+}
+
+const DELETION_POINTS = [
+  { key: 'mobile.account.pointName', sf: 'person', md: 'person' },
+  { key: 'mobile.account.pointData', sf: 'trash', md: 'delete' },
+  { key: 'mobile.account.pointGroups', sf: 'rectangle.portrait.and.arrow.right', md: 'logout' },
+] as const;
+
+// Both app stores require in-app deletion. The server anonymises the account, and only while every balance is ₹0;
+// on success the hook signs this device out and the login screen says why.
+function DeleteAccount() {
+  const { t } = useLanguage();
+  const { colors } = useTheme();
+  const deletion = useDeleteAccount();
+  const [open, setOpen] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [lockProblem, setLockProblem] = useState<TranslationKey | null>(null);
+  // State lands a render later, so without this a quick double tap could send the request twice.
+  const busy = useRef(false);
+  const working = verifying || deletion.isPending;
+  const unsettled = accountUnsettled(deletion.error);
+  const problem = lockProblem
+    ? t(lockProblem)
+    : deletion.isError && !unsettled
+      ? deletionErrorMessage(deletion.error, t)
+      : null;
+
+  const start = () => {
+    if (!busy.current) {
+      deletion.reset();
+      setLockProblem(null);
+    }
+    setOpen(true);
+  };
+
+  const confirm = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    deletion.reset();
+    setLockProblem(null);
+    setVerifying(true);
+    const owner = await confirmOwnerIfLocked(t, 'mobile.account.authPrompt');
+    setVerifying(false);
+    if (owner !== 'ok') {
+      busy.current = false;
+      if (owner !== 'cancelled') setLockProblem(owner.problem);
+      return;
+    }
+    try {
+      await deletion.mutateAsync();
+    } catch (error) {
+      // The open balances are listed on the Me tab itself, where each one can be opened.
+      if (accountUnsettled(error)) setOpen(false);
+    } finally {
+      busy.current = false;
+    }
+  };
+
+  return (
+    <>
+      <Button testID="me-delete-account" title={t('mobile.account.deleteAccount')} variant="dangerGhost" onPress={start} />
+      <Text variant="caption" tone="muted" align="center">
+        {t('mobile.account.deleteHint')}
+      </Text>
+      {unsettled ? <AccountUnsettledCard unsettled={unsettled} /> : null}
+      {!open && problem ? (
+        <Text variant="caption" tone="danger" testID="me-delete-account-error">
+          {problem}
+        </Text>
+      ) : null}
+      <Sheet testID="me-delete-account-sheet" visible={open} onClose={() => setOpen(false)} title={t('mobile.account.confirmTitle')}>
+        <Text>{t('mobile.account.confirmIntro')}</Text>
+        {DELETION_POINTS.map(({ key, sf, md }) => (
+          <View key={key} style={styles.point}>
+            <Icon sf={sf} md={md} size={18} color={colors.textSecondary} />
+            <Text tone="secondary" style={styles.flex}>
+              {t(key)}
+            </Text>
+          </View>
+        ))}
+        {problem ? (
+          <Text variant="caption" tone="danger" testID="me-delete-account-sheet-error">
+            {problem}
+          </Text>
+        ) : null}
+        <Button
+          testID="me-delete-account-confirm"
+          title={deletion.isPending ? t('mobile.account.deleting') : t('mobile.account.confirm')}
+          variant="danger"
+          loading={working}
+          onPress={() => void confirm()}
+        />
+        <Button testID="me-delete-account-cancel" title={t('common.cancel')} variant="secondary" onPress={() => setOpen(false)} />
+      </Sheet>
+    </>
+  );
+}
+
+// 409 ACCOUNT_UNSETTLED: nothing was deleted. Each group opens; individual balances live under Groups › People.
+function AccountUnsettledCard({ unsettled }: { unsettled: AccountUnsettled }) {
+  const { t } = useLanguage();
+  const known = useGroups(false).data;
+  const open = (
+    <Text variant="label" tone="primary">
+      {t('common.open')}
+    </Text>
+  );
+
+  return (
+    <Card testID="me-delete-account-unsettled">
+      <Text variant="bodyStrong">{t('mobile.account.unsettledTitle')}</Text>
+      <Text variant="caption" tone="secondary">
+        {t('mobile.account.unsettledMessage')}
+      </Text>
+      {unsettled.groups.length > 0 && (
+        <Text variant="label" tone="secondary">
+          {t('mobile.account.unsettledGroups')}
+        </Text>
+      )}
+      {unsettled.groups.map((group) => (
+        <ListItem
+          key={group.id}
+          testID={`me-unsettled-group-${group.id}`}
+          // The server names the individual-payments group in English; the cached list knows which one it is.
+          title={groupDisplayName({ name: group.name, isSolo: known?.some((g) => g.id === group.id && g.isSolo) }, t)}
+          subtitle={group.isMember ? undefined : t('mobile.account.leftGroupHint')}
+          onPress={
+            group.isMember
+              ? () => router.push({ pathname: '/group/[groupId]', params: { groupId: group.id } })
+              : undefined
+          }
+          trailing={group.isMember ? open : undefined}
+        />
+      ))}
+      {unsettled.hasIndividualBalances && (
+        <ListItem
+          testID="me-unsettled-individual"
+          title={t('mobile.account.individualBalances')}
+          subtitle={t('mobile.account.individualHint')}
+          // A fresh `at` per tap, so Groups switches to People even if it already has this request.
+          onPress={() => router.navigate({ pathname: '/groups', params: { segment: 'people', at: String(Date.now()) } })}
+          trailing={open}
+        />
+      )}
+    </Card>
   );
 }
 
@@ -476,6 +639,7 @@ function DevDiagnostics() {
       <Button testID="dev-corrupt" title={t('mobile.dev.corruptToken')} variant="secondary" onPress={run(devSessionTools.corruptAccessToken)} />
       <Button testID="dev-parallel" title={t('mobile.dev.parallel')} variant="secondary" onPress={fireParallel} loading={busy} />
       {output ? <Text testID="dev-output">{output}</Text> : null}
+      <DevCrashTest />
     </Card>
   );
 }
@@ -495,6 +659,7 @@ const styles = StyleSheet.create({
   },
   editor: { gap: Spacing.two },
   editorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
+  point: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two },
   swatches: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.three },
   swatch: { width: 40, height: 40, borderRadius: Radius.pill, borderWidth: 3, alignItems: 'center', justifyContent: 'center' },
 });

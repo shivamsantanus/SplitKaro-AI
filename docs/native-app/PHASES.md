@@ -1324,4 +1324,11 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
    - **Q18:** the solo-participant validation is already live (shipped to production via `main` in `4e22b54`, 2026-10-16, with the WhatsApp webhook signature check). Existing solo expenses with a group guest, another user's guest or a duplicate participant can't be edited. If users report it, size the impact with a read-only count on a Supabase snapshot or replica.
 4. Deploy at a low-traffic time, and check the `/api/mobile/auth/*` routes before the app goes live.
 
+**Decisions (user, 2026-10-25, at the start of Phase 11):**
+- **Store accounts: stay free for now.** Build everything that doesn't need Play Console or Apple Developer (EAS production profiles, a signed AAB and a sideloadable APK, listing copy, Data Safety and Apple privacy answers as docs, the OTA policy). Store submission becomes a guided checklist for when the accounts are paid. So: no Play internal track, no TestFlight, no Play signing SHA-1, no App Links in this phase.
+- **Crash reporting: Sentry**, set up with the user step by step after the code is built; its auth token is an EAS secret.
+- **Production rollout: in this chat, guided, at the end**, once the code work and the suites pass. Every step waits for the user's OK.
+- **Recents: hide the app only when app lock is on.** Everyone else can still take screenshots to share balances.
+- **Account deletion: build it (both stores require it).** Anonymise, and only while the user's balance is ₹0 everywhere (like the group-delete guard). Name becomes "Deleted user"; email, UPI ID and bot links are wiped; sessions, push tokens and personal transactions are removed; the user leaves every group. Other people's history stays intact. Available in the app's Me tab and on the web Me page.
+
 **API compatibility rule from here on:** old app versions stay installed for months, so never remove or rename response fields. Add new ones, or introduce `/api/v1/*`.

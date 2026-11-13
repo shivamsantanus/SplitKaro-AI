@@ -73,7 +73,12 @@ export type ApiErrorCode =
   // 403, group settlement (Phase 7, Q29): you are neither the payer nor the receiver (guest rules: see GroupSettlementInput).
   | "SETTLEMENT_NOT_PARTY"
   // 403, DELETE /api/settlements/:id (Phase 7, Q31): you didn't record it and couldn't record it now.
-  | "SETTLEMENT_UNDO_FORBIDDEN";
+  | "SETTLEMENT_UNDO_FORBIDDEN"
+  // 409, DELETE /api/me (Phase 11): a balance is not settled; the body is DeleteAccountUnsettledBody.
+  | "ACCOUNT_UNSETTLED"
+  // 409 (Phase 11): DELETE or PUT of an individual expense, or DELETE /api/settlements/:id (group or individual),
+  // whose payer, receiver or splits name a deleted account. Its balances must stay at zero.
+  | "PARTICIPANT_DELETED";
 
 // Every app route's error body since Phase 3. Malformed, empty, non-object or over-256,000-byte JSON is
 // 400 "Invalid request body"; internal failures are 500 "Something went wrong"; a busy DB (lock wait over 5 s,
@@ -263,6 +268,35 @@ export interface UpdateMeRequest {
 }
 
 export type UpdateMeResponse = MeProfile;
+
+// DELETE /api/me (Phase 11). Bearer or cookie. Exactly { confirm: true }: any other body (missing, false,
+// "true", 1, non-JSON, not an object) is 400. Errors: 401, 400, 404 (no user, e.g. already deleted),
+// 409 ACCOUNT_UNSETTLED (DeleteAccountUnsettledBody), 429 (10 attempts per 10 minutes), 503, 500.
+// On 200 the account is anonymised and every session ends: bearer tokens get 401 on the next call, refresh
+// tokens 401, and a web cookie resolves to no user (404 "User not found"). Sign out locally; don't call logout.
+export interface DeleteAccountRequest {
+  confirm: true;
+}
+
+export type DeleteAccountResponse = MessageResponse;
+
+export interface UnsettledAccountGroup {
+  id: UUID;
+  name: string;
+  // false: a group the user left whose ledger still shows them with a balance (legacy data). They can't
+  // open it (detail is 403); its current members have to record the payment.
+  isMember: boolean;
+}
+
+export interface DeleteAccountUnsettledBody extends ApiErrorBody {
+  code: "ACCOUNT_UNSETTLED";
+  message: "Settle all your balances before deleting your account";
+  // Sorted by name. Every group where the user's balance is not zero (same rule as leaving), plus a group only
+  // they can still open (the other members are guests) where someone who left still has a balance.
+  groups: UnsettledAccountGroup[];
+  // An open individual-payment balance between the user (or their own guests) and anyone else.
+  hasIndividualBalances: boolean;
+}
 
 export interface Friend {
   id: UUID;
@@ -1364,6 +1398,7 @@ export interface ApiEndpoints {
 
   "GET /api/me": { response: MeProfile };
   "PUT /api/me": { body: UpdateMeRequest; response: UpdateMeResponse };
+  "DELETE /api/me": { body: DeleteAccountRequest; response: DeleteAccountResponse };
   "GET /api/friends": { response: FriendsResponse };
   "GET /api/users/find": { query: FindUserQuery; response: FindUserResponse };
 

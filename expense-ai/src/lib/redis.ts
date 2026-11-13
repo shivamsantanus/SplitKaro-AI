@@ -131,7 +131,7 @@ const TIMEOUT_STEP_MS = 100;
 const STALL_JITTER_MS = 20;
 const MAX_WALL_FACTOR = 3;
 
-async function raceTimeout<T>(work: Promise<T>, ms: number, maxWallMs = ms * MAX_WALL_FACTOR): Promise<T> {
+export async function raceTimeout<T>(work: Promise<T>, ms: number, maxWallMs = ms * MAX_WALL_FACTOR): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
     const start = performance.now();

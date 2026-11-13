@@ -333,6 +333,87 @@ export async function healthyBaseline() {
     `${r1.status}/${r2.status} replayed=${r2.headers.get("idempotent-replayed")} rows=${rows}`);
 }
 
+const devStats = async () => JSON.parse(String(await devctl("STATS")));
+// The Redis connections subscribed to any of these channels, with the channels each holds.
+const holders = (stats, channels) => stats.subscribed.filter((c) => c.channels.some((ch) => channels.includes(ch)));
+
+async function openAllConnected(users) {
+  const streams = users.map((u) => openStream(u));
+  await waitUntil(() => streams.every((s) => s.has("connected") || s.closedAt !== null), 8000);
+  return streams;
+}
+
+// One subscriber connection per server process, shared by every stream, and what a lost
+// connection does to all of them at once.
+async function sharedSubscriber() {
+  const prefix = "shared subscriber";
+  const users = await Promise.all([1, 2, 3, 4, 5, 6].map((i) => makeUser(`res-shared-${i}`)));
+  const channels = users.map((u) => `user:${u.id}`);
+  const streams = await openAllConnected(users);
+  check(`${prefix}: 6 parallel streams of 6 different users connect`, streams.every((s) => s.has("connected")),
+    `connected=${streams.filter((s) => s.has("connected")).length}/6`);
+  let stats = await devStats();
+  const first = holders(stats, channels);
+  check(`${prefix}: dev-redis shows exactly 1 connection holding all 6 user channels`,
+    first.length === 1 && channels.every((ch) => first[0].channels.includes(ch)),
+    `holders=${first.length} channels=${first[0]?.channels.length}`);
+  check(`${prefix}: it is the only pub/sub connection to Redis (the server holds no per-stream connections)`,
+    stats.subscribed.length === 1, `subscribedConnections=${stats.subscribed.length} totalConnections=${stats.connections}`);
+
+  const r = await redis();
+  const probes = await Promise.all(users.map(async (u) => {
+    const nonce = `res-shared-${u.id}-${Date.now()}`;
+    await r.publish(`user:${u.id}`, JSON.stringify({ type: "E2E_PROBE", userId: u.id, nonce, timestamp: new Date().toISOString() }));
+    return nonce;
+  }));
+  const gotOwn = (s, i) => s.frames.some((f) => f.data?.nonce === probes[i]);
+  await waitUntil(() => streams.every(gotOwn), 3000);
+  await sleep(300);
+  const crossed = streams.filter((s, i) => probes.some((n, j) => j !== i && s.frames.some((f) => f.data?.nonce === n))).length;
+  check(`${prefix}: each stream gets its own user's event and none of the other 5`,
+    streams.every(gotOwn) && crossed === 0, `own=${streams.filter(gotOwn).length}/6 crossed=${crossed}`);
+
+  // Redis "killed and restarted": every socket closes and connects are refused for the window,
+  // which outlasts the probe below (a connect still retrying when Redis returns just succeeds).
+  await devctl("DOWN", WINDOW);
+  const killedAt = Date.now();
+  const allEnded = await waitUntil(() => streams.every((s) => s.closedAt !== null), 3000);
+  check(`${prefix}: Redis killed mid-stream -> all 6 streams end within 3 s (events meanwhile would be lost)`,
+    allEnded, `ended=${streams.filter((s) => s.closedAt !== null).length}/6 after=${Date.now() - killedAt}ms`);
+  const during = await sseProbe(users[0], SSE_BOUND);
+  check(`${prefix}: a stream opened while Redis is down answers within ${SSE_BOUND} ms with a retry: line and closes`,
+    sseAnsweredOk(during, SSE_BOUND) && !/event: connected/.test(during.text),
+    `${during.status} closed=${during.closed} ${during.ms}ms ${JSON.stringify(during.text.slice(0, 80))}`);
+
+  await sleep(Math.max(0, killedAt + WINDOW - Date.now()) + 1200);
+  let again = [];
+  const recovered = await waitUntil(async () => {
+    again.forEach((s) => s.close());
+    again = await openAllConnected(users);
+    return again.every((s) => s.has("connected"));
+  }, RECOVERY_BUDGET, 1000);
+  check(`${prefix}: after the restart, new streams for all 6 users connect`, recovered,
+    `connected=${again.filter((s) => s.has("connected")).length}/6`);
+  stats = await devStats();
+  const second = holders(stats, channels);
+  check(`${prefix}: after the restart, again exactly 1 (new) connection holds all 6 channels`,
+    second.length === 1 && second[0].id !== first[0]?.id && channels.every((ch) => second[0].channels.includes(ch)),
+    `holders=${second.length} oldId=${first[0]?.id} newId=${second[0]?.id}`);
+  const nonce = `res-shared-after-${Date.now()}`;
+  await r.publish(channels[2], JSON.stringify({ type: "E2E_PROBE", userId: users[2].id, nonce, timestamp: new Date().toISOString() }));
+  const delivered = await waitUntil(() => again[2].frames.some((f) => f.data?.nonce === nonce), 3000);
+  check(`${prefix}: after the restart, events are delivered again`, delivered);
+
+  again.forEach((s) => s.close());
+  let left = [];
+  await waitUntil(async () => {
+    left = holders(await devStats(), channels);
+    return left.length === 0;
+  }, 3000);
+  check(`${prefix}: once every stream closes, none of the 6 channels is subscribed any more`, left.length === 0,
+    left.map((c) => c.channels.filter((ch) => channels.includes(ch)).length).join(","));
+}
+
 export default async function run() {
   try {
     const reply = await devctl("RESET");
@@ -343,6 +424,7 @@ export default async function run() {
   }
   try {
     await healthyBaseline();
+    await sharedSubscriber();
     await scenario("error-publish", ["ERROR", WINDOW, "publish"], { idemPair: false, sse: "live" });
     await scenario("error-all", ["ERROR", WINDOW], { idemPair: true });
     await scenario("hang", ["HANG", WINDOW], { idemPair: true });

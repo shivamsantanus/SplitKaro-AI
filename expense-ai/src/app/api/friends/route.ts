@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { findUserByEmailWithSelect } from "@/lib/users";
+import { findUserByEmailWithSelect, isDeletedAccountEmail } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
 import { errorResponse } from "@/lib/http";
 
@@ -101,7 +101,8 @@ export async function GET() {
       if (s.receiverId !== user.id) addFriend(s.receiver);
     });
 
-    const friends = Array.from(friendsMap.values());
+    // A deleted account stays in old individual payments, but is nobody to add or pay any more.
+    const friends = Array.from(friendsMap.values()).filter((friend) => !isDeletedAccountEmail(friend.email));
     await setCache(cacheKey, friends, 300);
     return NextResponse.json(friends);
   } catch (error) {

@@ -1,7 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
+import * as ScreenCapture from 'expo-screen-capture';
 import { useEffect, useEffectEvent, useState, useSyncExternalStore } from 'react';
-import { AppState, Modal, StyleSheet, View } from 'react-native';
+import { AppState, Modal, Platform, StyleSheet, View } from 'react-native';
 
 import { subscribeToSession } from '@/api/client';
 import { useAuth } from '@/auth/auth-context';
@@ -119,6 +120,17 @@ function persist(next: boolean) {
   AsyncStorage.setItem(KEY, next ? '1' : '0').catch(() => {});
 }
 
+// For an action that can't be undone (deleting the account): while the lock is on, the phone's owner confirms it
+// first. With the phone's own lock removed there's nothing to check, as when turning the lock off.
+export async function confirmOwnerIfLocked(
+  t: Translate,
+  promptKey: TranslationKey,
+): Promise<'ok' | 'cancelled' | { problem: TranslationKey }> {
+  if (!enabled) return 'ok';
+  const outcome = await authenticate(t, promptKey);
+  return outcome === 'noDeviceLock' ? 'ok' : outcome;
+}
+
 // The Me tab's switch. Turning it on or off both ask first, so the phone's owner is the one choosing.
 export function useAppLockSetting() {
   const { t } = useLanguage();
@@ -144,10 +156,43 @@ export function useAppLockSetting() {
 }
 
 // Covers every screen, modals included (a Modal is its own window on Android), while the app is locked.
+// While the lock is on and someone may be signed in, the app's content stays out of Recents. Android does
+// that with FLAG_SECURE, which also blocks screenshots (accepted: only app-lock users, who chose privacy);
+// iOS blurs the app-switcher snapshot and still allows screenshots. Signed out, the login screen has
+// nothing to hide. Calls run one at a time, and a failed one leaves the lock itself working.
+const CAPTURE_KEY = 'app-lock';
+let wantPrivacy = false;
+let appliedPrivacy = false;
+let privacyQueue = Promise.resolve();
+
+function setScreenPrivacy(on: boolean) {
+  wantPrivacy = on;
+  privacyQueue = privacyQueue.then(async () => {
+    const next = wantPrivacy;
+    if (next === appliedPrivacy) return;
+    try {
+      if (Platform.OS === 'ios') {
+        await (next ? ScreenCapture.enableAppSwitcherProtectionAsync(1) : ScreenCapture.disableAppSwitcherProtectionAsync());
+      } else {
+        await (next ? ScreenCapture.preventScreenCaptureAsync(CAPTURE_KEY) : ScreenCapture.allowScreenCaptureAsync(CAPTURE_KEY));
+      }
+      appliedPrivacy = next;
+    } catch {
+      // No activity yet, or the native call failed: the lock still works, and the next change tries again.
+    }
+  });
+}
+
 export function AppLockGate() {
   const { status, signOut } = useAuth();
   const isLocked = useSyncExternalStore(subscribe, () => enabled && locked);
+  const on = useSyncExternalStore(subscribe, () => enabled);
   const visible = status === 'signedIn' && isLocked;
+
+  // 'loading' counts as signed in: stored tokens are being read, and the lock may be about to show.
+  useEffect(() => {
+    setScreenPrivacy(on && status !== 'signedOut');
+  }, [on, status]);
 
   return (
     <Modal visible={visible} animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={() => {}}>

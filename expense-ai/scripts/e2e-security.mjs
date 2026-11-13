@@ -5,7 +5,7 @@
 //   node scripts/e2e-security.mjs cache parse  # only these areas
 import { assertLocalTestServer, closeRedis, setSection, summary } from "./e2e-security/lib.mjs";
 
-const AREAS = ["cache", "parse", "permissions", "identity", "errors", "privacy", "linking"];
+const AREAS = ["cache", "parse", "permissions", "identity", "errors", "privacy", "linking", "account"];
 
 const wanted = process.argv.slice(2);
 const unknown = wanted.filter((a) => !AREAS.includes(a));

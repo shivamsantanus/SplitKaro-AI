@@ -3,7 +3,7 @@ import prisma from "@/lib/prisma";
 import { getStreamAuth } from "@/lib/session";
 import { createRealtimeStream, reconnectLaterStream, type RealtimeRevalidation } from "@/lib/realtime";
 import { isMobileSessionActive } from "@/lib/mobile-auth-service";
-import { findUserByEmailWithSelect } from "@/lib/users";
+import { findUserByEmailWithSelect, isDeletedAccountEmail } from "@/lib/users";
 import { RequestError, errorResponse, logRouteError } from "@/lib/http";
 
 export const runtime = "nodejs";
@@ -22,11 +22,11 @@ function eventStreamResponse(stream: ReadableStream<Uint8Array>) {
 function buildRevalidation(userId: string, mobileSessionId: string | null) {
   return async (): Promise<RealtimeRevalidation> => {
     const [user, sessionActive] = await Promise.all([
-      prisma.user.findUnique({ where: { id: userId }, select: { isPlaceholder: true } }),
+      prisma.user.findUnique({ where: { id: userId }, select: { isPlaceholder: true, email: true } }),
       mobileSessionId ? isMobileSessionActive(mobileSessionId, userId) : Promise.resolve(true),
     ]);
-    // A deleted user, or one turned into a placeholder, can no longer own this stream.
-    if (!user || user.isPlaceholder) return "gone";
+    // A deleted user (row gone, or kept anonymised), or one turned into a placeholder, can no longer own this stream.
+    if (!user || user.isPlaceholder || isDeletedAccountEmail(user.email)) return "gone";
     if (!sessionActive) return "revoked";
     return null;
   };

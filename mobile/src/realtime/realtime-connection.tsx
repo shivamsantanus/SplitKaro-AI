@@ -12,8 +12,8 @@ export function RealtimeConnection() {
 
   useEffect(() => {
     if (!signedIn) return;
-    // reauth "gone": the account was deleted, so sign out the same way the user would.
-    return startRealtime(queryClient, () => void signOut().catch(() => {}));
+    // reauth "gone": the account was deleted (on another device or the website), so sign out and say why.
+    return startRealtime(queryClient, () => void signOut({ accountDeleted: true }).catch(() => {}));
   }, [signedIn, queryClient, signOut]);
 
   return null;

@@ -8,6 +8,39 @@
       "developmentClient": true,
       "distribution": "internal",
       "environment": "development"
+    },
+    "preview": {
+      "distribution": "internal",
+      "environment": "preview",
+      "channel": "preview",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://splitkaro.tristech.in",
+        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com"
+      }
+    },
+    "production": {
+      "distribution": "store",
+      "environment": "production",
+      "channel": "production",
+      "autoIncrement": true,
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://splitkaro.tristech.in",
+        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com"
+      }
+    }
+  },
+  "submit": {
+    "production": {
+      "android": {
+        "track": "internal",
+        "releaseStatus": "draft"
+      }
     }
   }
 }

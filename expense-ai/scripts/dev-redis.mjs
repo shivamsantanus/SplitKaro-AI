@@ -8,6 +8,7 @@
 //   DEVCTL DOWN <ms>            close every socket now and refuse new ones until the deadline
 //   DEVCTL ERROR <ms> [cmd ...] reply -ERR to the listed commands (default: all)
 //   DEVCTL RESET                end the current fault now (as if its deadline had passed)
+//   DEVCTL STATS                JSON: open connections, and each subscribed one's id and channels (read-only)
 import net from "node:net";
 
 const argv = process.argv.slice(2);
@@ -197,6 +198,7 @@ function run(handler, args) {
 const PUBSUB_ALLOWED = new Set(["subscribe", "unsubscribe", "ping", "quit", "reset"]);
 
 const conns = new Set();
+let nextConnId = 1;
 const DEVCTL_MAX_MS = 600_000;
 const chaos = { mode: null, owner: null, drop: false, commands: null, timer: null, held: new Set() };
 const isAffected = (conn, mode) => chaos.mode === mode && conn !== chaos.owner;
@@ -222,6 +224,7 @@ function startChaos(owner, mode, ms, options = {}) {
 class Conn {
   constructor(socket) {
     this.socket = socket;
+    this.id = nextConnId++;
     this.buffer = Buffer.alloc(0);
     this.subscriptions = new Set();
     this.queue = null; // non-null while inside MULTI
@@ -395,8 +398,14 @@ class Conn {
       endChaos();
       return this.write(ok());
     }
+    if (sub === "stats" && rest.length === 1) {
+      const live = [...conns].filter((conn) => !conn.socket.destroyed);
+      const subscribed = live.filter((conn) => conn.subscriptions.size)
+        .map((conn) => ({ id: conn.id, channels: [...conn.subscriptions] }));
+      return this.write(bulk(JSON.stringify({ connections: live.length, subscribed })));
+    }
     if (sub !== "hang" && sub !== "down" && sub !== "error") {
-      return this.write(err("ERR DEVCTL expects HANG <ms> [DROP], DOWN <ms>, ERROR <ms> [cmd ...] or RESET"));
+      return this.write(err("ERR DEVCTL expects HANG <ms> [DROP], DOWN <ms>, ERROR <ms> [cmd ...], RESET or STATS"));
     }
     const ms = rest.length > 1 ? parseInteger(rest[1]) : NaN;
     if (!Number.isSafeInteger(ms) || ms < 1 || ms > DEVCTL_MAX_MS) {

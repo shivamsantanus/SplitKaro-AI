@@ -370,6 +370,355 @@ async function scenarioGroupDeletedEvent() {
   return rows;
 }
 
+// One shared subscriber per server: PUBLISH answers how many Redis connections receive a channel,
+// so 1 with several streams on it (one connection per stream answered one per stream).
+async function scenarioSharedSubscriber() {
+  const rows = [];
+  const users = await Promise.all([1, 2, 3, 4, 5].map((i) => makeUser(`rt-shared-${i}`)));
+  const [u1, u2, u3] = users;
+  const gid = await createGroup(u1, `rt-shared-${RUN}`);
+  const add = await addMembers(u1, gid, [u2, u3]);
+  const tokens = [u1.token, u1.token, ...users.slice(1).map((u) => u.token)];
+  const owners = [u1, u1, ...users.slice(1)];
+  const streams = tokens.map((bearer) => openStream({ bearer }));
+  await Promise.all(streams.map((s) => s.connected()));
+  rows.push(["shared subscriber: 6 parallel streams of 5 users (two of one user) all connect",
+    add.status === 201 && streams.every((s) => s.has("connected")), `add=${add.status} statuses=${streams.map((s) => s.status).join(",")}`]);
+
+  const r = await redis();
+  const receivers = async (channel) => r.publish(channel, JSON.stringify({ type: "E2E_COUNT", timestamp: new Date().toISOString() }));
+  const userCounts = await Promise.all(users.map((u) => receivers(`user:${u.id}`)));
+  rows.push(["shared subscriber: each user channel has exactly 1 Redis subscriber (u1 has two streams on it)",
+    userCounts.every((n) => n === 1), `receivers=${userCounts.join(",")}`]);
+  const groupCount = await receivers(`group:${gid}`);
+  rows.push(["shared subscriber: a group with 4 member streams has exactly 1 Redis subscriber", groupCount === 1, `receivers=${groupCount}`]);
+
+  const nonces = await Promise.all(users.map((u) => publish(`user:${u.id}`, { userId: u.id })));
+  const groupNonce = await publish(`group:${gid}`, { groupId: gid });
+  await waitUntil(() => streams.every((s, i) => s.got(nonces[users.indexOf(owners[i])])), 3000);
+  await sleep(300);
+  const leaks = [];
+  streams.forEach((s, i) => {
+    users.forEach((u, j) => {
+      if (s.got(nonces[j]) !== (owners[i] === u)) leaks.push(`stream${i}/user${j + 1}=${s.got(nonces[j])}`);
+    });
+  });
+  rows.push(["shared subscriber: every user event reaches exactly that user's streams (no cross-user leak)", leaks.length === 0, leaks.join(" ")]);
+  await waitUntil(() => streams.slice(0, 4).every((s) => s.got(groupNonce)), 3000);
+  const groupHits = streams.map((s) => s.got(groupNonce));
+  rows.push(["shared subscriber: a group event reaches the 4 member streams and not the 2 non-members",
+    groupHits.join(",") === "true,true,true,true,false,false", `hits=${groupHits.join(",")}`]);
+
+  streams[0].close();
+  await sleep(300);
+  rows.push(["shared subscriber: closing one of u1's two streams keeps the channel subscribed for the other",
+    (await deliveredWithin(streams[1], `user:${u1.id}`, { userId: u1.id })) && (await receivers(`user:${u1.id}`)) === 1]);
+
+  streams.forEach((s) => s.close());
+  const counts = await receiversDrained([...users.map((u) => `user:${u.id}`), `group:${gid}`]);
+  rows.push(["shared subscriber: after every stream closes, all 6 channels are unsubscribed in Redis (0 receivers)",
+    counts.every((n) => n === 0), `receivers=${counts.join(",")}`]);
+  return rows;
+}
+
+// UNSUBSCRIBE runs in the background after a stream closes, so this polls PUBLISH's receiver count.
+async function receiversDrained(channels, ms = 3000) {
+  const r = await redis();
+  const end = Date.now() + ms;
+  for (;;) {
+    const counts = await Promise.all(channels.map((channel) =>
+      r.publish(channel, JSON.stringify({ type: "E2E_COUNT", timestamp: new Date().toISOString() }))));
+    if (counts.every((n) => n === 0) || Date.now() > end) return counts;
+    await sleep(100);
+  }
+}
+
+// A stream closing (UNSUBSCRIBE on the way) while another stream of the same user subscribes.
+async function scenarioSameChannelChurn() {
+  const rows = [];
+  const user = await makeUser("rt-churn");
+  let previous = openStream({ bearer: user.token });
+  await previous.connected();
+  const failures = [];
+  for (let round = 1; round <= 8; round++) {
+    const next = openStream({ bearer: user.token });
+    // Closes the old stream while the new one is connecting, at a varying offset.
+    await sleep(round * 7);
+    previous.close();
+    await next.connected();
+    if (!next.has("connected")) { failures.push(`round ${round}: not connected`); previous = next; continue; }
+    if (!(await deliveredWithin(next, `user:${user.id}`, { userId: user.id }, 2000))) failures.push(`round ${round}: deaf`);
+    previous = next;
+  }
+  rows.push(["same-channel churn: 8 rounds of close-old/open-new for one user, the new stream always connects and receives",
+    failures.length === 0, failures.join("; ")]);
+  const burst = Array.from({ length: 6 }, () => openStream({ bearer: user.token }));
+  await sleep(40);
+  burst.slice(0, 3).forEach((s) => s.close());
+  await Promise.all(burst.slice(3).map((s) => s.connected()));
+  const nonce = await publish(`user:${user.id}`, { userId: user.id });
+  const live = [previous, ...burst.slice(3)];
+  rows.push(["same-channel churn: 6 parallel opens with 3 aborted mid-connect, the 4 open streams all receive",
+    await waitUntil(() => live.every((s) => s.got(nonce)), 3000), `got=${live.map((s) => s.got(nonce)).join(",")}`]);
+  live.forEach((s) => s.close());
+  burst.slice(0, 3).forEach((s) => s.close());
+  const [count] = await receiversDrained([`user:${user.id}`]);
+  rows.push(["same-channel churn: once all are closed the user channel has 0 Redis subscribers", count === 0, `receivers=${count}`]);
+  return rows;
+}
+
+// Runs src/lib/realtime.ts in a child process (stand-in Prisma, real dev-redis, node:net patched to
+// delay, drop or cut the subscriber's socket), so the shared subscriber's races are deterministic.
+async function sharedSubscriberHarness() {
+  const net = (await import("node:net")).default;
+  const { randomUUID: uuid } = await import("node:crypto");
+  const port = Number(new URL(process.env.REDIS_URL).port || 6379);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitUntil = async (fn, ms, step = 25) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      if (await fn()) return true;
+      if (Date.now() >= end) return false;
+      await sleep(step);
+    }
+  };
+  const ctl = { delayMs: 0, drop: false, attempts: new Map() };
+  const sockets = [];
+  const createConnection = net.createConnection;
+  net.createConnection = function (...args) {
+    const socket = createConnection.apply(this, args);
+    const p = Number(args[0]?.port);
+    ctl.attempts.set(p, (ctl.attempts.get(p) ?? 0) + 1);
+    if (p !== port) return socket;
+    sockets.push(socket);
+    const emit = socket.emit;
+    socket.emit = function (event, ...rest) {
+      if (event === "data" && socket.__managed && ctl.drop) return true;
+      if (event === "data" && socket.__managed && ctl.delayMs > 0) {
+        setTimeout(() => emit.call(this, event, ...rest), ctl.delayMs);
+        return true;
+      }
+      return emit.call(this, event, ...rest);
+    };
+    return socket;
+  };
+  const memberships = new Map();
+  globalThis.prisma = {
+    groupMember: { findMany: async ({ where }) => (memberships.get(where.userId) ?? []).map((groupId) => ({ groupId })) },
+  };
+  const { createRealtimeStream, realtimeSubscriberStats } = await import("@/lib/realtime");
+  const { withRedis } = await import("@/lib/redis");
+  const stats = () => realtimeSubscriberStats();
+  const publish = async (channel) => {
+    const nonce = uuid();
+    const receivers = await withRedis((r) => r.publish(channel, JSON.stringify({ type: "E2E_PROBE", nonce, timestamp: new Date().toISOString() })));
+    return { nonce, receivers };
+  };
+  const open = async (userId, signal) => {
+    const s = { text: "", closed: false };
+    const stream = await createRealtimeStream(userId, signal);
+    const reader = stream.getReader();
+    s.close = () => reader.cancel().catch(() => {});
+    (async () => {
+      const dec = new TextDecoder();
+      for (;;) {
+        const r = await reader.read().catch(() => ({ done: true }));
+        if (r.done) break;
+        s.text += dec.decode(r.value, { stream: true });
+      }
+      s.closed = true;
+    })();
+    s.connected = () => waitUntil(() => /event: connected/.test(s.text) || s.closed, 5000);
+    s.isConnected = () => /event: connected/.test(s.text);
+    s.got = (nonce) => s.text.includes(nonce);
+    return s;
+  };
+  const subscriberSocket = () => sockets.filter((s) => s.__managed && !s.destroyed);
+  const rows = [];
+  const id = () => `e2e-rt-hub-${uuid().slice(0, 8)}`;
+
+  await withRedis((r) => r.ping());
+  // Everything created from here on is the subscriber (the publisher above already exists).
+  const mark = sockets.length;
+  const markSubscriber = () => { for (const s of sockets.slice(mark)) s.__managed = true; };
+
+  const users = Array.from({ length: 8 }, id);
+  const gA = id();
+  memberships.set(users[0], [gA]);
+  memberships.set(users[1], [gA]);
+  const streams = await Promise.all(users.map((u) => open(u)));
+  markSubscriber();
+  await Promise.all(streams.map((s) => s.connected()));
+  let st = stats();
+  rows.push(["shared subscriber (in-process): 8 streams opened at once on a cold process share 1 Redis connection",
+    streams.every((s) => s.isConnected()) && sockets.length - mark === 1 && st.streams === 8,
+    `sockets=${sockets.length - mark} stats=${JSON.stringify(st)}`]);
+  rows.push(["shared subscriber (in-process): channels ref-counted (9 channels, 10 listeners, all subscribed)",
+    st.channels === 9 && st.listeners === 10 && st.subscribedChannels === 9, JSON.stringify(st)]);
+
+  const p3 = await publish(`user:${users[3]}`);
+  const pA = await publish(`group:${gA}`);
+  await waitUntil(() => streams[3].got(p3.nonce) && streams[0].got(pA.nonce) && streams[1].got(pA.nonce), 2000);
+  await sleep(200);
+  const wrong = streams.map((s, i) => [s.got(p3.nonce) !== (i === 3), s.got(pA.nonce) !== (i < 2)]).flat().filter(Boolean).length;
+  rows.push(["shared subscriber (in-process): a user event and a group event reach exactly the subscribed streams",
+    wrong === 0 && p3.receivers === 1 && pA.receivers === 1, `wrong=${wrong} receivers=${p3.receivers},${pA.receivers}`]);
+
+  // An UNSUBSCRIBE in flight (replies delayed 250 ms) when another stream of the same user subscribes.
+  ctl.delayMs = 250;
+  streams[2].close();
+  await sleep(20);
+  const inFlight = stats().pendingOps;
+  const again = await open(users[2]);
+  await again.connected();
+  ctl.delayMs = 0;
+  const pAgain = await publish(`user:${users[2]}`);
+  rows.push(["race: a stream subscribing while the last listener's UNSUBSCRIBE is in flight is not left deaf",
+    inFlight >= 1 && again.isConnected() && (await waitUntil(() => again.got(pAgain.nonce), 2000)) && pAgain.receivers === 1,
+    `pendingOpsDuringUnsub=${inFlight} receivers=${pAgain.receivers}`]);
+
+  // A stream aborted while its SUBSCRIBE is still waiting for the reply.
+  ctl.delayMs = 250;
+  const lone = id();
+  const ac = new AbortController();
+  const abortedStream = await open(lone, ac.signal);
+  await sleep(60);
+  const pendingDuringSub = stats().pendingOps;
+  ac.abort();
+  abortedStream.close();
+  ctl.delayMs = 0;
+  await sleep(800);
+  const pLone = await publish(`user:${lone}`);
+  st = stats();
+  rows.push(["race: a stream aborted mid-SUBSCRIBE closes, and its channel is unsubscribed once the reply lands",
+    pendingDuringSub >= 1 && abortedStream.closed && !abortedStream.isConnected() && pLone.receivers === 0 && st.pendingOps === 0,
+    `pending=${pendingDuringSub} closed=${abortedStream.closed} receivers=${pLone.receivers} stats=${JSON.stringify(st)}`]);
+
+  // Same channel, many streams opening and closing at once.
+  const churnUser = id();
+  const churn = await Promise.all(Array.from({ length: 10 }, () => open(churnUser)));
+  churn.slice(0, 5).forEach((s) => s.close());
+  const more = await Promise.all(Array.from({ length: 5 }, () => open(churnUser)));
+  const liveChurn = [...churn.slice(5), ...more];
+  await Promise.all(liveChurn.map((s) => s.connected()));
+  const pChurn = await publish(`user:${churnUser}`);
+  rows.push(["race: 10 streams of one user open, 5 close while 5 more open: all 10 live ones receive, 1 Redis receiver",
+    (await waitUntil(() => liveChurn.every((s) => s.got(pChurn.nonce)), 2000)) && pChurn.receivers === 1,
+    `got=${liveChurn.filter((s) => s.got(pChurn.nonce)).length}/10 receivers=${pChurn.receivers}`]);
+  liveChurn.forEach((s) => s.close());
+
+  // A SUBSCRIBE whose reply never comes: the shared connection is stalled for everyone.
+  const before = [...streams, again].filter((s) => !s.closed);
+  ctl.drop = true;
+  const t0 = Date.now();
+  const stalled = await open(id());
+  await waitUntil(() => stalled.closed, 5000);
+  const stalledMs = Date.now() - t0;
+  await waitUntil(() => before.every((s) => s.closed), 2000);
+  ctl.drop = false;
+  st = stats();
+  rows.push(["subscribe timeout: the new stream answers retry: 15000 and closes within ~2 s, without connected",
+    stalled.closed && /retry: 15000/.test(stalled.text) && !stalled.isConnected() && stalledMs < 4000, `ms=${stalledMs} text=${JSON.stringify(stalled.text.slice(0, 80))}`]);
+  rows.push(["subscribe timeout: the stalled shared connection is dropped and every attached stream ends",
+    before.every((s) => s.closed) && !st.connected && subscriberSocket().length === 0,
+    `closed=${before.filter((s) => s.closed).length}/${before.length} stats=${JSON.stringify(st)} open=${subscriberSocket().length}`]);
+
+  // The next stream builds a fresh, healthy connection.
+  const freshMark = sockets.length;
+  const fresh = await Promise.all([id(), id(), id()].map((u) => open(u)));
+  for (const s of sockets.slice(freshMark)) s.__managed = true;
+  await Promise.all(fresh.map((s) => s.connected()));
+  rows.push(["after a timeout: 3 new streams connect over 1 new connection",
+    fresh.every((s) => s.isConnected()) && sockets.length - freshMark === 1, `sockets=${sockets.length - freshMark}`]);
+
+  // The connection drops mid-stream: every stream ends (events meanwhile would be lost), no retry storm.
+  subscriberSocket().forEach((s) => s.destroy());
+  await waitUntil(() => fresh.every((s) => s.closed), 2000);
+  await sleep(800);
+  // Counts every socket since the fresh connect, so a node-redis reconnect attempt would show up too.
+  const leftOpen = sockets.slice(freshMark).filter((s) => !s.destroyed).length;
+  rows.push(["connection lost mid-stream: all 3 streams end, and no replacement subscriber socket is left open",
+    fresh.every((s) => s.closed) && leftOpen === 0 && !stats().connected,
+    `closed=${fresh.filter((s) => s.closed).length}/3 open=${leftOpen} replacementAttempts=${sockets.length - freshMark - 1}`]);
+  const afterMark = sockets.length;
+  const afterUser = id();
+  const after = await open(afterUser);
+  for (const s of sockets.slice(afterMark)) s.__managed = true;
+  await after.connected();
+  const pAfter = await publish(`user:${afterUser}`);
+  rows.push(["connection lost mid-stream: the next stream connects on a new connection and receives",
+    after.isConnected() && sockets.length - afterMark === 1 && (await waitUntil(() => after.got(pAfter.nonce), 2000)),
+    `sockets=${sockets.length - afterMark}`]);
+  after.close();
+  [...streams, again].forEach((s) => s.close());
+
+  await waitUntil(() => { const s = stats(); return s.streams === 0 && s.channels === 0 && s.listeners === 0 && s.pendingOps === 0; }, 3000);
+  st = stats();
+  rows.push(["no leaks: after every stream closes the listener maps are empty (0 streams, channels, listeners, pending ops), connection kept",
+    st.connected && st.streams === 0 && st.channels === 0 && st.listeners === 0 && st.pendingOps === 0, JSON.stringify(st)]);
+  // REALTIME_SUBSCRIBER_IDLE_MS is 1500 in this child.
+  await waitUntil(() => !stats().connected && subscriberSocket().length === 0, 4000);
+  rows.push(["idle: the shared connection closes itself once no stream has used it for the idle period",
+    !stats().connected && subscriberSocket().length === 0, `stats=${JSON.stringify(stats())} open=${subscriberSocket().length}`]);
+
+  // Half-open shared connection: isReady stays true but nothing comes back. A second stream of a user whose
+  // channel is already held needs no SUBSCRIBE, so only the ping on a quiet connection (1000 ms here) catches it.
+  const halfMark = sockets.length;
+  const halfUser = id();
+  const holder = await open(halfUser);
+  for (const s of sockets.slice(halfMark)) s.__managed = true;
+  await holder.connected();
+  ctl.drop = true;
+  await sleep(1300);
+  const tHalf = Date.now();
+  const rejoin = await open(halfUser);
+  await rejoin.connected();
+  const halfMs = Date.now() - tHalf;
+  ctl.drop = false;
+  const pHalf = await publish(`user:${halfUser}`);
+  rows.push(["half-open connection: a stream reusing a quiet connection pings it, drops the dead one and connects on a new one",
+    rejoin.isConnected() && holder.closed && sockets.length - halfMark === 2 && halfMs < 5000,
+    `ms=${halfMs} holderClosed=${holder.closed} sockets=${sockets.length - halfMark}`]);
+  rows.push(["half-open connection: the reconnected stream receives its events (not deaf)",
+    (await waitUntil(() => rejoin.got(pHalf.nonce), 2000)) && pHalf.receivers === 1, `receivers=${pHalf.receivers}`]);
+  rejoin.close();
+  holder.close();
+  await waitUntil(() => stats().streams === 0, 3000);
+  // The redis-down checks below need a cold start: a live shared connection would just be reused.
+  await waitUntil(() => !stats().connected && subscriberSocket().length === 0, 4000);
+
+  // Redis unreachable at stream start: one shared connect for every waiting stream, then a short cool-down.
+  const probe = net.createServer();
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+  const deadPort = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const realUrl = process.env.REDIS_URL;
+  process.env.REDIS_URL = `redis://127.0.0.1:${deadPort}`;
+  const down = await Promise.all(Array.from({ length: 10 }, () => open(id())));
+  await waitUntil(() => down.every((s) => s.closed), 5000);
+  const attempts = ctl.attempts.get(deadPort) ?? 0;
+  const tCool = Date.now();
+  const cooled = await open(id());
+  await waitUntil(() => cooled.closed, 2000);
+  const coolMs = Date.now() - tCool;
+  const attemptsAfter = ctl.attempts.get(deadPort) ?? 0;
+  rows.push(["redis down at start: 10 concurrent streams all answer retry: 15000 and close (no connected)",
+    down.every((s) => s.closed && /retry: 15000/.test(s.text) && !s.isConnected()), `closed=${down.filter((s) => s.closed).length}/10`]);
+  rows.push(["redis down at start: the 10 streams share one connect (its own retries only, not one connect per stream)",
+    attempts >= 1 && attempts < 10, `attempts=${attempts}`]);
+  rows.push(["redis down at start: right after a failed connect a stream answers retry-later at once without dialling again",
+    cooled.closed && /retry: 15000/.test(cooled.text) && coolMs < 500 && attemptsAfter === attempts, `ms=${coolMs} newAttempts=${attemptsAfter - attempts}`]);
+  process.env.REDIS_URL = realUrl;
+  await sleep(1200);
+  const back = await open(id());
+  await back.connected();
+  rows.push(["redis back: after the cool-down the next stream connects", back.isConnected()]);
+  back.close();
+
+  process.stdout.write(`\n__ROWS__${JSON.stringify(rows)}\n`);
+  process.exit(0);
+}
+
 // Runs in a child process against src/lib/redis.ts + idempotency.ts with node:net patched: the live
 // server can't be pushed into these timing windows without DEVCTL. Self-contained (it is stringified).
 async function redisLifecycleHarness() {
@@ -561,7 +910,7 @@ async function scenarioTransientDbFailureAtConnect() {
   return rows;
 }
 
-function runSrcHarness(harness, label) {
+function runSrcHarness(harness, label, extraEnv = {}) {
   const src = pathToFileURL(path.join(process.cwd(), "src") + path.sep).href;
   const hooks = [
     `const SRC = ${JSON.stringify(src)};`,
@@ -580,7 +929,7 @@ function runSrcHarness(harness, label) {
     `register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(hooks)}`)});`,
     `await (${harness.toString()})();`,
   ].join("\n");
-  const env = { ...process.env, REDIS_URL: process.env.REDIS_URL ?? "redis://127.0.0.1:6399" };
+  const env = { ...process.env, REDIS_URL: process.env.REDIS_URL ?? "redis://127.0.0.1:6399", ...extraEnv };
   return new Promise((resolve) => {
     execFile(process.execPath, ["--experimental-transform-types", "--no-warnings", "--input-type=module", "-e", code],
       { env, timeout: 60000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -593,6 +942,8 @@ function runSrcHarness(harness, label) {
 
 const scenarioRedisLifecycle = () => runSrcHarness(redisLifecycleHarness, "redis lifecycle");
 const scenarioStreamDbFailures = () => runSrcHarness(streamFailureHarness, "realtime stream db-failure");
+const scenarioSharedSubscriberHarness = () =>
+  runSrcHarness(sharedSubscriberHarness, "shared subscriber", { REALTIME_SUBSCRIBER_IDLE_MS: "1500", REALTIME_SUBSCRIBER_CHECK_MS: "1000" });
 
 export default async function run() {
   check(`REALTIME_REVALIDATE_MS is set for the test (${process.env.REALTIME_REVALIDATE_MS ?? "unset"})`,
@@ -603,6 +954,7 @@ export default async function run() {
     scenarioUserBecamePlaceholder, () => scenarioExpiry("bearer"), () => scenarioExpiry("cookie"),
     scenarioLostMemberRemoved, scenarioLostMemberAdded, scenarioHealthy, scenarioGroupDeletedApi, scenarioGroupDeletedEvent,
     scenarioRedisLifecycle, scenarioStreamDbFailures, scenarioTransientDbFailureAtConnect,
+    scenarioSharedSubscriber, scenarioSameChannelChurn, scenarioSharedSubscriberHarness,
   ];
   const results = await Promise.allSettled(scenarios.map((fn) => fn()));
   results.forEach((result, i) => {

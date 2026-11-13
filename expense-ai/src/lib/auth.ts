@@ -2,7 +2,7 @@ import { NextAuthOptions } from "next-auth";
 import GoogleProvider from "next-auth/providers/google";
 import CredentialsProvider from "next-auth/providers/credentials";
 import prisma from "@/lib/prisma";
-import { findUserByEmail, normalizeEmail, upsertSignedInUser } from "@/lib/users";
+import { findUserByEmail, isDeletedAccountEmail, normalizeEmail, upsertSignedInUser } from "@/lib/users";
 import { logRouteError } from "@/lib/http";
 import { isLocalDatabase } from "@/lib/local-database";
 
@@ -27,7 +27,8 @@ export async function authorizeDevLogin(rawEmail: string, password: string) {
   if (password.trim() !== DEV_LOGIN_PASSWORD) return null;
 
   const email = normalizeEmail(rawEmail);
-  if (!email.includes("@")) return null;
+  // A deleted account's tombstone address is never a login.
+  if (!email.includes("@") || isDeletedAccountEmail(email)) return null;
 
   const dbUser = (await findUserByEmail(email)) ?? (await createDevUser(email));
   return { id: dbUser.id, email: dbUser.email, name: dbUser.name };

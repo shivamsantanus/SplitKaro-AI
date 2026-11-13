@@ -22,12 +22,15 @@ export class ApiError extends Error {
   readonly status: number;
   // Machine-readable reason some errors carry (API_CONTRACT §1.4); branch on it before the message.
   readonly code: string | undefined;
+  // The whole JSON error body, for the few errors that carry details beyond the message (ACCOUNT_UNSETTLED's groups).
+  readonly body: Record<string, unknown> | undefined;
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(status: number, message: string, code?: string, body?: Record<string, unknown>) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.body = body;
   }
 }
 
@@ -133,17 +136,19 @@ async function send(
 async function readError(res: Response) {
   let message = '';
   let code: string | undefined;
+  let details: Record<string, unknown> | undefined;
   try {
     const body: unknown = await res.json();
-    if (body && typeof body === 'object') {
-      const { message: m, error: e, code: c } = body as Record<string, unknown>;
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      details = body as Record<string, unknown>;
+      const { message: m, error: e, code: c } = details;
       message = typeof m === 'string' ? m : typeof e === 'string' ? e : '';
       code = typeof c === 'string' ? c : undefined;
     }
   } catch {
     // Non-JSON error body (e.g. a proxy page): fall back to the status text below.
   }
-  return new ApiError(res.status, message || `Request failed with status ${res.status}`, code);
+  return new ApiError(res.status, message || `Request failed with status ${res.status}`, code, details);
 }
 
 // A 2xx that isn't JSON means EXPO_PUBLIC_API_URL points at something other than the API.
@@ -434,9 +439,12 @@ export function retryPendingRevokes() {
 // Clears local state first so signing out always works, even offline, then tells
 // the server. Any token the session ever issued revokes it, so a refresh racing
 // this call can't leave the session alive.
-export async function signOut() {
+// serverRevoked: the server already ended every session (the account was deleted), so there is nothing to
+// revoke, and queuing the token for a retry would only send it to the server again later.
+export async function signOut({ serverRevoked = false }: { serverRevoked?: boolean } = {}) {
   const current = session;
   await endSession(generation);
+  if (serverRevoked) return;
   if (current && !(await revokeOnServer(current.refreshToken))) {
     await enqueueStorage(async () => writePendingRevokes([...(await readPendingRevokes()), current.refreshToken]));
   }

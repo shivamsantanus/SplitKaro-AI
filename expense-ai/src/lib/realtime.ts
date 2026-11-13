@@ -1,5 +1,11 @@
 import prisma from "@/lib/prisma";
-import { createRedisSubscriber, redisFailOpen, type RedisSubscriber } from "@/lib/redis";
+import {
+  RedisUnavailableError,
+  createRedisSubscriber,
+  raceTimeout,
+  redisFailOpen,
+  type RedisSubscriber,
+} from "@/lib/redis";
 import { logRouteError } from "@/lib/http";
 import { isLocalDatabase } from "@/lib/local-database";
 
@@ -17,6 +23,11 @@ const RECONNECT_LATER_MS = 15000;
 const RECONNECT_MS = 3000;
 const DEFAULT_REVALIDATE_MS = 60000;
 const MIN_REVALIDATE_MS = 1000;
+// After a failed subscriber connect, streams answer "reconnect later" at once for this long
+// instead of each starting another connect against a Redis that just refused one.
+const CONNECT_RETRY_AFTER_MS = 1000;
+const REUSE_CHECK_AFTER_MS = 10000;
+const DEFAULT_IDLE_CLOSE_MS = 30000;
 
 // "revoked": the mobile session is gone or expired; "gone": the user row is gone or a placeholder.
 export type RealtimeRevalidation = "revoked" | "gone" | null;
@@ -26,13 +37,321 @@ export type RealtimeStreamOptions = {
   revalidate?: () => Promise<RealtimeRevalidation>;
 };
 
+function testOverridesAllowed() {
+  return process.env.NODE_ENV !== "production" && isLocalDatabase();
+}
+
 // The override exists for the e2e suite; production always uses the default.
 function revalidateIntervalMs() {
   const override = Number(process.env.REALTIME_REVALIDATE_MS);
-  if (process.env.NODE_ENV !== "production" && isLocalDatabase() && Number.isFinite(override) && override > 0) {
+  if (testOverridesAllowed() && Number.isFinite(override) && override > 0) {
     return Math.max(MIN_REVALIDATE_MS, override);
   }
   return DEFAULT_REVALIDATE_MS;
+}
+
+function idleCloseMs() {
+  const override = Number(process.env.REALTIME_SUBSCRIBER_IDLE_MS);
+  if (testOverridesAllowed() && Number.isFinite(override) && override > 0) return override;
+  return DEFAULT_IDLE_CLOSE_MS;
+}
+
+function reuseCheckAfterMs() {
+  const override = Number(process.env.REALTIME_SUBSCRIBER_CHECK_MS);
+  if (testOverridesAllowed() && Number.isFinite(override) && override > 0) return override;
+  return REUSE_CHECK_AFTER_MS;
+}
+
+// One Redis subscriber connection per server process, shared by every open stream (Redis
+// connections are capped per plan). Channels are ref-counted: SUBSCRIBE when the first stream
+// wants a channel, UNSUBSCRIBE when the last one leaves, and each stream only sees its own channels.
+type StreamListener = {
+  onMessage: (message: string, channel: string) => void;
+  onLost: () => void;
+};
+
+type ChannelState = {
+  listeners: Set<StreamListener>;
+  subscribed: boolean;
+  // At most one SUBSCRIBE/UNSUBSCRIBE in flight per channel; it loops until Redis matches `listeners`.
+  op: Promise<void> | null;
+};
+
+type SharedSubscriber = {
+  subscription: RedisSubscriber;
+  dispatch: (message: string, channel: string) => void;
+  channels: Map<string, ChannelState>;
+  streams: Set<StreamListener>;
+  dead: boolean;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  lastReplyAt: number;
+  check?: Promise<void>;
+};
+
+type SubscriberState = {
+  shared?: SharedSubscriber;
+  connecting?: Promise<SharedSubscriber>;
+  retryAfter: number;
+};
+
+declare global {
+  var __expenseAiRealtimeSubscriber__: SubscriberState | undefined;
+}
+
+// Lives on global so Next dev HMR keeps one subscriber connection.
+function getSubscriberState(): SubscriberState {
+  global.__expenseAiRealtimeSubscriber__ ??= { retryAfter: 0 };
+  return global.__expenseAiRealtimeSubscriber__;
+}
+
+// Events published while the connection is down are lost, so every attached stream ends and its
+// client reconnects (and refetches); the next stream opens a fresh connection.
+function failShared(shared: SharedSubscriber) {
+  if (shared.dead) return;
+  shared.dead = true;
+  clearTimeout(shared.idleTimer);
+  const state = getSubscriberState();
+  if (state.shared === shared) state.shared = undefined;
+  // destroy(), not QUIT/UNSUBSCRIBE: those would queue behind a stalled or dead socket.
+  shared.subscription.close();
+  const streams = [...shared.streams];
+  shared.streams.clear();
+  shared.channels.clear();
+  for (const stream of streams) stream.onLost();
+}
+
+function scheduleIdleClose(shared: SharedSubscriber) {
+  if (shared.dead || shared.streams.size) return;
+  clearTimeout(shared.idleTimer);
+  shared.idleTimer = setTimeout(() => {
+    if (!shared.streams.size) failShared(shared);
+  }, idleCloseMs());
+  shared.idleTimer.unref?.();
+}
+
+function syncChannel(shared: SharedSubscriber, channel: string): Promise<void> {
+  const entry = shared.channels.get(channel);
+  if (!entry) return Promise.resolve();
+  if (entry.op) return entry.op;
+
+  const client = shared.subscription.client;
+  const run = async () => {
+    try {
+      // Re-checked after every reply: a stream may join while an UNSUBSCRIBE is in flight (or
+      // leave during a SUBSCRIBE), and must not be left deaf (or subscribed) when it settles.
+      while ((entry.listeners.size > 0) !== entry.subscribed) {
+        if (shared.dead) throw new RedisUnavailableError();
+        const want = entry.listeners.size > 0;
+        // Replies are in order, so one this late means the shared connection is stalled for every stream.
+        await raceTimeout(
+          want ? client.subscribe(channel, shared.dispatch) : client.unsubscribe(channel, shared.dispatch),
+          SUBSCRIBE_TIMEOUT_MS
+        );
+        entry.subscribed = want;
+        shared.lastReplyAt = Date.now();
+      }
+    } catch (error) {
+      // Redis and this map would disagree from here on, so start over on a fresh connection.
+      failShared(shared);
+      throw error;
+    } finally {
+      entry.op = null;
+      if (!entry.subscribed && entry.listeners.size === 0 && shared.channels.get(channel) === entry) {
+        shared.channels.delete(channel);
+      }
+    }
+  };
+  // Started on a later microtask, so `entry.op` is set before `run` can reach its finally.
+  const op = Promise.resolve().then(run);
+  entry.op = op;
+  op.catch(() => {});
+  return op;
+}
+
+function removeListener(shared: SharedSubscriber, channel: string, listener: StreamListener) {
+  const entry = shared.channels.get(channel);
+  if (!entry) return;
+  entry.listeners.delete(listener);
+  if (entry.listeners.size === 0) void syncChannel(shared, channel).catch(() => {});
+}
+
+function connectShared(): Promise<SharedSubscriber> {
+  const state = getSubscriberState();
+  if (state.connecting) return state.connecting;
+  if (Date.now() < state.retryAfter) return Promise.reject(new RedisUnavailableError());
+
+  // Not tied to one request's signal: other streams may be waiting on the same connect.
+  const connecting = createRedisSubscriber().then(
+    (subscription) => {
+      const shared: SharedSubscriber = {
+        subscription,
+        channels: new Map(),
+        streams: new Set(),
+        dead: false,
+        lastReplyAt: Date.now(),
+        dispatch: (message, channel) => {
+          shared.lastReplyAt = Date.now();
+          const entry = shared.channels.get(channel);
+          if (!entry) return;
+          // Copied: a listener may unsubscribe (GROUP_DELETED) while we iterate.
+          for (const listener of [...entry.listeners]) {
+            try {
+              listener.onMessage(message, channel);
+            } catch (error) {
+              // A throw here would reach node-redis's reply decoder and break it for every stream.
+              logRouteError("Realtime listener error:", error);
+            }
+          }
+        },
+      };
+      const lost = () => failShared(shared);
+      subscription.client.once("reconnecting", lost);
+      subscription.client.once("end", lost);
+      if (state.connecting === connecting) state.connecting = undefined;
+      state.shared = shared;
+      scheduleIdleClose(shared);
+      return shared;
+    },
+    (error: unknown) => {
+      if (state.connecting === connecting) state.connecting = undefined;
+      state.retryAfter = Date.now() + CONNECT_RETRY_AFTER_MS;
+      throw error;
+    }
+  );
+  state.connecting = connecting;
+  connecting.catch(() => {});
+  return connecting;
+}
+
+// Each waiter can give up on its own; the shared connect itself is bounded by createRedisSubscriber.
+async function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) throw new RedisUnavailableError({ cause: new Error("Aborted") });
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new RedisUnavailableError({ cause: new Error("Aborted") }));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+type RealtimeSubscription = {
+  onMessage: (handler: (message: string, channel: string) => void) => void;
+  // Called at most once, when the shared connection is lost; also later if it already was.
+  onLost: (handler: () => void) => void;
+  subscribe: (channels: string[]) => Promise<void>;
+  unsubscribe: (channel: string) => void;
+  release: () => void;
+};
+
+// Never rejects: a PING that fails or goes unanswered drops the connection, so the caller opens a fresh one.
+function checkShared(shared: SharedSubscriber): Promise<void> {
+  shared.check ??= raceTimeout(shared.subscription.client.ping(), SUBSCRIBE_TIMEOUT_MS)
+    .then(
+      () => {
+        shared.lastReplyAt = Date.now();
+      },
+      () => failShared(shared)
+    )
+    .finally(() => {
+      shared.check = undefined;
+    });
+  return shared.check;
+}
+
+async function openRealtimeSubscription(signal?: AbortSignal): Promise<RealtimeSubscription> {
+  const state = getSubscriberState();
+  let shared = state.shared;
+  // isReady stays true on a half-open socket, and channels another stream already holds need no round
+  // trip, so a reconnecting client could attach to a dead connection and stay deaf. Ping a quiet one first.
+  if (shared && !shared.dead && Date.now() - shared.lastReplyAt > reuseCheckAfterMs()) {
+    await untilAborted(checkShared(shared), signal);
+  }
+  if (!shared || shared.dead || !shared.subscription.client.isReady) {
+    if (shared) failShared(shared);
+    shared = await untilAborted(connectShared(), signal);
+  }
+  if (shared.dead) throw new RedisUnavailableError();
+  const owner = shared;
+
+  const own = new Set<string>();
+  let released = false;
+  let lost = false;
+  let lostHandler: (() => void) | null = null;
+  const listener: StreamListener = {
+    onMessage: () => {},
+    onLost: () => {
+      lost = true;
+      released = true;
+      own.clear();
+      lostHandler?.();
+    },
+  };
+  owner.streams.add(listener);
+  clearTimeout(owner.idleTimer);
+
+  return {
+    onMessage: (handler) => {
+      listener.onMessage = handler;
+    },
+    onLost: (handler) => {
+      lostHandler = handler;
+      if (lost) queueMicrotask(handler);
+    },
+    subscribe: (channels) => {
+      if (released) return Promise.reject(new RedisUnavailableError());
+      const ops: Promise<void>[] = [];
+      for (const channel of channels) {
+        own.add(channel);
+        let entry = owner.channels.get(channel);
+        if (!entry) {
+          entry = { listeners: new Set(), subscribed: false, op: null };
+          owner.channels.set(channel, entry);
+        }
+        entry.listeners.add(listener);
+        ops.push(syncChannel(owner, channel));
+      }
+      return Promise.all(ops).then(() => undefined);
+    },
+    unsubscribe: (channel) => {
+      if (released || !own.delete(channel)) return;
+      removeListener(owner, channel, listener);
+    },
+    release: () => {
+      if (released) return;
+      released = true;
+      owner.streams.delete(listener);
+      for (const channel of own) removeListener(owner, channel, listener);
+      own.clear();
+      scheduleIdleClose(owner);
+    },
+  };
+}
+
+// Local e2e only: lets a test prove the listener maps drain back to zero.
+export function realtimeSubscriberStats() {
+  if (!testOverridesAllowed()) return null;
+  const state = getSubscriberState();
+  const shared = state.shared;
+  let listeners = 0;
+  let pendingOps = 0;
+  for (const entry of shared?.channels.values() ?? []) {
+    listeners += entry.listeners.size;
+    if (entry.op) pendingOps++;
+  }
+  return {
+    connected: Boolean(shared && !shared.dead),
+    connecting: Boolean(state.connecting),
+    streams: shared?.streams.size ?? 0,
+    channels: shared?.channels.size ?? 0,
+    subscribedChannels: [...(shared?.channels.values() ?? [])].filter((entry) => entry.subscribed).length,
+    listeners,
+    pendingOps,
+  };
 }
 
 // Jitter keeps streams opened together (e.g. after a deploy) from re-validating in lockstep.
@@ -67,19 +386,6 @@ export function reconnectLaterStream() {
   });
 }
 
-async function withinMs<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Realtime subscribe timed out")), ms);
-  });
-  work.catch(() => {});
-  try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function createRealtimeStream(
   userId: string,
   signal?: AbortSignal,
@@ -89,9 +395,9 @@ export async function createRealtimeStream(
   const revalidate = options.revalidate;
   const intervalMs = revalidateIntervalMs();
   const encoder = new TextEncoder();
-  const subscriberPromise = createRedisSubscriber(signal);
+  const subscriptionPromise = openRealtimeSubscription(signal);
   // Handled below; this only keeps a failed connect from surfacing as an unhandled rejection.
-  subscriberPromise.catch(() => {});
+  subscriptionPromise.catch(() => {});
 
   let memberships: { groupId: string }[];
   try {
@@ -100,19 +406,18 @@ export async function createRealtimeStream(
       select: { groupId: true },
     });
   } catch (error) {
-    // The stream never starts, so nothing else would close the subscriber connection.
-    void subscriberPromise.then((subscription) => subscription.close(), () => {});
+    // The stream never starts, so nothing else would detach it from the shared subscriber.
+    void subscriptionPromise.then((subscription) => subscription.release(), () => {});
     logRouteError("Realtime membership load error:", error);
     return reconnectLaterStream();
   }
 
-  let subscription: RedisSubscriber;
+  let subscription: RealtimeSubscription;
   try {
-    subscription = await subscriberPromise;
+    subscription = await subscriptionPromise;
   } catch {
     return reconnectLaterStream();
   }
-  const subscriber = subscription.client;
 
   const userChannel = getUserChannel(userId);
   // Kept in sync with membership changes announced on the user's own channel.
@@ -151,8 +456,9 @@ export async function createRealtimeStream(
       }, 15000);
       let revalidateTimer: ReturnType<typeof setTimeout> | undefined;
 
-      // destroy() rather than unsubscribe/quit: those queue behind a stalled or dead socket and
-      // would keep the HTTP stream open; closing the connection drops every subscription anyway.
+      let connectedSent = false;
+
+      // Detaching never waits on Redis: the shared subscriber sends any UNSUBSCRIBE in the background.
       const cleanup = () => {
         if (cleanupPromise) {
           return cleanupPromise;
@@ -162,7 +468,7 @@ export async function createRealtimeStream(
           clearInterval(heartbeat);
           clearTimeout(revalidateTimer);
           signal?.removeEventListener("abort", abortHandler);
-          subscription.close();
+          subscription.release();
           closeConnection();
         })();
 
@@ -171,12 +477,12 @@ export async function createRealtimeStream(
       cleanupHandler = cleanup;
 
       // Membership events published while the subscriber reconnects are lost, so end the stream
-      // and let the client reconnect through the subscribe-and-reconcile path.
-      const onConnectionLost = () => {
+      // and let the client reconnect through the subscribe-and-reconcile path. Before `connected`
+      // this is still the connect failing, which answers "reconnect later" like any other.
+      subscription.onLost(() => {
+        if (!connectedSent && !cleanupPromise) safeEnqueue(RECONNECT_LATER_FRAME);
         void cleanup();
-      };
-      subscriber.once("reconnecting", onConnectionLost);
-      subscriber.once("end", onConnectionLost);
+      });
 
       const abortHandler = () => {
         void cleanup();
@@ -194,9 +500,7 @@ export async function createRealtimeStream(
       const dropGroupChannel = (groupChannel: string) => {
         decidedByEvent.add(groupChannel);
         if (groupChannels.delete(groupChannel)) {
-          // Passing the listener marks the channel as unsubscribing in node-redis, so a
-          // re-add before the UNSUBSCRIBE reply sends a real SUBSCRIBE instead of being dropped.
-          void subscriber.unsubscribe(groupChannel, onMessage).catch(() => {});
+          subscription.unsubscribe(groupChannel);
         }
       };
 
@@ -211,7 +515,7 @@ export async function createRealtimeStream(
           return;
         }
 
-        // Also drops group events that arrive before an UNSUBSCRIBE is acknowledged.
+        // Defensive: the shared subscriber only dispatches channels this stream still holds.
         if (channel !== userChannel && !groupChannels.has(channel)) {
           return;
         }
@@ -227,7 +531,7 @@ export async function createRealtimeStream(
             decidedByEvent.add(groupChannel);
             if (!groupChannels.has(groupChannel)) {
               groupChannels.add(groupChannel);
-              void subscriber.subscribe(groupChannel, onMessage).catch(() => {
+              void subscription.subscribe([groupChannel]).catch(() => {
                 groupChannels.delete(groupChannel);
               });
             }
@@ -244,6 +548,7 @@ export async function createRealtimeStream(
         }
         safeEnqueue(formatSseMessage("update", event));
       };
+      subscription.onMessage(onMessage);
 
       // Publishers commit before publishing, so a re-read after the SUBSCRIBE ack sees every
       // membership change whose event was missed; a live event decided after the re-read began wins.
@@ -264,13 +569,13 @@ export async function createRealtimeStream(
         for (const channel of [...groupChannels]) {
           if (!current.has(channel) && !decidedByEvent.has(channel)) {
             groupChannels.delete(channel);
-            void subscriber.unsubscribe(channel, onMessage).catch(() => {});
+            subscription.unsubscribe(channel);
           }
         }
         for (const channel of current) {
           if (!groupChannels.has(channel) && !decidedByEvent.has(channel)) {
             groupChannels.add(channel);
-            void subscriber.subscribe(channel, onMessage).catch(() => {
+            void subscription.subscribe([channel]).catch(() => {
               groupChannels.delete(channel);
             });
           }
@@ -279,7 +584,12 @@ export async function createRealtimeStream(
       };
 
       try {
-        await withinMs(subscriber.subscribe([userChannel, ...groupChannels], onMessage), SUBSCRIBE_TIMEOUT_MS);
+        // Bounded per stream too: a stream queued behind another's UNSUBSCRIBE waits for two replies.
+        await raceTimeout(
+          subscription.subscribe([userChannel, ...groupChannels]),
+          SUBSCRIBE_TIMEOUT_MS,
+          SUBSCRIBE_TIMEOUT_MS * 1.5
+        );
       } catch {
         if (!cleanupPromise) safeEnqueue(RECONNECT_LATER_FRAME);
         await cleanup();
@@ -297,6 +607,7 @@ export async function createRealtimeStream(
         return;
       }
 
+      connectedSent = true;
       safeEnqueue(CONNECTED_FRAME);
       const held = pending;
       pending = null;

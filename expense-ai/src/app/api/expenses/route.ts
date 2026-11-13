@@ -9,7 +9,7 @@ import {
 } from "@/lib/group-expense-service";
 import { inferExpenseCategory } from "@/lib/expense-categories";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
-import { notifySoloParticipants, validateSoloParticipants } from "@/lib/solo-participants";
+import { assertParticipantsStillLive, notifySoloParticipants, validateSoloParticipants } from "@/lib/solo-participants";
 import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { beginIdempotent } from "@/lib/idempotency";
 import { pushExpenseChange } from "@/lib/push-service";
@@ -86,6 +86,7 @@ export async function POST(req: Request) {
       const participantIds = [...new Set([payerUserId, ...splitUserIds])];
 
       const expense = await prisma.$transaction(async (tx) => {
+        await assertParticipantsStillLive(tx, participantIds);
         const newExpense = await tx.expense.create({
           data: {
             amount: expenseAmount,

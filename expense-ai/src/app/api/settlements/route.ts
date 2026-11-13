@@ -6,7 +6,7 @@ import { publishUserEvent } from "@/lib/realtime";
 import { invalidateUserCaches, notifyGroupChanged } from "@/lib/cache-invalidation";
 import { pushSettlementChange } from "@/lib/push-service";
 import { displayName, findUserByEmailWithSelect } from "@/lib/users";
-import { validateSoloSettlement } from "@/lib/solo-participants";
+import { assertParticipantsStillLive, validateSoloSettlement } from "@/lib/solo-participants";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { beginIdempotent } from "@/lib/idempotency";
 import { parseMoney } from "@/lib/validation";
@@ -90,6 +90,7 @@ export async function POST(req: Request) {
       });
 
       settlement = await prisma.$transaction(async (tx) => {
+        await assertParticipantsStillLive(tx, [soloPayerId, soloReceiverId]);
         const newSettlement = await tx.settlement.create({
           data: {
             amount: settlementAmount,

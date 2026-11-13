@@ -2,6 +2,7 @@ import crypto from "crypto";
 import prisma from "@/lib/prisma";
 import { withRedis, type AppRedisClient } from "@/lib/redis";
 import { RequestError, logRouteError } from "@/lib/http";
+import { isDeletedAccountEmail } from "@/lib/users";
 
 const BASE = `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}`;
 
@@ -91,14 +92,17 @@ export async function linkTelegramChat(userId: string, token: string) {
   if (!request) throw new RequestError(TELEGRAM_LINK_EXPIRED, 410);
 
   const [user, owner] = await Promise.all([
-    prisma.user.findUnique({ where: { id: userId }, select: { name: true, telegramChatId: true } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true, telegramChatId: true } }),
     prisma.user.findUnique({ where: { telegramChatId: request.chatId }, select: { id: true } }),
   ]);
-  if (!user) throw new RequestError("Unauthorized", 401);
+  // An old web cookie of a deleted account still carries its id; its anonymised row can't link a bot.
+  if (!user || isDeletedAccountEmail(user.email)) throw new RequestError("Unauthorized", 401);
   if (owner && owner.id !== userId) throw new RequestError(TELEGRAM_LINK_TAKEN, 409);
 
   try {
-    await prisma.user.update({ where: { id: userId }, data: { telegramChatId: request.chatId } });
+    // Matching the email read above makes a deletion committed in between a miss, not a re-link.
+    const { count } = await prisma.user.updateMany({ where: { id: userId, email: user.email }, data: { telegramChatId: request.chatId } });
+    if (count === 0) throw new RequestError("Unauthorized", 401);
   } catch (error) {
     // Another account linked this chat between the owner check and the write.
     if ((error as { code?: unknown } | null)?.code === "P2002") {

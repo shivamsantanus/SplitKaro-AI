@@ -56,6 +56,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 
 **Revocation**
 - Logout and `DELETE /api/mobile/auth/sessions` do **not** invalidate access tokens already issued (they last up to 15 minutes) for REST calls.
+- **Account deletion does (Phase 11).** Every REST call with a bearer token re-reads the token's user row (`getBearerSession`): when the row is gone, or no longer carries the token's email (a deleted account is kept under a tombstone address, see `DELETE /api/me` in §2.2B), the answer is `401 Unauthorized` instead of the route's `404 User not found`. Refresh then fails with 401 too, so the client signs out. Cost: one primary-key lookup per bearer request.
 - Since Phase 4 they do end realtime streams: a token whose `sid` session is gone gets 401 from `/api/events`, and an open stream ends with `event: reauth` at its next re-validation (about 60 s, §3.1).
 
 **Keys**
@@ -64,12 +65,12 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 ### 1.3 How the server identifies the caller
 
 - **Lookup by email.** Almost every route looks the caller up again by `session.user.email` (`findUserByEmailWithSelect` in `src/lib/users.ts`). It does not use the token's id. The exact lowercase row is preferred, then a case-insensitive match; a guest row is never returned (Phase 3).
-  - If the token is valid but no user row matches, the route returns `404 {"message":"User not found"}`.
+  - If the token is valid but no user row matches, the route returns `404 {"message":"User not found"}`. For a **bearer** token whose own user was deleted (row gone or anonymised) it is 401 since Phase 11 (§1.2); a web cookie still gets the 404.
   - `PUT` and `DELETE /api/expenses/:id` return `401 Unauthorized` for that case instead.
   - Treat both as "account gone": sign out. Only do this where the 404 is about the caller: other routes (e.g. `/api/users/find`) reuse the text `User not found` for a looked-up user. The Phase 1 client signs out on it only for `GET /api/me` (`signOutIfUserMissing`).
 - **Routes that use token claims instead:**
   - Both parse routes key their rate limits on `session.user.id`. `POST /api/personal/parse` does no user lookup; group parse also looks you up by email (404).
-  - `POST /api/telegram/link` and `POST /api/whatsapp/link` use `session.user.id` only.
+  - `POST /api/telegram/link` and `POST /api/whatsapp/link` use `session.user.id` only; since Phase 11 they answer 401 when that id is a deleted (anonymised) account.
   - The solo group detail uses the token's `name` for your own member entry.
 - **Client ids are data, not identity.** Payer, receiver, split and member ids sent by the client are checked against membership. They never decide who the caller is.
 
@@ -103,6 +104,8 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 | `EXPENSE_NOT_YOURS` | 403 | `Only the person who added this expense can change it` | expense PUT/DELETE (Phase 7) |
 | `SETTLEMENT_NOT_PARTY` | 403 | `Only the payer or the receiver can record this payment` | group settlement create (Phase 7) |
 | `SETTLEMENT_UNDO_FORBIDDEN` | 403 | `Only the person who recorded this payment, its payer or its receiver can undo it` | settlement DELETE (Phase 7) |
+| `ACCOUNT_UNSETTLED` | 409 | `Settle all your balances before deleting your account` (with `groups` and `hasIndividualBalances`) | `DELETE /api/me` (Phase 11) |
+| `PARTICIPANT_DELETED` | 409 | `This payment involves a deleted account` | `PUT`/`DELETE /api/expenses/:id` on an individual expense, settlement `DELETE` (group or individual) (Phase 11) |
 
 | Status | Meaning |
 |---|---|
@@ -110,13 +113,13 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 | 201 | Created (groups, members, guests, expenses, settlements, personal transactions, solo guests) |
 | 204 | `POST /api/mobile/auth/logout` |
 | 400 | Validation failure, including `Invalid request body` and `Invalid Idempotency-Key`. Shared rules in §1.9; details per endpoint. Also `MEMBER_UNSETTLED` and the two former-member settlement codes. |
-| 401 | No, invalid or expired token. Also: a bad Google token or nonce (`Sign-in expired, please try again`), wrong dev credentials, an expired refresh session, expense PUT/DELETE when the user row is missing, and `/api/events` for a revoked mobile session. |
+| 401 | No, invalid or expired token. Also: a bad Google token or nonce (`Sign-in expired, please try again`), wrong dev credentials, an expired refresh session, expense PUT/DELETE when the user row is missing, `/api/events` for a revoked mobile session, and (Phase 11) any bearer call whose account was deleted. |
 | 403 | Not an admin, not a participant, or not the payer of an individual payment. Not a member, on the routes that still say so: **`GET /api/groups/:id` (detail stays 403, also for a group that doesn't exist or was deleted)**, group parse, the group expense/settlement lists and member balances, and expense PUT/DELETE (`Forbidden`). |
 | 404 | `User not found` (account gone), or the entity is missing. **`Group not found` for a non-member, a former member, or a missing group** on group PUT/DELETE, expense create, settlement create (both routes of each), add member and add guest (Phase 4), so these answers don't reveal whether a group exists. `POST /leave` uses 404 for "You are not a member of this group". `Not found` for a concurrent-delete race (see above). |
-| 409 | `GROUP_UNSETTLED`, `FORMER_MEMBER_BALANCES`, `EXPENSE_HAS_FORMER_MEMBER`, `IDEMPOTENCY_IN_PROGRESS`; bot link: the chat or number is already linked to another account |
+| 409 | `GROUP_UNSETTLED`, `FORMER_MEMBER_BALANCES`, `EXPENSE_HAS_FORMER_MEMBER`, `IDEMPOTENCY_IN_PROGRESS`, `ACCOUNT_UNSETTLED`, `PARTICIPANT_DELETED`; bot link: the chat or number is already linked to another account |
 | 410 | Bot link: the token expired or was already used |
 | 422 | `POST /api/personal/parse` found nothing; `IDEMPOTENCY_KEY_REUSED` |
-| 429 | Rate limits: auth sign-in (30 per 60 s per IP), the Google nonce endpoint (its own 30 per 60 s per IP), add by email (30 per hour per user), `/api/users/find` (20 per minute per user), AI parse (20 per 60 s and 300 per day per user, shared with the bots), insights (30 AI calls per hour per user) |
+| 429 | Rate limits: auth sign-in (30 per 60 s per IP), the Google nonce endpoint (its own 30 per 60 s per IP), add by email (30 per hour per user), `/api/users/find` (20 per minute per user), AI parse (20 per 60 s and 300 per day per user, shared with the bots), insights (30 AI calls per hour per user), `DELETE /api/me` (10 attempts per 10 minutes per user) |
 | 500 | `Something went wrong`: an internal failure. A malformed body and a Redis outage no longer reach this. |
 | 503 | `The server is busy, please try again` with `Retry-After: 1` (any DB route, see above). `POST /api/mobile/auth/google`: Google's keys unreachable, or Redis unavailable while recording the nonce. Bot link: Redis unavailable. |
 
@@ -308,6 +311,7 @@ One set of rules for every expense, settlement, personal-transaction, group-name
 | DELETE | `/api/mobile/push-token` | Stop pushes to this install | 204 | Optional `{token}`; without it, this session's token |
 | GET | `/api/me` | Profile | 200 `MeProfile` | |
 | PUT | `/api/me` | Edit name / UPI ID | 200 `MeProfile` | On a change: clears others' caches, `PROFILE_UPDATED` / `MEMBER_UPDATED` |
+| DELETE | `/api/me` | Delete (anonymise) your account (Phase 11) | 200 `{message}` | Body exactly `{confirm:true}`; 409 `ACCOUNT_UNSETTLED` while any balance is open; ends every session |
 | GET | `/api/friends` | People you share groups or payments with | 200 `Friend[]` | Cached 300 s |
 | GET | `/api/users/find?email=` | Look up a registered user | 200 `UserNameRef` | 20/min/user; rejects yourself |
 | GET | `/api/groups[?archived=true]` | Group list with your balances | 200 `GroupSummary[]` | Cached 120 s; solo entry last |
@@ -400,7 +404,7 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
 - **Side effects:**
   - Upserts the User by email (case-insensitive; never matches a guest row). **A non-blank stored name is never changed by sign-in** (Phase 3, Q16). The Google name (trimmed, at most 100 characters) is used only for a new user or a blank stored name; a missing or blank Google name falls back to the email's local part.
   - Parallel first sign-ins for one email (double tap, retry, web and app at once) share one User row. Before Phase 2 the losers got 500 (unique-email race in `upsertSignedInUser`, shared with web sign-in).
-  - When an address has both a legacy mixed-case row and a lowercase row, the lowercase row wins and the other is left alone. Before Phase 2 the mixed-case row could be picked, and normalizing its email hit the unique index: 500 on every attempt, web included.
+  - When an address has both a legacy mixed-case row and a lowercase row, the lowercase row wins and the other is left alone (`DELETE /api/me` anonymises both). Before Phase 2 the mixed-case row could be picked, and normalizing its email hit the unique index: 500 on every attempt, web included.
   - Creates a `MobileSession` row (only a SHA-256 hash of the refresh token is stored) and prunes this user's expired sessions.
 - **Tested by** `expense-ai/scripts/e2e-google-auth.mjs` (72 checks, 73 with `GOOGLE_MOBILE_CLIENT_IDS` set; the used-nonce marker checks run only with a loopback `REDIS_URL`), which signs its own tokens against a mocked Google key set and mints nonces with `NEXTAUTH_SECRET`; see "Local test database" in `PHASES.md`.
 
@@ -470,13 +474,38 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   5. 400 `Name is too long`: over 100 characters after trimming.
   6. 400 `Invalid UPI ID format (e.g. name@bank)`: any type other than string or null, a trimmed length over 100, or a value not matching `/^[\w.-]+@[\w.-]+$/`.
   7. **`upiId` of `null`, `""` or whitespace clears it** (response `upiId: null`).
-  8. 404 if there is no user row.
+  8. 404 `User not found` if there is no user row, or if the account was deleted (`DELETE /api/me`) while this request was in flight: the write only applies while the row still has the address it was found by, so a deleted account never gets its name or UPI ID back (Phase 11).
 - **200:** `MeProfile`.
 - **Side effects (Phase 3, Q16):** only when the name or UPI ID actually changes (saving identical values does nothing):
   - clears the caches that show you to others: every group you are in, and on a name change also groups where you have expenses or settlements, plus the user caches of your real individual-payment counterparts;
   - then publishes `PROFILE_UPDATED` on `user:<you>`, `MEMBER_UPDATED` on each of those `group:<gid>`, and, on a name change, `MEMBER_UPDATED` on `user:<id>` for each counterpart.
   - This fan-out is bounded at 2 s and never fails the request; on a Redis outage the old values expire by TTL.
 - Your access token keeps the old `name` until the next refresh, so update local user state from this response.
+
+**`DELETE /api/me`** (`me/route.ts`, `src/lib/account-deletion-service.ts`, Phase 11)
+- **Body:** exactly `{ "confirm": true }`. Extra keys are ignored: ids or emails in the body never choose the account, only the session does.
+- **Checks, in order:**
+  1. 401 (bearer or cookie)
+  2. 400 `Confirm the deletion with {"confirm": true}`: no body, malformed or non-object JSON, or `confirm` missing or anything but `true` (`false`, `"true"`, `1`, `null`).
+  3. 404 `User not found`: no user row for the session (e.g. already deleted from another device).
+  4. 429 `Too many attempts, try again in a few minutes`: 10 attempts per 10 minutes per user (each refusal reads every ledger the user is in).
+  5. 409 `ACCOUNT_UNSETTLED`, nothing changed: `{ message: "Settle all your balances before deleting your account", code, groups: [{ id, name, isMember }], hasIndividualBalances }`.
+     - `groups`, sorted by name: every group where your balance is not zero, by the same rule as leaving (pairwise, or net with `simplifyDebts`). That includes a group you left whose ledger still shows you with a balance (`isMember: false`, legacy data: you can't open it, its members must record the payment), and a group where you are the **only real member left** (the rest are guests) when someone who left it still has a balance there.
+     - Balances with or among guests in a group where you are the only real member left do **not** block: that group is deleted with the account.
+     - `hasIndividualBalances`: an open individual-payment balance between you **or one of your own individual-payment guests** and anyone else (a real user, or another user's guest). Balances between you and your own guests do not block.
+     - **Legacy duplicate rows:** some addresses have a lowercase row and an older mixed-case row (sign-in uses the lowercase one, an old cookie may still name the other). They are one person: the balances of every non-guest row whose email matches yours ignoring case are checked, `groups` lists the unsettled groups of all of them, and a balance between two of those rows counts like any other. On 200 all of them are anonymised in the same transaction.
+  6. 503 busy (a lock wait, or your groups kept changing while they were being locked).
+- **200:** `{ "message": "Account deleted" }`. Everything happens in one transaction, with every affected group locked (`FOR UPDATE`, in id order) and then your user row, and the balances checked again under the locks:
+  - **Groups:** you leave every group (Activity `MEMBER_LEFT`, text `Deleted user left the group`). If you were its last real admin, the earliest-joined remaining real member becomes `ADMIN` first (Activity `MEMBER_ROLE_UPDATED`, `metadata {memberId, role}`). A group where you were the only real member left is deleted like `DELETE /api/groups/:id`, its guests and records with it.
+  - **The user row is kept** (other people's expenses, splits and settlements point at it) and anonymised: `name` is `Deleted user`, `email` is `deleted-<id>@deleted.invalid`, and `upiId`, `password`, `telegramChatId` and `whatsappPhone` are cleared. The tombstone address can't sign in, be found (`/api/users/find`, add by email, friends) or be added to anything. **Signing in again with the same Google account (or dev login) creates a new, empty account.**
+  - **Removed:** personal transactions; mobile sessions (with their push tokens and tickets); your activity rows without a group that name nobody else; your individual-payment guests, with every individual expense or payment that involves only you and those guests. Individual records shared with anyone else stay, and so does a guest named in one.
+  - **Kept:** group history (expenses, settlements, activities; activity text written before the deletion still contains the old name) and individual records shared with others. They now show `Deleted user`.
+  - **Your email address** is replaced with `Deleted user` in every activity row (any letter case, message text and metadata such as legacy `addedUserEmails` / `addedUserEmail`), whoever wrote it. A longer address that merely contains yours is left alone.
+  - **Sessions:** every refresh token is gone (401), every bearer token gets 401 on its next call (§1.2), and a web cookie resolves to no user (404). Open streams end with `reauth` (`revoked` for a bearer stream, `gone` for a cookie stream) at their next re-validation.
+  - **After the commit:** `MEMBER_LEFT` on each `group:<gid>` left and on `user:<you>`; `GROUP_DELETED` on each deleted group's channel and on `user:<you>`; `MEMBER_ROLE_UPDATED` on `user:<promoted>`; then the `PUT /api/me` name-change fan-out (`MEMBER_UPDATED` / `PROFILE_UPDATED`), so others see `Deleted user`. No push notification. Your caches, rate-limit counters, idempotency records, personal summary and insights caches and pending bot drafts are deleted from Redis.
+- **Afterwards,** anything that would give the deleted account a balance again is refused: a new individual expense or payment naming it is 400 `One or more participants no longer exist`; editing or deleting an individual expense, or undoing any payment, that names it is 409 `PARTICIPANT_DELETED`; group expenses that name it were already blocked (`EXPENSE_HAS_FORMER_MEMBER`: it is a former member everywhere). A racing write either commits first (and the deletion answers 409) or waits for the deletion and is refused.
+- **Your own requests racing the deletion** (one found your row just before it committed) wait for it and write nothing: `PUT /api/me`, `POST /api/groups`, personal transactions (app, web and bots), `POST /api/solo/guests` answer 404 `User not found`; an app sign-in answers 401 `Session expired, please sign in again`. A group you created just before the deletion locked your row is found under the lock and deleted with the account.
+- **Client:** on 200, sign out locally (no logout call: the session is already gone). Treat 404 `User not found` from this route as "already deleted". Show `groups` as links only where `isMember` is true.
 
 **`GET /api/friends`** (`src/app/api/friends/route.ts`)
 - **200:** `Array<{ id, name: string|null, email, isPlaceholder?: false }>`.
@@ -1192,6 +1221,7 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 
 **Lifecycle**
 - No replay: events published while you are disconnected are lost.
+- **Shared Redis connection lost (Phase 11):** every stream on that server instance ends at once, because events published meanwhile are lost. A stream that already had `connected` just closes; one still connecting gets the "reconnect later" frame. Reconnect as after any close.
 - **Re-validation (Phase 4):** about every 60 s (±15% jitter), and also at the credential's own expiry if that comes first, the stream checks that:
   - the access token (or web cookie) has not expired: else `reauth` with `expired`;
   - your user row still exists and is not a guest: else `gone`;
@@ -1203,7 +1233,10 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 
 **Cost**
 - Each connect runs 4 or 5 Prisma reads (your user, the re-validation: user row plus `MobileSession` for a token with `sid`, memberships, and the membership re-read). Each tick runs 2 or 3 more.
-- Each open stream holds one dedicated Redis connection.
+- **One Redis subscriber connection per server instance (Phase 11), shared by every open stream** (before Phase 11, one per stream; the free Redis plan allows 30 connections).
+  - Channels are ref-counted: SUBSCRIBE when the first stream on the instance needs a channel, UNSUBSCRIBE when the last one leaves it. Each stream only receives the channels it holds.
+  - The first stream opens the connection; streams arriving meanwhile wait for that same connect. It closes after 30 s with no streams. On Vercel each instance has its own.
+  - A SUBSCRIBE or UNSUBSCRIBE unanswered for 2 s counts as a lost connection (see Lifecycle). After a failed connect, streams answer "reconnect later" for 1 s without trying Redis again.
 
 **React Native client**
 - Use an SSE library that can send headers, register named events and expose `retry:` (for example `react-native-sse`), or `expo/fetch` streaming with a small parser: split on `\n\n`, read the `event: ` / `data: ` / `retry: ` lines, and ignore lines starting with `:`.
@@ -1251,7 +1284,7 @@ These routes publish no realtime events. Since Phase 3, domain errors keep their
 | `MEMBER_ADDED` | `group:<gid>` only | `POST .../members/placeholder` | `["group",gid]`, `["groups"]`, `["activities"]` |
 | `MEMBER_ROLE_UPDATED` | `user:<target>` `{type, userId, groupId}`; plus `group:<gid>`. Not sent when the role is unchanged. | `PATCH .../members/:memberId` | `["group",gid]`, `["activities"]` |
 | `MEMBER_REMOVED` | `user:<target>` with groupId; plus `group:<gid>` | `DELETE .../members/:memberId` | Others: `["group",gid]`, `["groups"]`, `["friends"]`, `["activities"]`. **If `userId` is you:** drop `["group",gid]`, leave that screen, invalidate `["groups"]`, `["analytics"]`, `["personal"]`. The stream unsubscribes from the group itself. |
-| `MEMBER_LEFT` | `user:<self>` with groupId; plus `group:<gid>` | `POST .../leave` | same as `MEMBER_REMOVED` |
+| `MEMBER_LEFT` | `user:<self>` with groupId; plus `group:<gid>` | `POST .../leave`; `DELETE /api/me` for each group left (Phase 11) | same as `MEMBER_REMOVED` |
 | `PROFILE_UPDATED` | `user:<self>` `{type, userId}` | `PUT /api/me` when the name or UPI ID changed | `["me"]`, and as any user-channel event |
 | `GROUP_CREATED` (Phase 9) | `user:<creator>` `{type, userId, groupId}` | `POST /api/groups` | `["groups"]`, `["group",gid]`, `["activities"]`. The creator's stream subscribes to the new group itself. |
 | `MEMBER_UPDATED` | `group:<gid>` for every group you are in (on a name change also groups where you have expenses or settlements); on a name change also `user:<id>` `{type, userId}` for each real individual-payment counterpart | `PUT /api/me` when the name or UPI ID changed | group: `["group",gid]`, `["groups"]`, `["activities"]`; user: `["group","solo-transactions"]`, `["friends"]`, `["activities"]` |
@@ -1381,6 +1414,7 @@ On mobile:
 | Create solo guest | `["soloGuests"]` |
 | Personal create, edit, delete, batch | `["personal"]`, `["analytics","overview"]` |
 | `PUT /api/me` | `["me"]`; update the local auth user (group-mates get `MEMBER_UPDATED`) |
+| `DELETE /api/me` | 200: sign out (web: `signOut({ callbackUrl: "/" })`); 409: nothing to invalidate |
 
 ---
 
@@ -1739,7 +1773,7 @@ These were found by reading the code and have **not been verified at runtime**. 
 
 **Q18.** Live solo expenses that include group guests, other users' guests or duplicate split users will now reject PUT edits under the new solo-participants validation. Phase 4 adds two more legacy shapes that refuse edits: individual payments whose only participant is the payer (400), and group expenses that involve a former member (409 `EXPENSE_HAS_FORMER_MEMBER`, by decision). Should we size this with a read-only count on a Supabase snapshot or replica before deploying?
 
-**Q19. Resolved in Phase 9 (2026-10-24, decided: small fix only):** `POST /api/groups` now sends `GROUP_CREATED` to the creator, whose stream subscribes at once. No `id:` lines or replay: the app refetches what's on screen after every reconnect. Redis is on the free plan (30 connections) and each open stream holds one; the app closes its stream when backgrounded, and sharing one subscriber per server instance is a Phase 11 item. Original question: Realtime transport. Should the server add `id:` fields (for replay) and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect, and since Phase 4 GROUP_DELETED, sends `retry:` lines, re-validates every 60 s and picks up a group you create at the next tick.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
+**Q19. Resolved in Phase 9 (2026-10-24, decided: small fix only):** `POST /api/groups` now sends `GROUP_CREATED` to the creator, whose stream subscribes at once. No `id:` lines or replay: the app refetches what's on screen after every reconnect. Redis is on the free plan (30 connections) and each open stream holds one; the app closes its stream when backgrounded, and sharing one subscriber per server instance is a Phase 11 item (done in Phase 11: §3.1 Cost). Original question: Realtime transport. Should the server add `id:` fields (for replay) and entity ids to payloads? (Since Phase 3 the stream follows MEMBER_ADDED/LEFT/REMOVED without a reconnect, and since Phase 4 GROUP_DELETED, sends `retry:` lines, re-validates every 60 s and picks up a group you create at the next tick.) Is /api/events without maxDuration intended, and is the Redis connection limit sized for one subscriber per open web or mobile stream? Does any developer's local .env point REDIS_URL at production Redis?
 
 **Q20. Resolved in Phase 6 (2026-10-22, user: add cursor pagination):** `GET /api/groups/:id/summary` and `GET /api/groups/:id/feed` (§2.2C), read from the cached detail; the web is unchanged. The personal transactions list is still unpaged (Phase 8 sends month and year anyway). Original question: No endpoint paginates (group detail returns every expense, the transactions list without a month returns all history). Acceptable for launch, or should cursor pagination be added (additive and non-breaking) before Phase 6?
 

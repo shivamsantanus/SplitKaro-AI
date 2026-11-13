@@ -5,7 +5,8 @@ import type { Session } from "next-auth";
 import prisma from "@/lib/prisma";
 import { isDevCredentialsEnabled } from "@/lib/auth";
 import { ensureRedis } from "@/lib/redis";
-import { normalizeEmail, upsertSignedInUser } from "@/lib/users";
+import { RequestError } from "@/lib/http";
+import { lockUsersForWrite, normalizeEmail, upsertSignedInUser } from "@/lib/users";
 
 const ACCESS_TOKEN_MAX_AGE = 15 * 60;
 const REFRESH_TOKEN_MAX_AGE = 30 * 24 * 60 * 60;
@@ -238,10 +239,12 @@ export async function createMobileSession(
   const now = new Date();
   const expiresAt = new Date(now.getTime() + REFRESH_TOKEN_MAX_AGE * 1000);
 
-  // Pruning expired rows here keeps the table bounded without a cron job.
-  await prisma.$transaction([
-    prisma.mobileSession.deleteMany({ where: { userId: user.id, expiresAt: { lt: now } } }),
-    prisma.mobileSession.create({
+  await prisma.$transaction(async (tx) => {
+    // A sign-in that resolved the account just before its deletion committed must not open a session on the anonymised row.
+    if ((await lockUsersForWrite(tx, [user.id])).length > 0) throw new RequestError("Session expired, please sign in again", 401);
+    // Pruning expired rows here keeps the table bounded without a cron job.
+    await tx.mobileSession.deleteMany({ where: { userId: user.id, expiresAt: { lt: now } } });
+    await tx.mobileSession.create({
       data: {
         id: sessionId,
         userId: user.id,
@@ -252,8 +255,8 @@ export async function createMobileSession(
         deviceName: device.deviceName,
         expiresAt,
       },
-    }),
-  ]);
+    });
+  });
 
   return issueTokens(user, provider, sessionId, refreshToken, expiresAt);
 }
@@ -408,8 +411,13 @@ export async function verifyBearerToken(accessToken: string): Promise<BearerAuth
   }
 }
 
+// REST only (the stream re-checks on its own). A deleted account keeps its anonymised row under a
+// new email, so a still-unexpired token for it must stop resolving: it gets 401, never data.
 export async function getBearerSession(accessToken: string): Promise<Session | null> {
-  return (await verifyBearerToken(accessToken))?.session ?? null;
+  const session = (await verifyBearerToken(accessToken))?.session ?? null;
+  if (!session?.user?.email) return session;
+  const row = await prisma.user.findUnique({ where: { id: session.user.id }, select: { email: true } });
+  return row && normalizeEmail(row.email) === normalizeEmail(session.user.email) ? session : null;
 }
 
 // An expired row that has not been pruned yet counts as revoked.

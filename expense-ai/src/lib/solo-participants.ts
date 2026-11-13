@@ -3,12 +3,14 @@ import { RequestError } from "@/lib/http";
 import type { LedgerClient } from "@/lib/group-ledger";
 import { invalidateUserCaches } from "@/lib/cache-invalidation";
 import { publishUserEvent } from "@/lib/realtime";
+import { isDeletedAccountEmail, lockUsersForWrite } from "@/lib/users";
 import { LIMITS, parseMoney, parseSplits, type SplitInput } from "@/lib/validation";
 
 export type { SplitInput };
 
 export const NOT_A_PARTICIPANT =
   "You must be part of an individual payment you create or edit";
+const PARTICIPANTS_GONE = "One or more participants no longer exist";
 
 type ValidateInput = {
   callerId: string;
@@ -69,11 +71,12 @@ export async function validateSoloParticipants(
 async function assertParticipantsUsable(client: LedgerClient, callerId: string, participantIds: string[]) {
   const participants = await client.user.findMany({
     where: { id: { in: participantIds } },
-    select: { id: true, isPlaceholder: true, placeholderOwnerId: true },
+    select: { id: true, email: true, isPlaceholder: true, placeholderOwnerId: true },
   });
 
-  if (participants.length !== participantIds.length) {
-    throw new RequestError("One or more participants no longer exist");
+  // A deleted account keeps its row, but can no longer take part in anything new.
+  if (participants.length !== participantIds.length || participants.some((participant) => isDeletedAccountEmail(participant.email))) {
+    throw new RequestError(PARTICIPANTS_GONE);
   }
 
   // A guest belongs to exactly one owner. Group-scoped guests have a null
@@ -86,6 +89,12 @@ async function assertParticipantsUsable(client: LedgerClient, callerId: string, 
   if (foreignGuest) {
     throw new RequestError("You can only include guests you created");
   }
+}
+
+// Called inside the write's transaction: the checks above ran unlocked, and an account deleted
+// since then must not end up in a new payment with a balance nobody can settle.
+export async function assertParticipantsStillLive(tx: LedgerClient, participantIds: string[]) {
+  if ((await lockUsersForWrite(tx, participantIds)).length > 0) throw new RequestError(PARTICIPANTS_GONE);
 }
 
 // Settling an individual payment moves money between exactly two people, so

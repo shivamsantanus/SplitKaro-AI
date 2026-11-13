@@ -5,6 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { googleSignInErrorMessage, signInErrorMessage } from '@/api/error-message';
 import { useAuth } from '@/auth/auth-context';
 import { googleSignInSupport } from '@/auth/google-sign-in';
+import { GoogleSignInButton } from '@/components/google-sign-in-button';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,6 +23,7 @@ type LockProps = { busy: Method | null; setBusy: (method: Method | null) => void
 export default function LoginScreen() {
   const { colors } = useTheme();
   const { t } = useLanguage();
+  const { notice } = useAuth();
   const [busy, setBusy] = useState<Method | null>(null);
 
   return (
@@ -36,6 +38,8 @@ export default function LoginScreen() {
               {t('auth.tagline')}
             </Text>
           </View>
+          {/* Set by the sign-out that followed the deletion; it clears at the next sign-in. */}
+          {notice === 'accountDeleted' && <Banner testID="login-account-deleted" text={t('mobile.account.deleted')} />}
           {API_URL ? (
             <>
               <GoogleSignIn busy={busy} setBusy={setBusy} />
@@ -91,12 +95,13 @@ function GoogleSignIn({ busy, setBusy }: LockProps) {
 
   return (
     <View style={styles.form}>
-      <Button
+      {/* Google's branding allows only its own labels, so the text stays put while busy (the button dims). */}
+      <GoogleSignInButton
         testID="login-google"
-        title={busy === 'google' ? t('auth.signingIn') : t('auth.continueWithGoogle')}
+        title={t('auth.continueWithGoogle')}
         onPress={submit}
         disabled={busy !== null}
-        loading={busy === 'google'}
+        busy={busy === 'google'}
       />
       {error ? <Banner testID="login-google-error" text={error} tone="danger" /> : null}
     </View>

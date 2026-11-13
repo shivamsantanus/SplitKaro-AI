@@ -4,7 +4,7 @@ import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { pushExpenseChange, pushExpenseSaved } from "@/lib/push-service";
-import { displayName, findUserByEmailWithSelect } from "@/lib/users";
+import { displayName, findUserByEmailWithSelect, lockUsersForWrite } from "@/lib/users";
 import {
   notifySoloParticipants,
   validateSoloParticipants,
@@ -22,6 +22,7 @@ import {
   assertNoFormerMemberInvolved,
   loadGroupLedger,
   lockGroupForShare,
+  participantDeletedError,
   type LedgerClient,
 } from "@/lib/group-ledger";
 import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
@@ -162,6 +163,8 @@ export async function DELETE(
       const splitUserIds = current.splits.map((split) => split.userId);
       if (current.groupId) {
         assertNoFormerMemberInvolved(await loadGroupLedger(tx, current.groupId), [current.paidById, ...splitUserIds]);
+      } else if ((await lockUsersForWrite(tx, [current.paidById, ...splitUserIds])).length > 0) {
+        throw participantDeletedError();
       }
 
       const { count } = await tx.expense.deleteMany({ where: { id: expenseId } });
@@ -322,6 +325,7 @@ export async function PUT(
       const participantIds = [
         ...new Set([current.paidById, ...current.splits.map((split) => split.userId), payerUserId, ...splitUserIds]),
       ];
+      if ((await lockUsersForWrite(tx, participantIds)).length > 0) throw participantDeletedError();
       const expenseCategory = category ?? current.category;
 
       const updated = await writeExpenseUpdate(

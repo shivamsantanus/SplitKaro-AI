@@ -1,7 +1,7 @@
 import prisma from "@/lib/prisma";
 import { RequestError } from "@/lib/http";
-import { displayName } from "@/lib/users";
-import { GROUP_TX_OPTIONS, lockGroupForShare } from "@/lib/group-ledger";
+import { displayName, lockUsersForWrite } from "@/lib/users";
+import { GROUP_TX_OPTIONS, lockGroupForShare, participantDeletedError } from "@/lib/group-ledger";
 import {
   canUndoGroupSettlement,
   canUndoSoloSettlement,
@@ -65,6 +65,10 @@ export async function undoSettlement(
       // Individual payments are visible only to their two sides, and the recorder is always one of them.
       throw paymentNotFound();
     }
+
+    // After the access checks, so an outsider still gets the plain 404. Undoing would reopen a balance
+    // the deleted account can never settle.
+    if ((await lockUsersForWrite(tx, [current.payerId, current.receiverId])).length > 0) throw participantDeletedError();
 
     const { count } = await tx.settlement.deleteMany({ where: { id: settlementId } });
     // Unreachable while the row lock is held; a concurrent undo that committed first is a 404 and writes no second activity.

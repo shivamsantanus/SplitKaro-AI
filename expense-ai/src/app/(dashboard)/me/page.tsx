@@ -9,6 +9,7 @@ import { BottomNav } from "@/components/shared/BottomNav"
 import { useToast } from "@/hooks/useToast"
 import { useLanguage, LANGUAGE_NAMES, LANGUAGES } from "@/contexts/LanguageContext"
 import { useTheme, THEMES } from "@/components/providers/ThemeProvider"
+import { DeleteAccountSection } from "@/features/account/components/DeleteAccountSection"
 
 const UPI_REGEX = /^[\w.-]+@[\w.-]+$/
 
@@ -372,6 +373,8 @@ export default function MePage() {
             )}
           </div>
         </div>
+
+        <DeleteAccountSection />
 
         {/* Logout */}
         <button

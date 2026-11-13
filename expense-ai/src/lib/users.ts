@@ -6,8 +6,22 @@ import { logRouteError } from "@/lib/http";
 
 export const MAX_USER_NAME_LENGTH = 100;
 
+export const DELETED_USER_NAME = "Deleted user";
+// .invalid is reserved (RFC 2606), so no Google account or real inbox can ever own this address.
+const DELETED_EMAIL_DOMAIN = "@deleted.invalid";
+
 export function normalizeEmail(email: string) {
   return email.trim().toLowerCase();
+}
+
+// A deleted account keeps its row (other people's expenses still point at it) under this
+// unique tombstone address, which no sign-in, lookup or add-by-email may ever resolve.
+export function deletedAccountEmail(userId: string) {
+  return `deleted-${userId}${DELETED_EMAIL_DOMAIN}`;
+}
+
+export function isDeletedAccountEmail(email: string) {
+  return normalizeEmail(email).endsWith(DELETED_EMAIL_DOMAIN);
 }
 
 // Prisma compiles an insensitive `equals` to ILIKE without escaping, so `_` and `%` in
@@ -16,6 +30,8 @@ export function normalizeEmail(email: string) {
 // matches the normal lowercase rows if a future Prisma escapes wildcards itself.
 export function emailMatches(email: string): Prisma.UserWhereInput {
   const normalizedEmail = normalizeEmail(email);
+  // An empty IN list matches no row.
+  if (isDeletedAccountEmail(normalizedEmail)) return { id: { in: [] } };
 
   return {
     OR: [
@@ -27,6 +43,7 @@ export function emailMatches(email: string): Prisma.UserWhereInput {
 
 export async function findUserByEmail(email: string) {
   const normalizedEmail = normalizeEmail(email);
+  if (isDeletedAccountEmail(normalizedEmail)) return null;
   // Excludes placeholders so an OAuth sign-in can never attach to a guest row. The exact
   // lowercase row is looked up first: some addresses also have a legacy mixed-case row, and
   // picking that one would make upsertSignedInUser's email rewrite hit the unique index.
@@ -51,14 +68,21 @@ export async function upsertSignedInUser(email: string, providerName: unknown) {
   const fallbackName =
     (typeof providerName === "string" ? providerName.trim().slice(0, MAX_USER_NAME_LENGTH) : "") ||
     normalizedEmail.split("@")[0];
-  const existingUser = await findUserByEmail(normalizedEmail);
-
-  if (existingUser) {
-    const user =
-      existingUser.email === normalizedEmail
-        ? existingUser
-        : await prisma.user.update({ where: { id: existingUser.id }, data: { email: normalizedEmail } });
-    return fillBlankName(user, fallbackName);
+  // An account deletion committing between this read and the writes below leaves a tombstone:
+  // the second pass then finds no row and creates a fresh account.
+  for (let pass = 0; pass < 2; pass++) {
+    const existingUser = await findUserByEmail(normalizedEmail);
+    if (!existingUser) break;
+    if (existingUser.email !== normalizedEmail) {
+      // Matching the address read above keeps the rewrite off a row anonymised meanwhile.
+      const { count } = await prisma.user.updateMany({
+        where: { id: existingUser.id, email: existingUser.email },
+        data: { email: normalizedEmail },
+      });
+      if (count === 0) continue;
+    }
+    const user = await fillBlankName({ ...existingUser, email: normalizedEmail }, fallbackName);
+    if (!isDeletedAccountEmail(user.email)) return user;
   }
 
   try {
@@ -80,11 +104,26 @@ export function displayName(user: { name: string | null }) {
 
 export async function findUserByEmailWithSelect<T extends Prisma.UserSelect>(email: string, select: T) {
   const normalizedEmail = normalizeEmail(email);
+  if (isDeletedAccountEmail(normalizedEmail)) return null;
   // Same order as findUserByEmail, so every route resolves the row sign-in resolved.
   return (
     (await prisma.user.findFirst({ where: { isPlaceholder: false, email: normalizedEmail }, select })) ??
     prisma.user.findFirst({ where: { isPlaceholder: false, ...emailMatches(normalizedEmail) }, select })
   );
+}
+
+// FOR KEY SHARE is what a foreign-key insert takes anyway, so writers never block each other,
+// but it waits for an account deletion in flight (that holds the row FOR UPDATE) and then reads
+// the committed row. Returns the ids that are missing or deleted, so a write that names a user
+// can't land after the account was anonymised.
+export async function lockUsersForWrite(tx: Prisma.TransactionClient, userIds: string[]): Promise<string[]> {
+  const ids = Array.from(new Set(userIds)).sort();
+  // Nothing to lock.
+  if (ids.length === 0) return [];
+  await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
+  const rows = await tx.$queryRaw<{ id: string; email: string }[]>`SELECT id, email FROM "User" WHERE id = ANY(${ids}) ORDER BY id FOR KEY SHARE`;
+  const live = new Set(rows.filter((row) => !isDeletedAccountEmail(row.email)).map((row) => row.id));
+  return ids.filter((id) => !live.has(id));
 }
 
 const PROFILE_FANOUT_TIMEOUT_MS = 2000;

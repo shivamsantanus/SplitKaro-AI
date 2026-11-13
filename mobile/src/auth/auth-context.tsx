@@ -1,5 +1,5 @@
 import { onlineManager, useQueryClient } from '@tanstack/react-query';
-import { createContext, use, useEffect, useState, type ReactNode } from 'react';
+import { createContext, use, useCallback, useEffect, useState, type ReactNode } from 'react';
 
 import {
   fetchGoogleSignInNonce,
@@ -14,12 +14,18 @@ import { forgetGoogleAccount, getGoogleIdToken } from '@/auth/google-sign-in';
 
 export type AuthStatus = 'loading' | 'signedOut' | 'signedIn';
 
+// Shown once on the login screen after a sign-out the user should be told about.
+export type SignOutNotice = 'accountDeleted';
+
+type SignOutOptions = { accountDeleted?: boolean };
+
 type AuthContextValue = {
   status: AuthStatus;
+  notice: SignOutNotice | null;
   signInWithDev: (email: string, password: string) => Promise<void>;
   // Resolves 'cancelled' when the user backs out of Google's account picker.
   signInWithGoogle: () => Promise<'signedIn' | 'cancelled'>;
-  signOut: () => Promise<void>;
+  signOut: (options?: SignOutOptions) => Promise<void>;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -35,8 +41,9 @@ async function signInWithGoogle(): Promise<'signedIn' | 'cancelled'> {
   return 'signedIn';
 }
 
-async function signOut() {
-  await signOutOfApp();
+async function endAppSession({ accountDeleted = false }: SignOutOptions) {
+  // A deleted account has no sessions left on the server, so this only clears the device.
+  await signOutOfApp({ serverRevoked: accountDeleted });
   // So a shared phone doesn't offer the previous user's Google account first.
   await forgetGoogleAccount();
 }
@@ -44,12 +51,21 @@ async function signOut() {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<AuthStatus>('loading');
+  const [notice, setNotice] = useState<SignOutNotice | null>(null);
+
+  // Stable identity: the realtime connection restarts whenever it changes.
+  const signOut = useCallback(async (options: SignOutOptions = {}) => {
+    // Set before the session ends, so the login screen opens with the notice already there.
+    if (options.accountDeleted) setNotice('accountDeleted');
+    await endAppSession(options);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     const unsubscribe = subscribeToSession((signedIn) => {
       // Drop every cached response so the next user never sees the previous one's data.
       if (!signedIn) queryClient.clear();
+      else setNotice(null);
       setStatus(signedIn ? 'signedIn' : 'signedOut');
     });
 
@@ -69,7 +85,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [queryClient]);
 
-  return <AuthContext value={{ status, signInWithDev, signInWithGoogle, signOut }}>{children}</AuthContext>;
+  return <AuthContext value={{ status, notice, signInWithDev, signInWithGoogle, signOut }}>{children}</AuthContext>;
 }
 
 export function useAuth() {

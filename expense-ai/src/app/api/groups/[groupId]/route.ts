@@ -14,6 +14,7 @@ import {
   isGroupSettled,
   loadGroupLedger,
   lockGroupForUpdate,
+  removeGroupRows,
 } from "@/lib/group-ledger";
 import { LIMITS, cleanText, parseOptionalBoolean } from "@/lib/validation";
 
@@ -93,34 +94,7 @@ export async function DELETE(
       });
       const { name: groupName } = await tx.group.findUniqueOrThrow({ where: { id: groupId }, select: { name: true } });
 
-      // Guests cascade with the group; one still referenced outside it (legacy rows) is detached
-      // instead, so the RESTRICT foreign keys keep that outside history intact.
-      const outside = { OR: [{ groupId: null }, { groupId: { not: groupId } }] };
-      const detached = await tx.user.findMany({
-        where: {
-          placeholderGroupId: groupId,
-          OR: [
-            { expensesPaid: { some: outside } },
-            { expenseSplits: { some: { expense: outside } } },
-            { settlementsSent: { some: outside } },
-            { settlementsReceived: { some: outside } },
-            { memberships: { some: { groupId: { not: groupId } } } },
-          ],
-        },
-        select: { id: true },
-      });
-      if (detached.length > 0) {
-        await tx.user.updateMany({
-          where: { id: { in: detached.map((guest) => guest.id) } },
-          data: { placeholderGroupId: null },
-        });
-      }
-
-      // ExpenseSplit/Settlement user FKs are RESTRICT and guest users cascade from Group, so relying on cascade order breaks.
-      await tx.expense.deleteMany({ where: { groupId } });
-      await tx.settlement.deleteMany({ where: { groupId } });
-      const { count } = await tx.group.deleteMany({ where: { id: groupId } });
-      if (count === 0) throw new RequestError(GROUP_NOT_FOUND, 404);
+      if (!(await removeGroupRows(tx, groupId))) throw new RequestError(GROUP_NOT_FOUND, 404);
 
       return {
         participantIds: Array.from(new Set([...ledger.participantIds, ...groupMembers.map((member) => member.userId)])),

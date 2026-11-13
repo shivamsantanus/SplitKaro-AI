@@ -1,23 +1,48 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { useFonts } from 'expo-font';
-import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
+import {
+  DarkTheme,
+  DefaultTheme,
+  ErrorBoundary as ExpoRouterErrorBoundary,
+  Stack,
+  ThemeProvider,
+  type ErrorBoundaryProps,
+} from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState, type ReactNode } from 'react';
 
 import { AuthProvider, useAuth } from '@/auth/auth-context';
 import { LanguageProvider } from '@/i18n/language-context';
+import { initCrashReporting, wrapErrorBoundary, wrapRoot } from '@/monitoring/crash-reporting';
 import { loadPreferences, type Preferences } from '@/preferences/preferences';
 import { queryClient } from '@/query/query-client';
 import { AppLockGate, loadAppLock } from '@/security/app-lock';
 import { INTER_FAMILY } from '@/theme/fonts';
 import { AppThemeProvider, useTheme } from '@/theme/theme-context';
 
+// Before anything renders, so start-up errors are reported too. Does nothing without a DSN.
+initCrashReporting();
+
 // Keep the native splash up until stored tokens, preferences and fonts are read, so a
 // signed-in user never sees the login screen, the wrong language or the wrong theme flash.
 SplashScreen.preventAutoHideAsync();
 
-export default function RootLayout() {
+// Expo Router shows this (with Retry) when a screen throws while rendering; the wrapper reports the
+// error, which React would otherwise swallow. A throw before start-up finishes would leave the error
+// screen under the native splash for good, so it hides the splash first.
+function RootErrorBoundary(props: ErrorBoundaryProps) {
+  useEffect(() => {
+    SplashScreen.hide();
+  }, []);
+  return <ExpoRouterErrorBoundary {...props} />;
+}
+
+export const ErrorBoundary = wrapErrorBoundary(RootErrorBoundary);
+
+export default wrapRoot(RootLayout);
+
+function RootLayout() {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>

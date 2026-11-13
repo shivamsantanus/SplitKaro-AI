@@ -2,8 +2,8 @@ import { NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { findUserByEmailWithSelect } from "@/lib/users";
-import { errorResponse, invalidBody, logRouteError, readJsonObject } from "@/lib/http";
+import { findUserByEmailWithSelect, lockUsersForWrite } from "@/lib/users";
+import { RequestError, errorResponse, invalidBody, logRouteError, readJsonObject } from "@/lib/http";
 import { beginIdempotent } from "@/lib/idempotency";
 import { LIMITS, cleanText } from "@/lib/validation";
 
@@ -58,14 +58,18 @@ export async function POST(req: Request) {
 
     let guest;
     try {
-      guest = await prisma.user.create({
-        data: {
-          name,
-          email: `placeholder+${randomUUID()}@splitkaro.local`,
-          isPlaceholder: true,
-          placeholderOwnerId: user.id,
-        },
-        select: { id: true, name: true },
+      guest = await prisma.$transaction(async (tx) => {
+        // Waits out an account deletion in flight: an anonymised row must not own new guests.
+        if ((await lockUsersForWrite(tx, [user.id])).length > 0) throw new RequestError("User not found", 404);
+        return tx.user.create({
+          data: {
+            name,
+            email: `placeholder+${randomUUID()}@splitkaro.local`,
+            isPlaceholder: true,
+            placeholderOwnerId: user.id,
+          },
+          select: { id: true, name: true },
+        });
       });
     } catch (error) {
       if (idem.kind === "claimed") await idem.release();

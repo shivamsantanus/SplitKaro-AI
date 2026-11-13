@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
 import { getAuthSession } from "@/lib/session";
 import prisma from "@/lib/prisma";
-import { displayName, findUserByEmailWithSelect } from "@/lib/users";
+import { displayName, findUserByEmailWithSelect, lockUsersForWrite } from "@/lib/users";
 import { getCache, setCache } from "@/lib/cache";
 import { invalidateUserCaches } from "@/lib/cache-invalidation";
 import { publishUserEvent } from "@/lib/realtime";
-import { errorResponse, invalidBody, readJsonObject } from "@/lib/http";
+import { RequestError, errorResponse, invalidBody, readJsonObject } from "@/lib/http";
 import { beginIdempotent } from "@/lib/idempotency";
 import { buildGroupLedger, buildViewerBalances, loadGroupLedgers, type LedgerDebtRow } from "@/lib/group-ledger";
 import { toPaise } from "@/lib/debts";
@@ -60,6 +60,9 @@ export async function POST(req: Request) {
     try {
       // Create group and add the user as ADMIN member in a transaction
       group = await prisma.$transaction(async (tx) => {
+        // Waits out an account deletion in flight: an anonymised row must not become a new group's admin.
+        if ((await lockUsersForWrite(tx, [user.id])).length > 0) throw new RequestError("User not found", 404);
+
         const newGroup = await tx.group.create({
           data: {
             name,

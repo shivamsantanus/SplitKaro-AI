@@ -12,7 +12,7 @@ const sections = [
     content: [
       {
         subtitle: "",
-        text: "By accessing or using SplitKaro AI (\"the Service\") at splitkaro.tristech.in or via our Telegram or WhatsApp bots, you agree to be bound by these Terms of Service. If you do not agree, please do not use the Service.",
+        text: "By accessing or using SplitKaro AI (\"the Service\") at splitkaro.tristech.in, through our Android or iOS app, or via our Telegram or WhatsApp bots, you agree to be bound by these Terms of Service. If you do not agree, please do not use the Service.",
       },
     ],
   },
@@ -21,7 +21,7 @@ const sections = [
     content: [
       {
         subtitle: "",
-        text: "SplitKaro AI is a personal finance and expense-splitting application that allows users to track personal expenses, manage group bills, record settlements, and add expenses via Telegram and WhatsApp bots. The Service uses AI (Google Gemini) to parse natural language expense descriptions.",
+        text: "SplitKaro AI is a personal finance and expense-splitting application that allows users to track personal expenses, manage group bills, record settlements, and add expenses via Telegram and WhatsApp bots, on the website and in our mobile app. The Service uses AI (Google Gemini) to parse natural language expense descriptions.",
       },
     ],
   },
@@ -69,7 +69,7 @@ const sections = [
     content: [
       {
         subtitle: "",
-        text: "SplitKaro AI is an expense tracking and splitting tool only. It does not process real payments, hold funds, or facilitate financial transactions. Settlement records are for reference purposes only. We are not a payment service, bank, or financial institution. Always verify settlement amounts independently before making or receiving payments.",
+        text: "SplitKaro AI is an expense tracking and splitting tool only. It does not process real payments, hold funds, or facilitate financial transactions. Settlement records are for reference purposes only. When you choose to pay through a UPI app, SplitKaro only opens that app with the details filled in; the payment itself is made by your UPI app and bank under their terms. We are not a payment service, bank, or financial institution. Always verify settlement amounts independently before making or receiving payments.",
       },
     ],
   },
@@ -114,7 +114,7 @@ const sections = [
     content: [
       {
         subtitle: "By You",
-        text: "You may stop using the Service at any time. You may request deletion of your account and data by contacting us.",
+        text: "You may stop using the Service at any time. You may delete your account yourself on the Me page or in the app once your balances are settled, or ask us to by email, as described in the Privacy Policy.",
       },
       {
         subtitle: "By Us",
@@ -168,11 +168,11 @@ export default function TermsPage() {
               Terms of Service
             </h1>
             <p className="mt-3 text-sm text-slate-500">
-              Effective date: May 17, 2026
+              Effective date: October 25, 2026
             </p>
             <p className="mt-4 text-sm sm:text-base text-slate-600 leading-relaxed">
               Please read these Terms of Service carefully before using SplitKaro AI.
-              These terms govern your use of the application and our Telegram and WhatsApp bots.
+              These terms govern your use of the website, the mobile app, and our Telegram and WhatsApp bots.
             </p>
           </div>
 

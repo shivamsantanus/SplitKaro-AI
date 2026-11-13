@@ -32,6 +32,9 @@ export const groupUnsettledError = () =>
   new LedgerConflictError("Settle all balances before deleting this group", "GROUP_UNSETTLED");
 export const expenseHasFormerMemberError = () =>
   new LedgerConflictError("This expense involves someone who left the group", "EXPENSE_HAS_FORMER_MEMBER");
+// A deleted account's balances were zero when it went and must stay zero, as for someone who left a group.
+export const participantDeletedError = () =>
+  new LedgerConflictError("This payment involves a deleted account", "PARTICIPANT_DELETED");
 export const formerMemberBalancesError = () =>
   new LedgerConflictError(
     "Someone who left this group still has balances, so debts must stay simplified",
@@ -350,4 +353,36 @@ export async function assertGroupSettled(tx: LedgerClient, groupId: string) {
 export async function assertNoFormerMemberResidue(tx: LedgerClient, groupId: string) {
   const ledger = await loadGroupLedger(tx, groupId);
   if (hasFormerMemberResidue(ledger)) throw formerMemberBalancesError();
+}
+
+// Deletes a locked group with everything that cascades from it. Guests cascade with the group;
+// one still referenced outside it (legacy rows) is detached instead, so the RESTRICT foreign keys
+// keep that outside history intact. Returns false when the group was already gone.
+export async function removeGroupRows(tx: LedgerClient, groupId: string): Promise<boolean> {
+  const outside = { OR: [{ groupId: null }, { groupId: { not: groupId } }] };
+  const detached = await tx.user.findMany({
+    where: {
+      placeholderGroupId: groupId,
+      OR: [
+        { expensesPaid: { some: outside } },
+        { expenseSplits: { some: { expense: outside } } },
+        { settlementsSent: { some: outside } },
+        { settlementsReceived: { some: outside } },
+        { memberships: { some: { groupId: { not: groupId } } } },
+      ],
+    },
+    select: { id: true },
+  });
+  if (detached.length > 0) {
+    await tx.user.updateMany({
+      where: { id: { in: detached.map((guest) => guest.id) } },
+      data: { placeholderGroupId: null },
+    });
+  }
+
+  // ExpenseSplit/Settlement user FKs are RESTRICT and guest users cascade from Group, so relying on cascade order breaks.
+  await tx.expense.deleteMany({ where: { groupId } });
+  await tx.settlement.deleteMany({ where: { groupId } });
+  const { count } = await tx.group.deleteMany({ where: { id: groupId } });
+  return count > 0;
 }

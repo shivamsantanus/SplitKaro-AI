@@ -4,7 +4,7 @@ import prisma from "@/lib/prisma";
 import { publishUserEvent } from "@/lib/realtime";
 import { notifyGroupChanged } from "@/lib/cache-invalidation";
 import { pushMembersAdded } from "@/lib/push-service";
-import { displayName, emailMatches, findUserByEmailWithSelect, normalizeEmail } from "@/lib/users";
+import { displayName, emailMatches, findUserByEmailWithSelect, lockUsersForWrite, normalizeEmail } from "@/lib/users";
 import { errorResponse, invalidBody, readJsonObject, RequestError } from "@/lib/http";
 import { isRateLimited } from "@/lib/rate-limit";
 import { beginIdempotent } from "@/lib/idempotency";
@@ -16,6 +16,8 @@ const ARCHIVED_MESSAGE = "Cannot add members to an archived group";
 const NOT_AUTHORIZED_MESSAGE = "You are not authorized to add members to this group";
 const GROUP_NOT_FOUND = "Group not found";
 const ALREADY_MEMBERS_MESSAGE = "Some of these people are already in this group";
+const NOT_SIGNED_UP_MESSAGE = "This person hasn't signed up yet";
+const SOME_NOT_SIGNED_UP_MESSAGE = "Some of these people haven't signed up yet";
 
 type AddResult =
   | { status: 201; body: { addedCount: number; members: unknown[] }; addedUserIds: string[] }
@@ -80,10 +82,7 @@ async function addMembers(
     return {
       status: 404,
       body: {
-        message:
-          requestedEmails.length === 1
-            ? "This person hasn't signed up yet"
-            : "Some of these people haven't signed up yet",
+        message: requestedEmails.length === 1 ? NOT_SIGNED_UP_MESSAGE : SOME_NOT_SIGNED_UP_MESSAGE,
         emails: missingEmails,
       },
     };
@@ -131,6 +130,10 @@ async function addMembers(
     if (!lockedMembership) throw new RequestError(GROUP_NOT_FOUND, 404);
     if (group.isArchived) throw new RequestError(ARCHIVED_MESSAGE);
     if (lockedExisting > 0) throw new RequestError(ALREADY_MEMBERS_MESSAGE);
+    // An account deleted after the lookup above is gone, like an address nobody signed up with.
+    if ((await lockUsersForWrite(tx, targetIds)).length > 0) {
+      throw new RequestError(requestedEmails.length === 1 ? NOT_SIGNED_UP_MESSAGE : SOME_NOT_SIGNED_UP_MESSAGE, 404);
+    }
 
     const members = await Promise.all(
       targetUsers.map((targetUser) =>

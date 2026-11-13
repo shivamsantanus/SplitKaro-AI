@@ -190,7 +190,7 @@ check("other user's session untouched", (await refresh(other.json.refreshToken))
 const solo = await devLogin("cascade-check@splitkaro.test");
 sql(`delete from "User" where email = 'cascade-check@splitkaro.test'`);
 check("deleted user's session is gone", (await refresh(solo.json.refreshToken)).status === 401);
-check("deleted user's access token -> 404 not data", (await call("/api/me", { method: "GET", bearer: solo.json.accessToken })).status === 404);
+check("deleted user's access token -> 401 not data", (await call("/api/me", { method: "GET", bearer: solo.json.accessToken })).status === 401);
 
 // 12. bearer header edge cases
 const kabirId = sql(`select id from "User" where email = 'kabir@splitkaro.test'`);
