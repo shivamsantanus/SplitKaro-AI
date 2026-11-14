@@ -304,7 +304,7 @@ command lists anything else, read its `migration.sql` the same way.
 
 ### Step 4. Environment variables
 
-Compared on 2026-10-25 with
+Compared on 2026-10-25, and again on 2026-11-14, with
 `git grep -ohE "process\.env(\.[A-Z_0-9]+|\[\"[A-Z_0-9]+\"\])" <ref> -- expense-ai/src` for
 `origin/main` and `HEAD` (plus the names `push-service.ts` reads through `testOverride()`). Re-run on
 the day.
@@ -318,6 +318,7 @@ the day.
 | `EXPO_ACCESS_TOKEN` | Yes | **Unset**, unless Expo's enhanced push security is turned on for the project | Then it is required for every push, as a Vercel secret. |
 | `ALLOW_DEV_LOGIN`, `DEV_LOGIN_PASSWORD` | `ALLOW_DEV_LOGIN` is new | **Must NOT be set** | Dev login also needs a local DB host and a non-production `NODE_ENV`, so it can't turn on in production, but don't rely on that. |
 | `REALTIME_REVALIDATE_MS` | Yes | **Must NOT be set** | Test override (honoured only outside production with a local DB). |
+| `REALTIME_SUBSCRIBER_IDLE_MS`, `REALTIME_SUBSCRIBER_CHECK_MS` | Yes (Phase 11, shared subscriber) | **Must NOT be set** | Test overrides, same guard. |
 | `EXPO_PUSH_API_URL`, `PUSH_RECEIPT_DELAY_MS`, `PUSH_RECEIPT_INTERVAL_S` | Yes | **Must NOT be set** | Test overrides (same guard); a set `EXPO_PUSH_API_URL` would send pushes nowhere. |
 | `MOCK_GOOGLE_JWKS_FILE`, `NODE_OPTIONS` with `mock-google-jwks.mjs` | Scripts only | **Must NOT be set** | Test mock for Google keys. |
 | `E2E_*` | Scripts only | **Must NOT be set** | |
