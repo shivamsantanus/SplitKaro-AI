@@ -22,7 +22,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 8 | Personal finance, activity, friends, profile | ✅ Done (2026-10-24), plus the group admin tools Phase 7 left out; one additive backend change (overview `month`/`year`, Q15), this branch only |
 | 9 | Realtime (SSE) + push notifications + deep links | ✅ Done (2026-10-25), Android: Firebase (FCM) set up; one additive migration (`DeviceToken`, `PushTicket`), this branch only. iOS push waits for Apple |
 | 10 | Native features: UPI intents, share sheet, voice, biometrics | ✅ Done (2026-10-25), Android: pre-filled UPI link (Q22), text share into Paste a Message, voice for both AI parsers, optional app lock; no backend change. Receipt photo skipped by choice; iOS unverified (no Mac/Apple account) |
-| 11 | Release: store builds, privacy, production backend rollout | ⬜ |
+| 11 | Release: store builds, privacy, production backend rollout | ✅ Done (2026-11-14): backend live on production (three additive migrations), account deletion, shared Redis subscriber, EAS preview/production profiles, OTA, Sentry, store and privacy docs; preview APK checked against production. Store submission waits for the paid accounts |
 | 12 | App redesign: several design directions, pick one, apply it; move "Simplify payments" into group settings | ⬜ (added by the user, 2026-11-14) |
 
 Phases 3–4 are backend-only and independent of the app phases. Phase 3 addresses suspected privacy leaks in the **live web app**, so consider running it before Phase 2. `Q<n>` references point to `API_CONTRACT.md` §8 Open questions.
@@ -36,7 +36,7 @@ Phases 3–4 are backend-only and independent of the app phases. Phase 3 address
 ### Live data — read first
 - The Supabase DB in `expense-ai/.env` holds **live user data**. Never run migrations, seed scripts, `db push` or test writes against it.
 - `npm run build:vercel` = `prisma migrate deploy && next build`, and `vercel.json` uses it for **every** deployment, including previews. **Before pushing any branch that contains a migration**, check whether the Vercel *Preview* environment has its own `DATABASE_URL`. If Preview shares the production DB, a branch push migrates live data. Fix that first: give Preview its own DB, or only run `migrate deploy` when `VERCEL_ENV=production`. That is a user decision, not something to change silently.
-- Keep native-app work on a feature branch. Don't merge to `main` until the user decides to ship, because a deploy from `main` applies pending migrations to live data.
+- **Shipped on 2026-11-14 (Phase 11):** `main` now holds the native-app backend and the three Phase 0–9 migrations are live. From here on, keep working on `feature/native-app` locally and ship by fast-forwarding `main` and pushing, with the user's OK, after the suites pass. A push to `main` deploys to production and applies any pending migration to live data, so review every new migration (additive only), back up first (Supabase is on the Free plan: `pg_dump`, see `RELEASE.md` §3), and follow the runbook. Preview deployments no longer have the database variables.
 
 ### Local test database
 Postgres 17 is installed locally. Use a throwaway cluster:
@@ -1333,6 +1333,62 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - **Account deletion: build it (both stores require it).** Anonymise, and only while the user's balance is ₹0 everywhere (like the group-delete guard). Name becomes "Deleted user"; email, UPI ID and bot links are wiped; sessions, push tokens and personal transactions are removed; the user leaves every group. Other people's history stays intact. Available in the app's Me tab and on the web Me page.
 
 **API compatibility rule from here on:** old app versions stay installed for months, so never remove or rename response fields. Add new ones, or introduce `/api/v1/*`.
+
+**Later decisions (user, 2026-11-14, during the phone run):**
+- **Account deletion checks first.** The first version asked for the fingerprint, then was refused, with the reason below the fold. Now `GET /api/me/deletion` (read-only) decides up front: the app and the web show either "Settle up first" with the groups, or a two-line confirmation. No "₹0" wording: the user read "₹0 in every group" as their own balance.
+- **Gemini stays on the free tier**, so expense text and monthly totals are declared as **shared** with Google (Play Data Safety, privacy page).
+- **Audience: 18+** in the store listing; the Terms and the privacy page's Children section now say 18+ too.
+- **Phase 12 added:** an app redesign (several design directions, pick one) and moving "Simplify payments" into group settings.
+
+**Handoff:**
+- **Production rollout: done 2026-11-14 at 16:20 IST.** `main` fast-forwarded to `feature/native-app` (`985d776`, 29 commits) and pushed; Vercel ran the three migrations and went live at 16:21. The branch rule changes: **`main` now holds the native-app backend**; `feature/native-app` stays local and level with `main`.
+  - **Backup first:** Supabase is on the Free plan (no backups), so a `pg_dump` of `public` was taken: `D:\splitkaro-backup\splitkaro-2026-11-14.dump` (68 KB, verified with `pg_restore --list`). It holds every user's personal data: **delete it once the rollout has run cleanly for a while** (user).
+  - **Vercel Preview no longer shares the live DB:** `DATABASE_URL` and `DIRECT_URL` are now Production only (they were All Environments). Previews can't migrate live data.
+  - **Migrations:** production had 15, all finished; the three pending ones were reviewed as purely additive. After the deploy: 16 users, 4 groups, 121 expenses, 12 settlements (identical to the backup), and the new tables exist.
+  - **Env:** nothing new needed in production; none of the test-only variables is set (rechecked on the day; two new ones added to `RELEASE.md`: `REALTIME_SUBSCRIBER_IDLE_MS`, `REALTIME_SUBSCRIBER_CHECK_MS`).
+  - **Live audits** (run on a local restore of the backup, then deleted): Phase 3 all zero; Phase 4 all zero except 45 off-paise split rows (15 expenses, one group) and 2 off-paise payments, which the integer-paise ledger already handles.
+  - **Smoke checks:** dev login 404; the mobile auth routes, nonce, push-token, events and the deletion check answer as expected; the privacy page shows the deletion section; the user signed in on the web and the dashboard, a group and the Me page load. Vercel logs: one `Redis operation timed out` on a group page (the request fell back to the DB) and Node `url.parse` deprecation warnings from NextAuth.
+- **Backend** (no new migration):
+  - **Account deletion** (`src/lib/account-deletion-service.ts`, `DELETE /api/me`, `GET /api/me/deletion`; web Me page). Anonymises the user row (name "Deleted user", tombstone email `deleted-<id>@deleted.invalid`, UPI/password/bot ids null), deletes sessions (push tokens cascade), personal transactions, the user's own guests and records only between them, and personal activity rows; leaves every group (last real member: the group is deleted; last real admin: the earliest-joined real member becomes admin); scrubs the email from all activity rows. Legacy mixed-case duplicate rows are deleted with it. Refused (409 `ACCOUNT_UNSETTLED`, `groups[{id,name,isMember}]`, `hasIndividualBalances`) while any balance is open. Groups are locked in id order, then the user rows; the user's own racing writes (profile save, group create, personal entries, guests, app sign-in) wait and are refused. Rate limits: 10 deletes and 30 checks per 10 min.
+  - **Bearer requests re-read the user row:** a deleted or missing user gets 401 (was 404). One extra read per bearer request.
+  - **One Redis subscriber per server instance** (`src/lib/realtime.ts`) shared by every SSE stream, with ref-counted channels; a lost connection ends every stream on the instance; a connection quiet for 10 s is pinged before a new stream relies on it (half-open sockets).
+- **Tests:** `e2e-correctness.mjs` **1998** (+98 `account`, +29 `realtime`, +19 deletion check), `resilience` **150**, `e2e-security.mjs` **547**, `e2e-mobile-auth.mjs` **45**, `e2e-google-auth.mjs` **72**. Production `next build` clean. Set `E2E_PG_PORT` when a second test cluster runs on another port (the scripts default to 55432).
+- **App** (`mobile/`; README §11 account deletion, §13 the cold-start fix, §15 release):
+  - **EAS profiles:** `preview` (APK, channel `preview`) and `production` (AAB, channel `production`, auto-increment), with the live API URL, the web client id and the Sentry DSN in `eas.json`. `submit.production` targets Play's internal track (draft).
+  - **OTA:** expo-updates, runtime version `fingerprint`, checks on load without waiting. **Publish only with `scripts/eas-update.mjs`** (a plain `eas update` on this PC would bundle `.env.local`'s local server URL).
+  - **Bug found on the phone and fixed: a push tapped while the app was killed opened Home.** expo-updates delays loading in release builds, and expo's `ReactActivityDelegateWrapper.onNewIntent` drops new intents until loading is ready (still so in expo 58.0.25); the task survives in Recents, so the tap arrives as a new intent. `plugins/with-updates-no-delay-load.js` sets `EX_UPDATES_ANDROID_DELAY_LOAD_APP=false`. Recheck after every expo upgrade (README §13).
+  - **Sentry** (`src/monitoring/crash-reporting.ts`): org `splitkaro-le`, project `react-native`; off without a DSN and in dev; no user identity, IP, replay, screenshots or tracing; emails, UPI ids, tokens and query strings scrubbed; build-version tags kept. Sentry-side IP storage is off and the data scrubbers are required. Source maps upload only once `SENTRY_AUTH_TOKEN` is an EAS secret (not set yet).
+  - **Recents:** hidden (FLAG_SECURE on Android, which also blocks screenshots) only while app lock is on.
+  - **Assets:** icon, adaptive icon, splash and notification icon generated from the web logo (`scripts/generate-app-assets.mjs`); a Google sign-in button that follows Google's branding.
+  - **Permissions:** storage, `READ_MEDIA_IMAGES` and `SYSTEM_ALERT_WINDOW` blocked; **never block `DETECT_SCREEN_CAPTURE`** (expo-screen-capture crashes at start on Android 14+ without it; caught in review).
+  - **Local release builds** against the local server: `ALLOW_CLEARTEXT_HTTP=1` (README §15); afterwards `expo prebuild --clean` in a clean shell (done).
+- **Docs:** `STORE_LISTING.md`, `PRIVACY_DECLARATIONS.md` (final permission list from the release APK), `RELEASE.md` (build/OTA policy, store checklist, rollout runbook); privacy page and Terms updated (effective 14 November 2026).
+- **Acceptance run** (2026-11-14, Redmi 9, Android 12/MIUI, local release build against the local test server):
+  - Opens from the launcher icon with the new icon and splash.
+  - Google sign-in in the minified (R8) build: cancel is silent, offline shows the connection hint, real sign-in works.
+  - **Cold-start push tap:** failed first (landed on Home), fixed as above, rechecked: a fresh process opened Goa Trip with the new expense.
+  - **Cold-start share** opened Add from Message prefilled.
+  - App lock on: Recents shows a black card; reopening shows the lock.
+  - **Account deletion:** refused up front with "Settle up first" while unsettled; after settling, the two-line confirmation, the fingerprint, then the login screen with "Your account has been deleted". In the DB the row was anonymised, sessions, tokens and memberships were gone, and the group's 14 expenses were kept.
+  - **Sentry:** a forced crash (`am crash`) arrived as `RemoteServiceException` in the project.
+  - **The EAS preview APK against production** (build `c4750866`, channel `preview`, Expo's signing key): installed on the Redmi, signed in with the user's real Google account, the real groups loaded, Notifications on. **A push sent by the production server was not tested** (the user skipped writing a test expense into live data).
+- **Review:** three independent reviews (deletion backend, realtime, mobile) found no high-severity backend issue; everything they found was fixed: an Android 14+ start-up crash (blocked `DETECT_SCREEN_CAPTURE`), the OTA helper splitting messages on Windows, scrubbed build versions in crash reports, own writes landing on a deleted row, legacy duplicate rows surviving deletion, emails left in activity rows, a blocking `KEYS` fallback, and the half-open Redis connection.
+- **Not verified:**
+  - iOS (no Mac, no Apple account): share extension, Face ID, the app-lock `Modal` over native-stack modals, iOS push, Sign in with Apple.
+  - The web deletion modal in a browser (API e2e only).
+  - JS error capture end to end in a release build (the native crash was checked; the JS scrubbing was checked in a harness).
+  - Store submission (no Play Console, no Apple account).
+  - A push sent by the production server to the preview build (Phase 9 proved delivery through Expo and FCM from the local server).
+- **Open for the user:**
+  - Delete `D:\splitkaro-backup\splitkaro-2026-11-14.dump` once the rollout has run cleanly for a while, and `D:\acct.log` (a leftover test log).
+  - Vercel: mark `NEXTAUTH_SECRET`, `GEMINI_API_KEY`, `REDIS_URL`, `GOOGLE_CLIENT_SECRET` and `DATABASE_URL` as **Sensitive** ("Needs Attention"), and consider limiting the secrets shared with Preview (`REDIS_URL` is on All Environments).
+  - Watch Vercel logs for `Redis operation timed out` over the next days: frequent ones mean Redis is far from Vercel's region (raise `REDIS_TIMEOUT_MS` or move Redis).
+  - Native-speaker review of the new Hindi and Odia strings (deletion, Settle up first).
+  - Before the first store build: `SENTRY_AUTH_TOKEN` as an EAS secret (source maps), Play Console (12 testers for 14 days), Play App Signing SHA-1 as an OAuth client, App Links (`assetlinks.json`), Apple account and Sign in with Apple. Checklist: `RELEASE.md` §2.
+- **Leftovers / notes for later phases:**
+  - **Phase 12** (redesign, Simplify payments into settings) is next.
+  - Grok (xAI) as a Gemini fallback is still queued.
+  - Lost-update check: still deferred.
 
 ---
 

@@ -23,6 +23,7 @@ Start a chat with: *"Read `docs/native-app/ACCOUNTS.md` and set up the remaining
 | **Expo account** | User `luckythesinner`; team **`luckythesinners-team`** owns project `splitkaro-ai` (`ef9d6f71-9fcb-4d0f-a50f-2dadeeb35551`). Free plan. EAS holds the Android keystore. | EAS builds, and later EAS Submit, Update and push |
 | **Firebase on Split-Karo** (Phase 9, 2026-10-24) | Firebase added to the existing `split-karo-491319` project, Spark (free) plan, Google Analytics not used. Android app "SplitKaro Android" `com.splitkaro.app`, app id `1:701058166095:android:d927218dfc4fd005ce293a`. Its `google-services.json` is committed at `mobile/google-services.json` (public identifiers only). | FCM, which Expo's push service uses for Android |
 | FCM V1 service account key | Generated in Firebase > Project settings > Service accounts (the `firebase-adminsdk-fbsvc` account) and uploaded to expo.dev > splitkaro-ai > Credentials > Android > `com.splitkaro.app` > FCM V1 service account key. **The JSON is secret:** Expo holds the only copy; it isn't in the repo. To rotate: generate a new key, upload it, then delete the old key in Google Cloud > IAM > Service accounts. | Expo sending Android pushes |
+| **Sentry** (Phase 11, 2026-11-14) | Free plan. Organization `splitkaro-le`, project `react-native` (React Native, error monitoring only), US region. The DSN is public and lives in `mobile/eas.json` and `.env.local`. Org settings: *Prevent Storing of IP Addresses*, *Require Data Scrubber*, *Require Using Default Scrubbers* on. No repo connected. **No auth token yet:** before the first store build, create one (Settings > Auth Tokens) and add it as the EAS secret `SENTRY_AUTH_TOKEN` (source maps). | App crash reports |
 | Google Cloud project `94765799379` | Auto-created by Firebase; has an auto-created web client. **Not used by the app.** | Nothing yet; candidate for cleanup (step 2.1) |
 
 ### Web app (already live, untouched by the native work)
@@ -87,7 +88,7 @@ Needed for any iOS build, TestFlight, the App Store and **Sign in with Apple**.
 - Register the Android app `com.splitkaro.app`, create an **FCM v1 service account key**, and
   upload it to EAS (`eas credentials`). The key file is secret: never commit it, never paste it.
 
-### 2.5 Crash reporting (free tier) — Phase 11 decision
+### 2.5 Crash reporting (free tier) — ✅ DONE in Phase 11 (2026-11-14): Sentry, see section 1
 
 - **Sentry** (works with Expo, generous free tier) or **Firebase Crashlytics** (which would
   reuse 2.4). Decide, then create the project and its auth token (the token becomes an EAS secret).
