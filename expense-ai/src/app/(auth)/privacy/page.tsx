@@ -145,7 +145,7 @@ const sections: Section[] = [
       },
       {
         subtitle: "Google Gemini AI",
-        text: "Expense descriptions you ask us to parse, and the summaries used for personal insights, are processed by Google's Gemini API (see “AI Parsing” above), and Google's Gemini API terms apply to that processing. Your email, UPI ID and account IDs are never sent.",
+        text: "Expense descriptions you ask us to parse, and the summaries used for personal insights, are processed by Google's Gemini API (see “AI Parsing” above), and Google's Gemini API terms apply to that processing. We use Gemini's free tier, under which Google may use the text it receives to improve its products, and its reviewers may read it, so avoid putting information you consider sensitive into expense descriptions. Your email, UPI ID and account IDs are never sent.",
       },
       {
         subtitle: "Your UPI App",
@@ -243,7 +243,7 @@ const sections: Section[] = [
     content: [
       {
         subtitle: "",
-        text: "SplitKaro AI is not directed at children under 13, and we do not knowingly collect personal data from them. If you believe a child has created an account, contact us and we will delete it.",
+        text: "SplitKaro AI is meant for adults (18 and over), and we do not knowingly collect personal data from anyone younger. If you believe someone under 18 has created an account, contact us and we will delete it.",
       },
     ],
   },
@@ -284,7 +284,7 @@ export default function PrivacyPage() {
               Privacy Policy
             </h1>
             <p className="mt-3 text-sm text-slate-500">
-              Effective date: October 25, 2026
+              Effective date: November 14, 2026
             </p>
             <p className="mt-4 text-sm sm:text-base text-slate-600 leading-relaxed">
               SplitKaro AI (&quot;we&quot;, &quot;our&quot;, &quot;us&quot;) is committed to protecting your privacy.

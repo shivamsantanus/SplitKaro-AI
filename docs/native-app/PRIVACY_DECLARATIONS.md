@@ -81,7 +81,7 @@ receiving the pay link). See the Gemini caveat in §4.
 | **Financial info > User payment info** | **Yes** | No | No | **Optional** | App functionality | ⚖ The **UPI ID**. A UPI ID is a payment address tied to a bank account, so it is declared as payment info rather than "other financial info", to be safe. Optional: only if the user adds one. Showing it to someone who owes the user money is user-initiated, not sharing. |
 | Financial info > Purchase history | No | | | | | ⚖ Expenses are records of spending, but not purchases made in or through the app; they go under "Other financial info". Declaring Purchase history as well would also be acceptable. |
 | Financial info > Credit score | No | | | | | |
-| **Financial info > Other financial info** | Yes | No | No | Required | App functionality | Expenses, splits, balances, recorded payments, personal income and expense entries; monthly totals for AI insights (sent to Gemini as a service provider). |
+| **Financial info > Other financial info** | Yes | **Yes** (Google) | No | Required | App functionality | Expenses, splits, balances, recorded payments, personal income and expense entries; monthly totals for AI insights. **Shared** because the Gemini key is on the free tier (decided 2026-11-14), where Google may use prompts to improve its products. |
 | Health and fitness | No | | | | | |
 | Messages (emails, SMS, other in-app messages) | No | | | | | ⚖ A bank SMS the user pastes or shares into the app is sent for parsing, but as text the user chose to submit, not by reading the SMS inbox (the app has no SMS permission). Declared under "Other user-generated content". |
 | Photos and videos | No | | | | | Receipt photos were skipped (Phase 10). |
@@ -89,10 +89,10 @@ receiving the pay link). See the Gemini caveat in §4.
 | Audio > Music files, Other audio files | No | | | | | |
 | Files and docs | No | | | | | Share accepts `text/plain` only. |
 | Calendar, Contacts | No | | | | | Members are added by typing an email; the address book is never read. |
-| **App activity > App interactions** | **Depends on Sentry** | No | No | Required | Analytics | ⚖ Declare **Yes** if the Sentry setup sends navigation or touch **breadcrumbs** with crash reports (the React Native SDK does by default); **No** if the Sentry agent turned them off. Ask the agent/lead who set up Sentry. Not linked to the user either way. |
+| **App activity > App interactions** | **Yes** | No | No | Required | Analytics | Sentry crash reports carry navigation breadcrumbs (screen names) and touch breadcrumbs reduced to component names (labels and text are stripped, `src/monitoring/crash-reporting.ts`). Tracing is off. Not linked to the user. |
 | App activity > In-app search history | No | | | | | The friends filter runs on the phone. |
 | App activity > Installed apps | No | | | | | The app *queries* for UPI apps and the speech service (package visibility), but sends nothing about them. |
-| **App activity > Other user-generated content** | Yes | No | No | Required | App functionality | Expense descriptions, group names, guest names, and text typed, pasted, shared or spoken for AI parsing (sent to Gemini as a service provider). |
+| **App activity > Other user-generated content** | Yes | **Yes** (Google) | No | Required | App functionality | Expense descriptions, group names, guest names, and text typed, pasted, shared or spoken for AI parsing. **Shared** with Google Gemini on the free tier (see Other financial info). |
 | App activity > Other actions | No | | | | | |
 | Web browsing history | No | | | | | |
 | **App info and performance > Crash logs** | Yes | No | No | Required | Analytics | Sentry. No name, email, UPI ID, tokens, user id, screenshots or replay. There is no in-app opt-out, so "required". |
@@ -195,8 +195,8 @@ submitted. Rows marked *debug only* should disappear in release; check.
 | `com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE` | `expo-application` (a dependency of `expo-notifications`) | No | Install-referrer API; SplitKaro never calls it. Harmless; can be removed with `blockedPermissions` if Play asks. |
 | `com.splitkaro.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | `androidx.core` | No | Internal signature permission for the app's own broadcast receivers. |
 | Launcher badge permissions (`com.sec.android.provider.badge.*`, `com.htc.launcher.*`, `com.sonyericsson.home.*`, `com.sonymobile.home.*`, `com.anddoes.launcher.*`, `com.majeur.launcher.*`, `com.huawei.android.launcher.*`, `com.oppo.launcher.*`, `me.everything.badger.*`, `android.permission.READ_APP_BADGE`) | `ShortcutBadger` via `expo-notifications` | No | App-icon badge counts on OEM launchers. The app sets no badge (`shouldSetBadge: false`); harmless. |
-| `SYSTEM_ALERT_WINDOW` | Expo's default template (`src/main`) and the debug manifest | Special (not granted by default) | **Not needed.** ⚖ Recommend `"blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW", "android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"]` under `android` in `app.json` (another agent owns `app.json`; for the lead). Play asks questions about overlay permissions, and the app lock uses an RN `Modal`, not an overlay. |
-| `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion` 32) | Expo's default template | Yes (on Android 12 and older) | **Not needed:** the app reads and writes no files. Block them as above. |
+| `DETECT_SCREEN_CAPTURE` | `expo-screen-capture` | No (normal, install-time) | Required by the module on Android 14+ (it registers a screenshot callback at start; blocking the permission crashes the app). The app doesn't use the screenshot listener. |
+| `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` | Expo's template; `expo-screen-capture` | — | **Blocked** in `app.json` (`android.blockedPermissions`); absent from the release APK. |
 | `ACCESS_LOCAL_NETWORK` | `react-android` (debug) | — | *Debug only* (Metro). |
 | `CHANGE_WIFI_MULTICAST_STATE` | `expo-dev-launcher` | — | *Debug only* (dev-server discovery). |
 
@@ -228,22 +228,11 @@ for text), and `VIEW` for the `splitkaroai://` scheme (deep links from notificat
 2. **UPI ID as "User payment info" / "Payment Info"** rather than "Other financial info".
 3. **WhatsApp phone number / Telegram chat id:** not declared, because only the bots (outside the
    app) collect them.
-4. **App interactions / Product Interaction and Performance Data:** depend on the final Sentry
-   configuration (breadcrumbs, tracing). Whoever set up Sentry must answer; while unsure, declare
-   them (not linked, Analytics).
-5. **Sentry project settings:** turn on *Settings > Security & Privacy > Prevent Storing of IP
-   Addresses* and keep *Data Scrubber* on, so the "no identity" statement holds on the server side
-   too. Note Sentry's data region (US or EU) in the policy if asked.
-6. **Gemini API tier (important):** on the **free** tier, Google's Gemini API terms allow Google to
-   use submitted prompts to improve its products (with human review). Then Google is not purely a
-   service provider for that text, and Play's "shared" answer for user-generated content and
-   financial info would arguably be **Yes**. Check whether the `GEMINI_API_KEY` project has billing
-   enabled (paid tier: prompts are not used for training). If it stays free, either declare those
-   two types as shared with Google (purpose: App functionality) or move to the paid tier. The privacy
-   page says Google's Gemini API terms apply, without promising either way.
+4. **App interactions:** settled: declared (breadcrumbs on, tracing off). Product Interaction on Apple likewise; no Performance Data (tracing is off).
+5. **Sentry project settings: done 2026-11-14.** Org `splitkaro-le`, project `react-native`, US region (`ingest.us.sentry.io`). *Prevent Storing of IP Addresses*, *Require Data Scrubber* and *Require Using Default Scrubbers* are on.
+6. **Gemini API tier: decided 2026-11-14, free tier (no billing).** Expense text and monthly totals are declared as **shared** with Google, and the privacy page says Google may use them to improve its products. Moving the key to a billing-enabled project would allow declaring Gemini as a service provider only; update this file and the privacy page if that happens.
 7. **Diagnostics** declared on top of crash logs, to be safe.
-8. **`SYSTEM_ALERT_WINDOW` and the storage permissions** should be blocked in `app.json`
-   (`android.blockedPermissions`) before the first store build.
-9. **The release manifest** must be dumped from the actual release AAB and compared with §3.1.
+8. **Done:** `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE` and `READ_MEDIA_IMAGES` are blocked (`android.blockedPermissions`). `DETECT_SCREEN_CAPTURE` must **not** be blocked: expo-screen-capture crashes at start on Android 14+ without it.
+9. **Release manifest: checked 2026-11-14** with `aapt dump permissions` on a release APK (see §3.1). Recheck on the first production AAB.
 10. **EAS Update's install id** and any Sentry installation id are declared under Device or other
     IDs (not linked to the account).

@@ -130,7 +130,7 @@ reference-tool and utility categories also fit, and give the same answers).
 
 | Field | Answer | Reason / note |
 |---|---|---|
-| Target age groups | **18 and over** (recommended) | Judgement call. The Terms allow 13+, but a money-and-UPI app is aimed at adults, and choosing 13-17 brings Play's extra teen-audience checks with no benefit. Selecting any group under 13 would put the app under the Families policy, which it is not built for. |
+| Target age groups | **18 and over** (decided by the user, 2026-11-14) | A money-and-UPI app is aimed at adults; 13-17 would bring Play's extra teen-audience checks, and under 13 the Families policy. The Terms and the privacy page's Children section now say 18+ too. |
 | Could the app appeal to children? | No | No characters, games or child-oriented content. |
 | Ads | **No, the app contains no ads** | No ad SDKs; the merged manifest has no `AD_ID` permission (check again on the release AAB, `RELEASE.md` §2.1). |
 | App access | **All or some functionality is restricted** | Everything needs Google sign-in. Give Play's reviewers a dedicated Google test account (see §3, "Reviewer sign-in"). |

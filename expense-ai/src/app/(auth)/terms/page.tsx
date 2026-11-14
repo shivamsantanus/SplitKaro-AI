@@ -30,7 +30,7 @@ const sections = [
     content: [
       {
         subtitle: "",
-        text: "You must be at least 13 years of age to use the Service. By using SplitKaro AI, you represent that you meet this requirement. If you are using the Service on behalf of an organisation, you represent that you have authority to bind that organisation to these terms.",
+        text: "You must be at least 18 years of age to use the Service. By using SplitKaro AI, you represent that you meet this requirement. If you are using the Service on behalf of an organisation, you represent that you have authority to bind that organisation to these terms.",
       },
     ],
   },
@@ -168,7 +168,7 @@ export default function TermsPage() {
               Terms of Service
             </h1>
             <p className="mt-3 text-sm text-slate-500">
-              Effective date: October 25, 2026
+              Effective date: November 14, 2026
             </p>
             <p className="mt-4 text-sm sm:text-base text-slate-600 leading-relaxed">
               Please read these Terms of Service carefully before using SplitKaro AI.
