@@ -474,7 +474,7 @@ async function scanKeys(redis: AppRedisClient, pattern: string): Promise<string[
 // the deletion is committed, and whatever is missed expires by TTL (at most a day).
 async function clearPersonalRedis(account: LockedAccount) {
   const userId = account.id;
-  const keys = ["users-find", "add-member", "ai-parse", "ai-parse-day", "ai-insights", "account-delete"].map(
+  const keys = ["users-find", "add-member", "ai-parse", "ai-parse-day", "ai-insights", "account-delete", "account-check"].map(
     (bucket) => `ratelimit:${bucket}:${userId}`
   );
   if (account.telegramChatId) {
@@ -528,13 +528,32 @@ async function fanOut(outcome: DeletionOutcome) {
   }
 }
 
+async function unlockedPass(userId: string) {
+  const accountIds = await sameAccountIds(prisma, userId);
+  const groupIds = await involvedGroupIds(prisma, accountIds);
+  return { accountIds, groupIds, plan: await planDeletion(prisma, accountIds, groupIds) };
+}
+
+export type AccountDeletionCheck = { allowed: boolean; groups: UnsettledGroup[]; hasIndividualBalances: boolean };
+
+// Read only. It is exactly the DELETE's first pass, so the two never disagree; a balance that changes
+// in between is caught by the DELETE's locked pass (409).
+export async function checkAccountDeletion(userId: string): Promise<AccountDeletionCheck> {
+  const { plan } = await unlockedPass(userId);
+  return {
+    allowed: plan.unsettled.length === 0 && !plan.hasIndividualBalances,
+    groups: plan.unsettled,
+    hasIndividualBalances: plan.hasIndividualBalances,
+  };
+}
+
 // Anonymises the account (with any legacy row of the same address) in one transaction, only while
 // every balance is settled. The unlocked first pass answers a refusal without taking any lock; the
 // locked pass checks everything again.
 export async function deleteAccount(userId: string): Promise<void> {
-  let accountIds = await sameAccountIds(prisma, userId);
-  let groupIds = await involvedGroupIds(prisma, accountIds);
-  assertSettled(await planDeletion(prisma, accountIds, groupIds));
+  const first = await unlockedPass(userId);
+  assertSettled(first.plan);
+  let { accountIds, groupIds } = first;
 
   for (let pass = 1; ; pass++) {
     let outcome: DeletionOutcome;

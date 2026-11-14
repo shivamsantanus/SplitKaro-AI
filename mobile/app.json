@@ -100,10 +100,13 @@
         "@sentry/react-native/expo",
         {
           "url": "https://sentry.io/",
-          "note": "Org and project come from SENTRY_ORG/SENTRY_PROJECT, the token from SENTRY_AUTH_TOKEN (EAS secret). See README section 15."
+          "organization": "splitkaro-le",
+          "project": "react-native",
+          "note": "The upload token comes from SENTRY_AUTH_TOKEN (EAS secret). See README section 15."
         }
       ],
       "./plugins/with-sentry-upload-needs-token",
+      "./plugins/with-updates-no-delay-load",
       [
         "expo-build-properties",
         {

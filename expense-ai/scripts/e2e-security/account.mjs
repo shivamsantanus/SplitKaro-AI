@@ -42,6 +42,20 @@ export default async function run() {
   check("...each group only id, isMember, name", groupKeys === "id,isMember,name", groupKeys);
   check("...and nothing about the other member (name, email, UPI ID)", ![B.email, victimUpi, `Victim ${RUN}`, B.id].some((s) => refused.text.includes(s)));
 
+  // GET /api/me/deletion has no id parameter: query strings never pick the account, only the session does.
+  const C = await makeUser("acct-bystander");
+  const probe = await call(`/api/me/deletion?userId=${B.id}&id=${B.id}&email=${encodeURIComponent(B.email)}`, { bearer: C.token });
+  check("deletion check with another user's id/email in the query answers for the caller only", probe.status === 200 &&
+    JSON.stringify(probe.json) === JSON.stringify({ allowed: true, groups: [], hasIndividualBalances: false }), show(probe));
+  const own = await call("/api/me/deletion", { bearer: A.token });
+  check("...the caller's own answer has only allowed, groups, hasIndividualBalances; groups only id, isMember, name",
+    own.status === 200 && own.json?.allowed === false && Object.keys(own.json).sort().join(",") === "allowed,groups,hasIndividualBalances" &&
+    own.json.groups.map((group) => Object.keys(group).sort().join(",")).join(";") === "id,isMember,name", show(own));
+  check("...and nothing about the other member (name, email, UPI ID, id)", ![B.email, victimUpi, `Victim ${RUN}`, B.id].some((s) => own.text.includes(s)));
+  const writes = await Promise.all(["POST", "PUT", "PATCH", "DELETE"].map((method) => call("/api/me/deletion", { method, bearer: A.token, body: { confirm: true } })));
+  check("...other methods on it -> 405, and the account is untouched", writes.every((w) => w.status === 405) &&
+    row(A.id).startsWith(`${A.email.split("@")[0]}|${A.email}|`), writes.map((w) => w.status).join(","));
+
   await call("/api/settlements", { method: "POST", bearer: A.token, body: { groupId: g, amount: 30, payerId: A.id, receiverId: B.id } });
   // Ids or emails in the body never pick the account: only the session does.
   const res = await call("/api/me", { method: "DELETE", bearer: A.token, body: { confirm: true, userId: B.id, id: B.id, email: B.email } });

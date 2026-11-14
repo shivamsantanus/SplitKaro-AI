@@ -21,6 +21,7 @@ import { Sheet } from '@/components/ui/sheet';
 import { Text } from '@/components/ui/text';
 import {
   accountUnsettled,
+  useAccountDeletionCheck,
   useDeleteAccount,
   useSignOutEverywhere,
   useUpdateMe,
@@ -291,37 +292,46 @@ function deletionErrorMessage(error: unknown, t: Translate) {
   return errorMessage(error, t);
 }
 
-const DELETION_POINTS = [
-  { key: 'mobile.account.pointName', sf: 'person', md: 'person' },
-  { key: 'mobile.account.pointData', sf: 'trash', md: 'delete' },
-  { key: 'mobile.account.pointGroups', sf: 'rectangle.portrait.and.arrow.right', md: 'logout' },
-] as const;
-
-// Both app stores require in-app deletion. The server anonymises the account, and only while every balance is ₹0;
-// on success the hook signs this device out and the login screen says why.
+// Both app stores require in-app deletion. The server anonymises the account only while every balance is settled,
+// so the tap asks first and the sheet either says what to settle or confirms; on success the hook signs this
+// device out and the login screen says why.
 function DeleteAccount() {
   const { t } = useLanguage();
-  const { colors } = useTheme();
+  const check = useAccountDeletionCheck();
   const deletion = useDeleteAccount();
   const [open, setOpen] = useState(false);
+  const [unsettled, setUnsettled] = useState<AccountUnsettled | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [lockProblem, setLockProblem] = useState<TranslationKey | null>(null);
-  // State lands a render later, so without this a quick double tap could send the request twice.
+  // State lands a render later, so without these a quick double tap could send a request twice.
+  const checking = useRef(false);
   const busy = useRef(false);
   const working = verifying || deletion.isPending;
-  const unsettled = accountUnsettled(deletion.error);
   const problem = lockProblem
     ? t(lockProblem)
-    : deletion.isError && !unsettled
+    : deletion.isError && !accountUnsettled(deletion.error)
       ? deletionErrorMessage(deletion.error, t)
       : null;
+  const outsideProblem = problem ?? (check.isError ? errorMessage(check.error, t) : null);
 
-  const start = () => {
-    if (!busy.current) {
-      deletion.reset();
-      setLockProblem(null);
+  const start = async () => {
+    if (checking.current) return;
+    // A deletion still in flight after the sheet was swiped away: just show it again.
+    if (busy.current) {
+      setOpen(true);
+      return;
     }
-    setOpen(true);
+    checking.current = true;
+    deletion.reset();
+    setLockProblem(null);
+    try {
+      setUnsettled(await check.mutateAsync());
+      setOpen(true);
+    } catch {
+      // Shown under the button; a session or account that is gone signs out in the hook.
+    } finally {
+      checking.current = false;
+    }
   };
 
   const confirm = async () => {
@@ -340,8 +350,12 @@ function DeleteAccount() {
     try {
       await deletion.mutateAsync();
     } catch (error) {
-      // The open balances are listed on the Me tab itself, where each one can be opened.
-      if (accountUnsettled(error)) setOpen(false);
+      // A balance changed since the check: the same sheet now says what to settle.
+      const raced = accountUnsettled(error);
+      if (raced) {
+        setUnsettled(raced);
+        setOpen(true);
+      }
     } finally {
       busy.current = false;
     }
@@ -349,46 +363,59 @@ function DeleteAccount() {
 
   return (
     <>
-      <Button testID="me-delete-account" title={t('mobile.account.deleteAccount')} variant="dangerGhost" onPress={start} />
+      <Button
+        testID="me-delete-account"
+        title={t('mobile.account.deleteAccount')}
+        variant="dangerGhost"
+        loading={check.isPending}
+        onPress={() => void start()}
+      />
       <Text variant="caption" tone="muted" align="center">
         {t('mobile.account.deleteHint')}
       </Text>
-      {unsettled ? <AccountUnsettledCard unsettled={unsettled} /> : null}
-      {!open && problem ? (
+      {!open && outsideProblem ? (
         <Text variant="caption" tone="danger" testID="me-delete-account-error">
-          {problem}
+          {outsideProblem}
         </Text>
       ) : null}
-      <Sheet testID="me-delete-account-sheet" visible={open} onClose={() => setOpen(false)} title={t('mobile.account.confirmTitle')}>
-        <Text>{t('mobile.account.confirmIntro')}</Text>
-        {DELETION_POINTS.map(({ key, sf, md }) => (
-          <View key={key} style={styles.point}>
-            <Icon sf={sf} md={md} size={18} color={colors.textSecondary} />
-            <Text tone="secondary" style={styles.flex}>
-              {t(key)}
-            </Text>
-          </View>
-        ))}
-        {problem ? (
-          <Text variant="caption" tone="danger" testID="me-delete-account-sheet-error">
-            {problem}
-          </Text>
-        ) : null}
+      <Sheet
+        testID="me-delete-account-sheet"
+        visible={open}
+        onClose={() => setOpen(false)}
+        title={t(unsettled ? 'mobile.account.unsettledTitle' : 'mobile.account.confirmTitle')}>
+        {unsettled ? (
+          <UnsettledList unsettled={unsettled} onLeave={() => setOpen(false)} />
+        ) : (
+          <>
+            <Text>{t('mobile.account.confirmIntro')}</Text>
+            <Text tone="secondary">{t('mobile.account.confirmEffect')}</Text>
+            {problem ? (
+              <Text variant="caption" tone="danger" testID="me-delete-account-sheet-error">
+                {problem}
+              </Text>
+            ) : null}
+            <Button
+              testID="me-delete-account-confirm"
+              title={deletion.isPending ? t('mobile.account.deleting') : t('mobile.account.confirm')}
+              variant="danger"
+              loading={working}
+              onPress={() => void confirm()}
+            />
+          </>
+        )}
         <Button
-          testID="me-delete-account-confirm"
-          title={deletion.isPending ? t('mobile.account.deleting') : t('mobile.account.confirm')}
-          variant="danger"
-          loading={working}
-          onPress={() => void confirm()}
+          testID="me-delete-account-cancel"
+          title={t(unsettled ? 'common.close' : 'common.cancel')}
+          variant="secondary"
+          onPress={() => setOpen(false)}
         />
-        <Button testID="me-delete-account-cancel" title={t('common.cancel')} variant="secondary" onPress={() => setOpen(false)} />
       </Sheet>
     </>
   );
 }
 
-// 409 ACCOUNT_UNSETTLED: nothing was deleted. Each group opens; individual balances live under Groups › People.
-function AccountUnsettledCard({ unsettled }: { unsettled: AccountUnsettled }) {
+// Nothing can be deleted yet. Each group opens; individual balances live under Groups › People.
+function UnsettledList({ unsettled, onLeave }: { unsettled: AccountUnsettled; onLeave: () => void }) {
   const { t } = useLanguage();
   const known = useGroups(false).data;
   const open = (
@@ -398,16 +425,8 @@ function AccountUnsettledCard({ unsettled }: { unsettled: AccountUnsettled }) {
   );
 
   return (
-    <Card testID="me-delete-account-unsettled">
-      <Text variant="bodyStrong">{t('mobile.account.unsettledTitle')}</Text>
-      <Text variant="caption" tone="secondary">
-        {t('mobile.account.unsettledMessage')}
-      </Text>
-      {unsettled.groups.length > 0 && (
-        <Text variant="label" tone="secondary">
-          {t('mobile.account.unsettledGroups')}
-        </Text>
-      )}
+    <View testID="me-delete-account-unsettled" style={styles.unsettled}>
+      <Text tone="secondary">{t('mobile.account.unsettledMessage')}</Text>
       {unsettled.groups.map((group) => (
         <ListItem
           key={group.id}
@@ -417,7 +436,10 @@ function AccountUnsettledCard({ unsettled }: { unsettled: AccountUnsettled }) {
           subtitle={group.isMember ? undefined : t('mobile.account.leftGroupHint')}
           onPress={
             group.isMember
-              ? () => router.push({ pathname: '/group/[groupId]', params: { groupId: group.id } })
+              ? () => {
+                  onLeave();
+                  router.push({ pathname: '/group/[groupId]', params: { groupId: group.id } });
+                }
               : undefined
           }
           trailing={group.isMember ? open : undefined}
@@ -428,12 +450,15 @@ function AccountUnsettledCard({ unsettled }: { unsettled: AccountUnsettled }) {
           testID="me-unsettled-individual"
           title={t('mobile.account.individualBalances')}
           subtitle={t('mobile.account.individualHint')}
-          // A fresh `at` per tap, so Groups switches to People even if it already has this request.
-          onPress={() => router.navigate({ pathname: '/groups', params: { segment: 'people', at: String(Date.now()) } })}
+          onPress={() => {
+            onLeave();
+            // A fresh `at` per tap, so Groups switches to People even if it already has this request.
+            router.navigate({ pathname: '/groups', params: { segment: 'people', at: String(Date.now()) } });
+          }}
           trailing={open}
         />
       )}
-    </Card>
+    </View>
   );
 }
 
@@ -659,7 +684,7 @@ const styles = StyleSheet.create({
   },
   editor: { gap: Spacing.two },
   editorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
-  point: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two },
+  unsettled: { gap: Spacing.two },
   swatches: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.three },
   swatch: { width: 40, height: 40, borderRadius: Radius.pill, borderWidth: 3, alignItems: 'center', justifyContent: 'center' },
 });

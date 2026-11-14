@@ -31,6 +31,19 @@ const userRow = (id) =>
   sql(`select name, email, coalesce("upiId",'<null>'), coalesce(password,'<null>'), coalesce("telegramChatId",'<null>'), coalesce("whatsappPhone",'<null>'), "isPlaceholder" from "User" where id=${q(id)}`);
 const isMember = (g, uid) => num(`select count(*) from "GroupMember" where "groupId"=${q(g)} and "userId"=${q(uid)}`) === 1;
 const groupExists = (g) => num(`select count(*) from "Group" where id=${q(g)}`) === 1;
+const checkDeletion = (u) => call("/api/me/deletion", { bearer: u.token });
+// GET /api/me/deletion answers what the DELETE's first pass would: the 409's groups and flag, in order.
+const sameAsRefusal = (chk, refusal) => chk.status === 200 && chk.json?.allowed === false && refusal.status === 409 &&
+  JSON.stringify(chk.json.groups) === JSON.stringify(refusal.json?.groups) && chk.json.hasIndividualBalances === refusal.json?.hasIndividualBalances;
+// Every table the deletion writes, plus the people's own rows: a read-only check must leave all of it as it was.
+const dbFingerprint = (ids) => {
+  const list = ids.map(q).join(",");
+  const counts = ["User", "Group", "GroupMember", "Expense", "ExpenseSplit", "Settlement", "Activity", "PersonalTransaction", "MobileSession", "DeviceToken"]
+    .map((t) => `(select count(*) from "${t}")`).join("||','||");
+  return sql(`select ${counts}||','||(select md5(string_agg(u::text, '|' order by u.id)) from "User" u where id in (${list}))||','||` +
+    `(select md5(coalesce(string_agg(m::text, '|' order by m.id), '')) from "GroupMember" m where "userId" in (${list}))||','||` +
+    `(select md5(coalesce(string_agg(a.id, '|' order by a.id), '')) from "Activity" a where "userId" in (${list}))`);
+};
 
 async function waitUntil(fn, timeoutMs, stepMs = 100) {
   const end = Date.now() + timeoutMs;
@@ -138,6 +151,12 @@ async function authAndBody() {
   const A = await user("auth");
   check("no auth -> 401", (await call("/api/me", { method: "DELETE", body: { confirm: true } })).status === 401);
   check("garbage bearer -> 401", (await call("/api/me", { method: "DELETE", bearer: "junk", body: { confirm: true } })).status === 401);
+  const noAuthCheck = await call("/api/me/deletion");
+  check("deletion check: no auth -> 401 {message}", noAuthCheck.status === 401 && noAuthCheck.json?.message === "Unauthorized", show(noAuthCheck));
+  check("deletion check: garbage bearer -> 401", (await call("/api/me/deletion", { bearer: "junk" })).status === 401);
+  const emptyCheck = await checkDeletion(A);
+  check("deletion check: empty account -> 200 exactly {allowed:true, groups:[], hasIndividualBalances:false}",
+    emptyCheck.status === 200 && JSON.stringify(emptyCheck.json) === JSON.stringify({ allowed: true, groups: [], hasIndividualBalances: false }), show(emptyCheck));
   const bad = [
     ["no body", {}],
     ["empty object", { body: {} }],
@@ -161,13 +180,18 @@ async function authAndBody() {
   const res = await deleteAccount(A);
   check("empty account -> 200 {message: 'Account deleted'}", res.status === 200 && res.json?.message === "Account deleted", show(res));
   check("...a second call with the same token -> 401", (await deleteAccount(A)).status === 401);
+  check("...and the deletion check with it -> 401", (await checkDeletion(A)).status === 401);
 
   const viaCookie = await user("cookie");
   const cookie = await webCookie(viaCookie);
+  const cookieCheck = await call("/api/me/deletion", { cookie });
+  check("deletion check with a cookie session -> 200 allowed", cookieCheck.status === 200 && cookieCheck.json?.allowed === true, show(cookieCheck));
   const res2 = await call("/api/me", { method: "DELETE", cookie, body: { confirm: true } });
   check("cookie session can delete -> 200", res2.status === 200, show(res2));
   check("...the old cookie then resolves to no user (GET /api/me 404)", (await call("/api/me", { cookie })).status === 404);
   check("...and DELETE again with it -> 404", (await call("/api/me", { method: "DELETE", cookie, body: { confirm: true } })).status === 404);
+  const goneCheck = await call("/api/me/deletion", { cookie });
+  check("...and the deletion check with it -> 404 {message: 'User not found'}", goneCheck.status === 404 && goneCheck.json?.message === "User not found", show(goneCheck));
   check("...cookie-deleted row is anonymised", userRow(viaCookie.id).startsWith(`${DELETED}|deleted-${viaCookie.id}@deleted.invalid|`), userRow(viaCookie.id));
 }
 
@@ -222,8 +246,15 @@ async function fullScenario() {
   check("individual setup", [i1, i2, i3, i4, pt].every((r) => r.status === 201) && g1 && g2 && g3,
     [i1, i2, i3, i4, pt].map(show).join(" / "));
 
+  const fingerprint = dbFingerprint([A.id, B.id, C.id, D.id]);
+  const chk = await checkDeletion(A);
+  const chkCookie = await call("/api/me/deletion", { cookie: await webCookie({ ...A, name: ownerName }) });
+  check("deletion check changes nothing in the DB", dbFingerprint([A.id, B.id, C.id, D.id]) === fingerprint);
   let res = await deleteAccount(A);
   const groupIds = (res.json?.groups ?? []).map((g) => g.id).sort();
+  check("deletion check: unsettled -> allowed:false with the 409's groups and hasIndividualBalances", sameAsRefusal(chk, res), `${show(chk)} / ${show(res)}`);
+  check("...the same answer through a cookie session", chkCookie.status === 200 && chkCookie.text === chk.text, show(chkCookie));
+  check("...the body is only allowed, groups, hasIndividualBalances", Object.keys(chk.json ?? {}).sort().join(",") === "allowed,groups,hasIndividualBalances");
   check("unsettled -> 409 ACCOUNT_UNSETTLED", res.status === 409 && res.json?.code === "ACCOUNT_UNSETTLED" && res.json?.message === UNSETTLED, show(res));
   check("...groups are exactly G1 and the former-member G5", JSON.stringify(groupIds) === JSON.stringify([G1, G5].sort()), JSON.stringify(res.json?.groups));
   check("...G1 is a member group, G5 is not", res.json?.groups?.find((g) => g.id === G1)?.isMember === true &&
@@ -234,7 +265,10 @@ async function fullScenario() {
   // Settle the groups only: individual balances still block.
   const p1 = await settle(A, G1, 50, A.id, B.id);
   const p5 = await settle(B, G5, 20, A.id, B.id);
+  const chk2 = await checkDeletion(A);
   res = await deleteAccount(A);
+  check("deletion check: groups settled -> allowed:false, groups [], hasIndividualBalances (same as the 409)", sameAsRefusal(chk2, res) &&
+    chk2.json.groups.length === 0 && chk2.json.hasIndividualBalances === true, `${show(chk2)} / ${show(res)}`);
   check("groups settled -> still 409 with groups [] and hasIndividualBalances", res.status === 409 && p1.status === 201 && p5.status === 201 &&
     Array.isArray(res.json?.groups) && res.json.groups.length === 0 && res.json?.hasIndividualBalances === true, `${show(p1)} ${show(p5)} ${show(res)}`);
 
@@ -243,6 +277,12 @@ async function fullScenario() {
   res = await deleteAccount(A);
   check("A-C settled, C still owes A's guest -> 409 hasIndividualBalances", p6.status === 201 && res.status === 409 && res.json?.hasIndividualBalances === true, show(res));
   const delI4 = await del(A, `/api/expenses/${i4.json.id}`);
+  const settledFingerprint = dbFingerprint([A.id, B.id, C.id, D.id]);
+  const chk3 = await checkDeletion(A);
+  check("deletion check: everything settled -> allowed:true, groups [], hasIndividualBalances false",
+    chk3.status === 200 && JSON.stringify(chk3.json) === JSON.stringify({ allowed: true, groups: [], hasIndividualBalances: false }), show(chk3));
+  check("...and an allowed check deletes nothing either", dbFingerprint([A.id, B.id, C.id, D.id]) === settledFingerprint &&
+    userRow(A.id).startsWith(`${ownerName}|${A.email}|`) && isMember(G2, A.id) && groupExists(G4));
   res = await deleteAccount(A);
   // Leftover: only A's private guests owe A (G4's guest, g1's 40): none of that blocks.
   check("...after A removes that payment: nothing blocks (409 gone)", delI4.status === 200 && res.status !== 409, show(res));
@@ -634,7 +674,10 @@ async function legacyDuplicates() {
   sql(`insert into "PersonalTransaction" (id, description, amount, "transactionDate", "createdAt", "updatedAt", "ownerId") values (${q(randomUUID())}, 'legacy pt', 5, now(), now(), now(), ${q(L.id)})`);
   check("legacy duplicate setup", owe.status === 201 && decoyLogin.status === 200 && decoy.id !== W.id, `${owe.status} ${decoyLogin.status}`);
 
+  const legacyCheck = await checkDeletion(A);
   let res = await deleteAccount(A);
+  check("deletion check counts the legacy mixed-case row: allowed:false naming its group, same as the 409",
+    sameAsRefusal(legacyCheck, res) && legacyCheck.json.groups.length === 1 && legacyCheck.json.groups[0].id === GL, `${show(legacyCheck)} / ${show(res)}`);
   check("a balance on the legacy mixed-case row blocks -> 409 ACCOUNT_UNSETTLED naming its group",
     res.status === 409 && res.json?.code === "ACCOUNT_UNSETTLED" && res.json?.groups?.length === 1 && res.json.groups[0].id === GL && res.json.groups[0].isMember === true, show(res));
   check("...neither row changed", userRow(A.id).startsWith(`Dup Main ${RUN}|${A.email}|`) && userRow(L.id).startsWith(`Dup Legacy ${RUN}|${legacyEmail}|`));
@@ -694,8 +737,24 @@ async function emailScrub() {
   check("no activity row anywhere still holds the address", num(`select count(*) from "Activity" where id <> ${q(rows.longer)} and (strpos(lower(message), ${q(A.email)}) > 0 or strpos(lower(coalesce(metadata::text, '')), ${q(A.email)}) > 0)`) === 0);
 }
 
+// The check has its own bucket (30 per 10 minutes), apart from the DELETE's.
+async function checkRateLimit() {
+  const A = await user("chkrl");
+  const statuses = [];
+  for (let i = 0; i < 31; i++) statuses.push((await checkDeletion(A)).status);
+  check("deletion check: 30 per 10 minutes, the 31st -> 429", statuses.slice(0, 30).every((s) => s === 200) && statuses[30] === 429, statuses.join(","));
+  const limited = await checkDeletion(A);
+  check("...429 body is {message}", limited.status === 429 && typeof limited.json?.message === "string" && Object.keys(limited.json).length === 1, show(limited));
+  const ttl = await (await redis()).ttl(`ratelimit:account-check:${A.id}`);
+  check("...the window is 10 minutes", ttl > 540 && ttl <= 600, String(ttl));
+  const res = await deleteAccount(A);
+  check("...DELETE /api/me keeps its own budget -> 200", res.status === 200, show(res));
+  check("...and the deletion clears the check's counter", (await (await redis()).exists(`ratelimit:account-check:${A.id}`)) === 0);
+}
+
 export default async function run() {
   await authAndBody();
+  await checkRateLimit();
   const state = await fullScenario();
   await scenarioFinal(state);
   await deletionEffects();

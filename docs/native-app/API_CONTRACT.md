@@ -119,7 +119,7 @@ Five domain reports were merged into this file. Where they disagreed, the route 
 | 409 | `GROUP_UNSETTLED`, `FORMER_MEMBER_BALANCES`, `EXPENSE_HAS_FORMER_MEMBER`, `IDEMPOTENCY_IN_PROGRESS`, `ACCOUNT_UNSETTLED`, `PARTICIPANT_DELETED`; bot link: the chat or number is already linked to another account |
 | 410 | Bot link: the token expired or was already used |
 | 422 | `POST /api/personal/parse` found nothing; `IDEMPOTENCY_KEY_REUSED` |
-| 429 | Rate limits: auth sign-in (30 per 60 s per IP), the Google nonce endpoint (its own 30 per 60 s per IP), add by email (30 per hour per user), `/api/users/find` (20 per minute per user), AI parse (20 per 60 s and 300 per day per user, shared with the bots), insights (30 AI calls per hour per user), `DELETE /api/me` (10 attempts per 10 minutes per user) |
+| 429 | Rate limits: auth sign-in (30 per 60 s per IP), the Google nonce endpoint (its own 30 per 60 s per IP), add by email (30 per hour per user), `/api/users/find` (20 per minute per user), AI parse (20 per 60 s and 300 per day per user, shared with the bots), insights (30 AI calls per hour per user), `DELETE /api/me` (10 attempts per 10 minutes per user), `GET /api/me/deletion` (its own 30 per 10 minutes per user) |
 | 500 | `Something went wrong`: an internal failure. A malformed body and a Redis outage no longer reach this. |
 | 503 | `The server is busy, please try again` with `Retry-After: 1` (any DB route, see above). `POST /api/mobile/auth/google`: Google's keys unreachable, or Redis unavailable while recording the nonce. Bot link: Redis unavailable. |
 
@@ -311,6 +311,7 @@ One set of rules for every expense, settlement, personal-transaction, group-name
 | DELETE | `/api/mobile/push-token` | Stop pushes to this install | 204 | Optional `{token}`; without it, this session's token |
 | GET | `/api/me` | Profile | 200 `MeProfile` | |
 | PUT | `/api/me` | Edit name / UPI ID | 200 `MeProfile` | On a change: clears others' caches, `PROFILE_UPDATED` / `MEMBER_UPDATED` |
+| GET | `/api/me/deletion` | Can the account be deleted now? (Phase 11) | 200 `{allowed, groups, hasIndividualBalances}` | Read only; same answer as `DELETE /api/me`'s first pass; 30 per 10 min |
 | DELETE | `/api/me` | Delete (anonymise) your account (Phase 11) | 200 `{message}` | Body exactly `{confirm:true}`; 409 `ACCOUNT_UNSETTLED` while any balance is open; ends every session |
 | GET | `/api/friends` | People you share groups or payments with | 200 `Friend[]` | Cached 300 s |
 | GET | `/api/users/find?email=` | Look up a registered user | 200 `UserNameRef` | 20/min/user; rejects yourself |
@@ -505,7 +506,18 @@ Each entry gives errors **in the order the server checks them**. "Invalid reques
   - **After the commit:** `MEMBER_LEFT` on each `group:<gid>` left and on `user:<you>`; `GROUP_DELETED` on each deleted group's channel and on `user:<you>`; `MEMBER_ROLE_UPDATED` on `user:<promoted>`; then the `PUT /api/me` name-change fan-out (`MEMBER_UPDATED` / `PROFILE_UPDATED`), so others see `Deleted user`. No push notification. Your caches, rate-limit counters, idempotency records, personal summary and insights caches and pending bot drafts are deleted from Redis.
 - **Afterwards,** anything that would give the deleted account a balance again is refused: a new individual expense or payment naming it is 400 `One or more participants no longer exist`; editing or deleting an individual expense, or undoing any payment, that names it is 409 `PARTICIPANT_DELETED`; group expenses that name it were already blocked (`EXPENSE_HAS_FORMER_MEMBER`: it is a former member everywhere). A racing write either commits first (and the deletion answers 409) or waits for the deletion and is refused.
 - **Your own requests racing the deletion** (one found your row just before it committed) wait for it and write nothing: `PUT /api/me`, `POST /api/groups`, personal transactions (app, web and bots), `POST /api/solo/guests` answer 404 `User not found`; an app sign-in answers 401 `Session expired, please sign in again`. A group you created just before the deletion locked your row is found under the lock and deleted with the account.
-- **Client:** on 200, sign out locally (no logout call: the session is already gone). Treat 404 `User not found` from this route as "already deleted". Show `groups` as links only where `isMember` is true.
+- **Client:** on 200, sign out locally (no logout call: the session is already gone). Treat 404 `User not found` from this route as "already deleted". Show `groups` as links only where `isMember` is true. Ask `GET /api/me/deletion` first and only offer the destructive button when it says `allowed`; a 409 here is then a race (a balance changed in between) and is shown the same way.
+
+**`GET /api/me/deletion`** (`me/deletion/route.ts`, `checkAccountDeletion` in `src/lib/account-deletion-service.ts`, Phase 11)
+- Whether `DELETE /api/me` would be refused for open balances, so a client can say so **before** asking for confirmation. Read only: it never writes to the DB, publishes or clears caches (only its rate-limit counter moves).
+- **Checks, in order:**
+  1. 401 (bearer or cookie).
+  2. 404 `User not found`: no user row for the session (e.g. a cookie of an account already deleted; a deleted account's bearer token gets 401 first, §1.2).
+  3. 429 `Too many attempts, try again in a few minutes`: 30 checks per 10 minutes per user, a bucket of its own (`ratelimit:account-check:<uid>`), so checking never uses up the `DELETE`'s attempts. Fails open on a Redis outage, like every rate limit.
+- **200:** `{ "allowed": boolean, "groups": [{ id, name, isMember }], "hasIndividualBalances": boolean }`. `allowed` is `groups.length === 0 && !hasIndividualBalances`. It is computed by exactly the unlocked first pass the `DELETE` starts with (the same rows of the person, legacy duplicates included, the same groups and the same rules), so `groups` and `hasIndividualBalances` are what a `DELETE` sent now would put in its 409 body, in the same order (by name).
+- There is no id parameter: query strings and bodies are ignored, the session alone picks the account.
+- `allowed: true` is not a promise: the `DELETE` checks again under locks and may still answer 409 if a balance changed in between.
+- **Older servers** don't have this route: Next answers 404 (no JSON `User not found` message) or 405. Clients then fall back to the confirmation and let the `DELETE` decide.
 
 **`GET /api/friends`** (`src/app/api/friends/route.ts`)
 - **200:** `Array<{ id, name: string|null, email, isPlaceholder?: false }>`.
@@ -1415,6 +1427,7 @@ On mobile:
 | Personal create, edit, delete, batch | `["personal"]`, `["analytics","overview"]` |
 | `PUT /api/me` | `["me"]`; update the local auth user (group-mates get `MEMBER_UPDATED`) |
 | `DELETE /api/me` | 200: sign out (web: `signOut({ callbackUrl: "/" })`); 409: nothing to invalidate |
+| `GET /api/me/deletion` | Not cached: asked fresh on each tap of "Delete account" (a mutation-style call, never a stored query) |
 
 ---
 

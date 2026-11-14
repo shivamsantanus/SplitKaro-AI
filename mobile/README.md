@@ -452,25 +452,34 @@ screen gives admins "Make admin" (not for guests) and "Remove".
 
 ### Account deletion (Phase 11)
 
-Both stores require it. **Delete account** sits at the bottom of the Me tab (danger colour, not the accent) and opens
-a sheet that says what happens: the name becomes "Deleted user", email, UPI ID and bot links are wiped, personal
-transactions are deleted, the user leaves every group and every session ends; other people's history stays; it can't
-be undone. The confirm button calls `DELETE /api/me` with `{"confirm": true}` (`useDeleteAccount`).
+Both stores require it. **Delete account** sits at the bottom of the Me tab (danger colour, not the accent). A tap
+first asks `GET /api/me/deletion` (`useAccountDeletionCheck`, a mutation so every tap asks afresh; the button shows
+a spinner, no fingerprint yet), then one sheet opens in one of two views:
 
-- **App lock on:** the phone's owner confirms first (`confirmOwnerIfLocked` in `src/security/app-lock.tsx`). With no
-  screen lock left on the phone it goes ahead, as turning the lock off does.
-- **409 `ACCOUNT_UNSETTLED`:** nothing is deleted. The sheet closes and a card on the Me tab lists each unsettled group
-  (tap opens it) and, with `hasIndividualBalances`, a row that opens Groups › People (`/groups?segment=people&at=`,
-  `at` new per tap). `ApiError.body` carries the extra fields.
+- **Not allowed** ("Settle up first"): one line, each unsettled group as a row (tap closes the sheet and opens the
+  group; a group the user left, `isMember: false`, isn't tappable and says to ask a member), and, with
+  `hasIndividualBalances`, a row that opens Groups › People (`/groups?segment=people&at=`, `at` new per tap). Only
+  a Close button: nothing destructive is offered.
+- **Allowed** ("Delete your account?"): two short lines (can't be undone; others see "Deleted user", personal data
+  is removed), the red **Delete my account** button and Cancel. The button calls `DELETE /api/me` with
+  `{"confirm": true}` (`useDeleteAccount`).
+
+The copy never says "₹0": on a phone that read as the user's own balance.
+
+- **App lock on:** the phone's owner confirms first (`confirmOwnerIfLocked` in `src/security/app-lock.tsx`), only in
+  the allowed view. With no screen lock left on the phone it goes ahead, as turning the lock off does.
+- **409 `ACCOUNT_UNSETTLED`** (a balance changed between the check and the delete): nothing is deleted, and the same
+  sheet switches to the "Settle up first" view (`ApiError.body` carries the groups).
 - **200:** the server has already ended every session, so the app signs out locally only:
   `signOut({ accountDeleted: true })` runs the normal sign-out (query cache, tokens, pending UPI payment, last
   notification tap, app-lock prompt state, the remembered Google account) but skips the logout call and the offline
   revoke queue. The login screen then shows "Your account has been deleted" until the next sign-in. A realtime
   `reauth: gone` signs out the same way.
-- **Errors:** offline (the mutation runs with `networkMode: 'always'`, so it fails at once instead of waiting to
-  reconnect), 5xx and 429 show a message and change nothing; 405 (a server without the route yet) says it isn't
-  available. A 404 "User not found" counts as deleted; a 401 after the client's refresh-and-retry signs out normally.
-  A ref guards against a double tap sending two requests.
+- **Errors** (check or delete): offline (both run with `networkMode: 'always'`, so they fail at once instead of waiting
+  to reconnect), 5xx and 429 show a message under the button (or in the sheet) and change nothing. A server without
+  the check (404 that isn't the JSON "User not found", or 405) opens the allowed view and lets the `DELETE` decide; a
+  405 from the `DELETE` says deletion isn't available. A 404 "User not found" from either counts as deleted; a 401
+  after the client's refresh-and-retry signs out normally. Refs guard against a double tap sending two requests.
 - **Not handled:** if the response is lost after the server deleted the account, the app shows a network error; the
   next request finds the session gone and signs out without the deletion notice.
 
@@ -534,6 +543,13 @@ Apple account and isn't set up.
 - **Dev builds don't route a tap that cold-starts the app** (it lands on Home): the dev
   launcher restarts the activity and drops the notification. A release build routes it
   (checked on the Redmi in Phase 9). Test cold starts with a local release build (section 15).
+- **expo-updates broke that in release builds (Phase 11), fixed by `plugins/with-updates-no-delay-load.js`.**
+  After the process dies, the task stays in Recents, so a tap recreates `MainActivity` with the old launcher
+  intent and hands the notification over as a *new intent*. expo-updates delays loading the app while it picks
+  the bundle, and expo's `ReactActivityDelegateWrapper.onNewIntent` drops every new intent until loading is ready
+  (still so in expo 58.0.25), so the tap was lost and the app opened on Home. The plugin sets
+  `EX_UPDATES_ANDROID_DELAY_LOAD_APP=false`; a cold-start share or deep link took the same path. **Recheck this
+  after every expo or expo-updates upgrade:** kill the app with `am kill` (not force-stop), send a push, tap it.
 - **Deep links** use the custom scheme: `splitkaroai://group/<id>`. Verified https App Links
   wait for the Play signing key (Phase 11).
 - After changing `app.json` or `google-services.json`, run `npx expo prebuild --clean -p android`
@@ -628,6 +644,9 @@ start-up because `expo-screen-capture` isn't in it.
   `npx expo-updates runtimeversion:resolve --platform android` prints the current one.
 - The app checks on every cold start (`ON_LOAD`) without waiting (`fallbackToCacheTimeout: 0`): it starts
   with what it has, downloads in the background, and runs the new update at the next cold start.
+- Loading isn't delayed for expo-updates (`plugins/with-updates-no-delay-load.js`, see section 13): the bundle is
+  picked on the main thread at start-up. With `fallbackToCacheTimeout: 0` that is a local read, but watch the
+  start-up time and ANRs in Play's Android vitals once the app is in the store.
 - **Publish only with the helper:** `node scripts/eas-update.mjs <preview|production> "<message>"` (add
   `--dry-run` to see what it would do). A plain `eas update` on this PC bundles `.env.local`, which gives an
   update that talks to the local test server. The helper uses the profile's values from `eas.json` and sets

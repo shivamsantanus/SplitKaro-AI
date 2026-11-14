@@ -279,6 +279,16 @@ export interface DeleteAccountRequest {
 
 export type DeleteAccountResponse = MessageResponse;
 
+// GET /api/me/deletion (Phase 11). Bearer or cookie; read only. Errors: 401, 404 (no user), 429 (its own 30
+// per 10 minutes), 500. The same first pass as DELETE /api/me: when allowed is false, groups and
+// hasIndividualBalances are what the DELETE's 409 would carry. allowed true can still turn into a 409 (a race).
+// An older server without the route answers 404 (not "User not found") or 405: fall back to the DELETE.
+export interface AccountDeletionCheck {
+  allowed: boolean;
+  groups: UnsettledAccountGroup[];
+  hasIndividualBalances: boolean;
+}
+
 export interface UnsettledAccountGroup {
   id: UUID;
   name: string;
@@ -1397,6 +1407,7 @@ export interface ApiEndpoints {
 
   "GET /api/me": { response: MeProfile };
   "PUT /api/me": { body: UpdateMeRequest; response: UpdateMeResponse };
+  "GET /api/me/deletion": { response: AccountDeletionCheck };
   "DELETE /api/me": { body: DeleteAccountRequest; response: DeleteAccountResponse };
   "GET /api/friends": { response: FriendsResponse };
   "GET /api/users/find": { query: FindUserQuery; response: FindUserResponse };

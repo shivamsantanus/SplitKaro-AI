@@ -18,7 +18,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://splitkaro.tristech.in",
-        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com"
+        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com",
+        "EXPO_PUBLIC_SENTRY_DSN": "https://9bac5d7e260ea027f342d5ae954c055b@o4512428998197248.ingest.us.sentry.io/4512429017202688"
       }
     },
     "production": {
@@ -31,7 +32,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://splitkaro.tristech.in",
-        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com"
+        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "701058166095-pv5275ctbp5diqliplp5ukhi1eekquf7.apps.googleusercontent.com",
+        "EXPO_PUBLIC_SENTRY_DSN": "https://9bac5d7e260ea027f342d5ae954c055b@o4512428998197248.ingest.us.sentry.io/4512429017202688"
       }
     }
   },

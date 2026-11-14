@@ -23,6 +23,7 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 9 | Realtime (SSE) + push notifications + deep links | ✅ Done (2026-10-25), Android: Firebase (FCM) set up; one additive migration (`DeviceToken`, `PushTicket`), this branch only. iOS push waits for Apple |
 | 10 | Native features: UPI intents, share sheet, voice, biometrics | ✅ Done (2026-10-25), Android: pre-filled UPI link (Q22), text share into Paste a Message, voice for both AI parsers, optional app lock; no backend change. Receipt photo skipped by choice; iOS unverified (no Mac/Apple account) |
 | 11 | Release: store builds, privacy, production backend rollout | ⬜ |
+| 12 | App redesign: several design directions, pick one, apply it; move "Simplify payments" into group settings | ⬜ (added by the user, 2026-11-14) |
 
 Phases 3–4 are backend-only and independent of the app phases. Phase 3 addresses suspected privacy leaks in the **live web app**, so consider running it before Phase 2. `Q<n>` references point to `API_CONTRACT.md` §8 Open questions.
 
@@ -1332,3 +1333,17 @@ node scripts/e2e-google-auth.mjs                  # 72 checks since Phase 3 (non
 - **Account deletion: build it (both stores require it).** Anonymise, and only while the user's balance is ₹0 everywhere (like the group-delete guard). Name becomes "Deleted user"; email, UPI ID and bot links are wiped; sessions, push tokens and personal transactions are removed; the user leaves every group. Other people's history stays intact. Available in the app's Me tab and on the web Me page.
 
 **API compatibility rule from here on:** old app versions stay installed for months, so never remove or rename response fields. Add new ones, or introduce `/api/v1/*`.
+
+---
+
+## Phase 12 — App redesign
+
+Added by the user on 2026-11-14, during Phase 11. The app's stock look should become smoother and better looking.
+
+**Scope:**
+- **Several design directions first.** Produce a few distinct visual directions for the main screens (Home, a group, add expense, settle up, Me), as mockups the user can compare side by side. The user picks one (or combines parts), and only then is it applied across the app.
+- Things to settle in the chosen direction: colour and the accent themes (keep money-positive green and owed red semantic, see the theme invariant), typography, spacing, cards and lists, motion and transitions (smooth navigation, press feedback, list and sheet animations), empty and loading states, dark mode, and how Hindi and Odia text fits.
+- **Move "Simplify payments" off the group page into group settings.** Today the app shows the toggle as a card on the group page (`mobile/src/components/groups/group-summary.tsx`, `SimplifyToggle`) and the group settings screen (`group-settings.tsx`) has it too. Keep it in settings only. Decide with the user whether the web group page (`expense-ai/src/app/(dashboard)/groups/[groupId]/page.tsx`) follows.
+- Keep the accessibility basics: contrast in both themes, touch-target sizes, TalkBack labels (a TalkBack pass is still open from Phases 9 and 10).
+
+**Decision to ask up front:** which screens the design directions cover, and whether the web app gets the same redesign or stays as it is.
