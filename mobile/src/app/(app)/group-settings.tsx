@@ -1,10 +1,12 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { useHeaderHeight } from 'expo-router/react-navigation';
 import { useState } from 'react';
 import { Alert, KeyboardAvoidingView, StyleSheet, View } from 'react-native';
 
+import { apiRequest } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
-import type { GroupSummaryView } from '@/api/types';
+import type { GroupSummaryView, UpdateGroupResponse } from '@/api/types';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -13,15 +15,18 @@ import { Input } from '@/components/ui/input';
 import { Screen } from '@/components/ui/screen';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Text } from '@/components/ui/text';
+import { Toggle } from '@/components/ui/toggle';
 import { useDeleteGroup, useUpdateGroup } from '@/hooks/mutations/use-group-admin-mutations';
 import { useGroupSummary } from '@/hooks/queries/use-group-detail';
 import { useMe } from '@/hooks/queries/use-me';
+import { useOnline } from '@/hooks/use-online';
 import { useLanguage } from '@/i18n/language-context';
 import { NAME_MAX } from '@/lib/money';
+import { invalidateAfter } from '@/query/invalidate';
 import { Spacing } from '@/theme/tokens';
 
-// /group-settings?groupId=: the web's settings sheet minus what lives elsewhere in the app (the simplify switch is on
-// the group screen; members, roles and leaving are on /group-members). Admins only for every change here.
+// /group-settings?groupId=: the web's settings sheet minus what lives elsewhere in the app (members, roles and
+// leaving are on /group-members). Admins only for every change here. Simplify payments moved here in Phase 12.
 export default function GroupSettingsScreen() {
   const params = useLocalSearchParams<{ groupId: string }>();
   const groupId = typeof params.groupId === 'string' ? params.groupId : '';
@@ -52,6 +57,7 @@ export default function GroupSettingsScreen() {
         <Stack.Screen options={{ title: t('groupDetail.settingsModal.title') }} />
         {!isAdmin && <Banner text={t('mobile.groupDetail.adminOnly')} testID="settings-admin-only" />}
         <RenameCard groupId={groupId} name={summary.data.name} isAdmin={isAdmin} />
+        <SimplifyCard groupId={groupId} simplifyDebts={summary.data.simplifyDebts} isAdmin={isAdmin} />
         {isAdmin && <DangerCard groupId={groupId} summary={summary.data} onRefetch={() => void summary.refetch()} />}
       </Screen>
     </KeyboardAvoidingView>
@@ -63,6 +69,8 @@ function RenameCard({ groupId, name, isAdmin }: { groupId: string; name: string;
   const update = useUpdateGroup(groupId);
   const [value, setValue] = useState(name);
   const [saved, setSaved] = useState(false);
+  // Android opens a long name scrolled to its end ("…re Flatmates"); pin the start until the field is used.
+  const [touched, setTouched] = useState(false);
   const trimmed = value.trim();
   // The server ignores a blank name rather than refusing it, so the button is simply off for one.
   const unchanged = !trimmed || trimmed === name.trim();
@@ -74,6 +82,8 @@ function RenameCard({ groupId, name, isAdmin }: { groupId: string; name: string;
         label={t('groupDetail.settingsModal.groupName')}
         placeholder={t('groupDetail.settingsModal.groupNamePlaceholder')}
         value={value}
+        selection={touched ? undefined : { start: 0 }}
+        onFocus={() => setTouched(true)}
         onChangeText={(text) => {
           setValue(text);
           setSaved(false);
@@ -95,6 +105,47 @@ function RenameCard({ groupId, name, isAdmin }: { groupId: string; name: string;
             update.mutate({ name: trimmed }, { onSuccess: () => setSaved(true) });
           }}
         />
+      )}
+    </Card>
+  );
+}
+
+function SimplifyCard({ groupId, simplifyDebts, isAdmin }: { groupId: string; simplifyDebts: boolean; isAdmin: boolean }) {
+  const { t } = useLanguage();
+  const online = useOnline();
+  const queryClient = useQueryClient();
+  const update = useMutation({
+    mutationFn: (next: boolean) =>
+      apiRequest<UpdateGroupResponse>(`/api/groups/${encodeURIComponent(groupId)}`, { method: 'PUT', body: { simplifyDebts: next } }),
+    // A refusal (409 FORMER_MEMBER_BALANCES) can mean the shown state is stale, so refetch either way.
+    onSettled: () => invalidateAfter(queryClient, { type: 'groupUpdated', groupId }),
+  });
+  const value = update.isPending && update.variables !== undefined ? update.variables : simplifyDebts;
+
+  return (
+    <Card testID="group-simplify">
+      <View style={styles.row}>
+        <Text variant="bodyStrong" style={styles.flex}>
+          {t('groupDetail.settingsModal.simplifyPayments')}
+        </Text>
+        <Toggle
+          testID="group-simplify-switch"
+          accessibilityLabel={t('groupDetail.settingsModal.simplifyPayments')}
+          value={value}
+          disabled={!isAdmin || !online}
+          // Not disabled while saving, so it doesn't flash grey; a second tap mid-save is ignored instead.
+          onValueChange={(next) => {
+            if (!update.isPending) update.mutate(next);
+          }}
+        />
+      </View>
+      <Text variant="caption" tone="secondary">
+        {t('groupDetail.settingsModal.simplifyDescription')}
+      </Text>
+      {update.isError && (
+        <Text variant="caption" tone="danger" testID="group-simplify-error">
+          {errorMessage(update.error, t)}
+        </Text>
       )}
     </Card>
   );
@@ -163,4 +214,5 @@ function DangerCard({ groupId, summary, onRefetch }: { groupId: string; summary:
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   gap: { height: Spacing.two },
+  row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
 });

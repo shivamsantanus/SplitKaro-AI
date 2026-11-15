@@ -2,15 +2,16 @@ import * as Clipboard from 'expo-clipboard';
 import { router, Stack, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useHeaderHeight } from 'expo-router/react-navigation';
 import { useEffect, useRef, useState } from 'react';
-import { KeyboardAvoidingView, Linking, Platform, StyleSheet, View } from 'react-native';
+import { KeyboardAvoidingView, Linking, Platform, StyleSheet, TextInput, View } from 'react-native';
 
 import { ApiError } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
 import { amountProblemMessage } from '@/components/expense/form-errors';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
+import { Avatar } from '@/components/ui/avatar';
+import { Icon } from '@/components/ui/icon';
+import { InkHeader, InkSheet } from '@/components/ui/ink';
 import { Screen } from '@/components/ui/screen';
 import { Text } from '@/components/ui/text';
 import { SOLO_GROUP_ID, useRecordSettlement } from '@/hooks/mutations/use-ledger-mutations';
@@ -21,7 +22,8 @@ import { formatCurrency } from '@/lib/currency';
 import { amountInputText, fromPaise, parseAmountInput } from '@/lib/money';
 import { IOS_UPI_APPS, upiPayLink } from '@/lib/upi';
 import { clearPendingUpi, savePendingUpi } from '@/payments/pending-upi';
-import { Spacing } from '@/theme/tokens';
+import { useTheme } from '@/theme/theme-context';
+import { Spacing, Typography } from '@/theme/tokens';
 
 type Params = {
   groupId: string;
@@ -45,6 +47,7 @@ export default function SettleScreen() {
   const receiverId = param(raw.receiverId);
   const cap = Number(param(raw.cap)) || null;
   const { t } = useLanguage();
+  const { colors, displayFont } = useTheme();
   const headerHeight = useHeaderHeight();
   const me = useMe();
   const summary = useGroupSummary(groupId);
@@ -155,31 +158,68 @@ export default function SettleScreen() {
   // offset by the stack header the view sits under.
   return (
     <KeyboardAvoidingView style={styles.flex} behavior="padding" keyboardVerticalOffset={headerHeight}>
-      <Stack.Screen options={{ title: t('groupDetail.settleModal.title') }} />
-      <Screen testID="settle-screen">
-        <View style={styles.form}>
-          <Text variant="heading" testID="settle-direction">
-            {t('mobile.settle.direction', { payer: payerName, receiver: receiverName })}
-          </Text>
-
-          {receiverUpi ? (
-            <Card testID="settle-upi">
-              <Text variant="label" tone="secondary">
-                {t('mobile.settle.upiLabel', { name: receiverName })}
+      <Stack.Screen
+        options={{
+          title: t('groupDetail.settleModal.title'),
+          headerStyle: { backgroundColor: colors.ink },
+          headerTintColor: colors.onInk,
+          headerTitleStyle: { ...displayFont, fontWeight: '700', color: colors.onInk },
+        }}
+      />
+      <Screen ink padded={false} testID="settle-screen">
+        <InkHeader>
+          <View style={styles.flow}>
+            <Avatar name={viewerId === payerId ? me.data?.name : payerName} size={44} />
+            <Icon sf="arrow.right" md="arrow_forward" size={22} color={colors.onInkSecondary} />
+            <Avatar name={viewerId === receiverId ? me.data?.name : receiverName} size={44} />
+            <Text tone="onInkSecondary" style={styles.flex} numberOfLines={2} testID="settle-direction">
+              {t('mobile.settle.direction', { payer: payerName, receiver: receiverName })}
+            </Text>
+          </View>
+          <View>
+            <Text variant="label" tone="onInkSecondary">
+              {t('soloExpenseModal.amount')}
+            </Text>
+            <View style={[styles.amountRow, { borderBottomColor: error ? colors.inkNegative : colors.inkBorder }]}>
+              <Text variant="display" tone="onInkSecondary">
+                ₹
               </Text>
-              <Text variant="bodyStrong" selectable>
-                {receiverUpi}
-              </Text>
-              <Text variant="caption" tone="secondary">
-                {t(Platform.OS === 'ios' ? 'mobile.settle.upiHintIos' : 'mobile.settle.upiHint')}
-              </Text>
-              <Button
-                testID="settle-upi-copy"
-                title={copied ? t('common.copied') : t('common.copy')}
-                variant="secondary"
-                size="sm"
-                onPress={copyUpi}
+              <TextInput
+                testID="settle-amount"
+                accessibilityLabel={t('soloExpenseModal.amount')}
+                keyboardType="decimal-pad"
+                value={amountText}
+                onChangeText={setAmountText}
+                placeholder="0"
+                placeholderTextColor={colors.onInkSecondary}
+                selectionColor={colors.onInk}
+                style={[Typography.hero, displayFont, styles.amount, { color: colors.onInk }]}
               />
+            </View>
+          </View>
+        </InkHeader>
+
+        <InkSheet>
+          {receiverUpi ? (
+            <View testID="settle-upi" style={styles.receipt}>
+              <View style={[styles.receiptRow, { borderBottomColor: colors.border }]}>
+                <View style={styles.flex}>
+                  <Text variant="label" tone="muted">
+                    {t('mobile.settle.upiLabel', { name: receiverName })}
+                  </Text>
+                  <Text variant="bodyStrong" selectable>
+                    {receiverUpi}
+                  </Text>
+                </View>
+                <Button
+                  testID="settle-upi-copy"
+                  title={copied ? t('common.copied') : t('common.copy')}
+                  variant="secondary"
+                  size="sm"
+                  icon={<Icon sf="doc.on.doc" md="content_copy" size={16} color={colors.text} />}
+                  onPress={copyUpi}
+                />
+              </View>
               {Platform.OS === 'ios' ? (
                 <View style={styles.apps}>
                   {IOS_UPI_APPS.map((app) => (
@@ -187,21 +227,30 @@ export default function SettleScreen() {
                       key={app.id}
                       testID={`settle-upi-${app.id}`}
                       title={app.name}
-                      variant="secondary"
+                      variant="outline"
                       size="sm"
                       onPress={() => void openUpiApp(() => app.url)}
                     />
                   ))}
                 </View>
               ) : (
-                <Button testID="settle-upi-pay" title={t('mobile.settle.payWithUpi')} size="sm" onPress={payWithUpi} />
+                <Button
+                  testID="settle-upi-pay"
+                  title={t('mobile.settle.payWithUpi')}
+                  variant="outline"
+                  icon={<Icon sf="iphone" md="smartphone" size={18} color={colors.primaryText} />}
+                  onPress={payWithUpi}
+                />
               )}
+              <Text variant="caption" tone="muted" align="center">
+                {t(Platform.OS === 'ios' ? 'mobile.settle.upiHintIos' : 'mobile.settle.upiHint')}
+              </Text>
               {upiError ? (
                 <Text variant="caption" tone="danger" testID="settle-upi-error">
                   {upiError}
                 </Text>
               ) : null}
-            </Card>
+            </View>
           ) : null}
 
           {openedUpi ? (
@@ -220,15 +269,12 @@ export default function SettleScreen() {
             />
           ) : null}
 
-          <Input
-            testID="settle-amount"
-            label={t('soloExpenseModal.amount')}
-            keyboardType="decimal-pad"
-            value={amountText}
-            onChangeText={setAmountText}
-            error={error}
-          />
-
+          {/* Next to the button that was just pressed, not up by the amount (memory: ui-short-text-check-first). */}
+          {error ? (
+            <Text variant="caption" tone="danger" testID="settle-error" accessibilityLiveRegion="polite">
+              {error}
+            </Text>
+          ) : null}
           <Button
             testID="settle-confirm"
             title={record.isPending ? t('groupDetail.settleModal.confirming') : t('groupDetail.settleModal.confirm')}
@@ -237,11 +283,11 @@ export default function SettleScreen() {
             onPress={submit}
           />
           {groupId === SOLO_GROUP_ID ? null : (
-            <Text variant="caption" tone="muted">
+            <Text variant="caption" tone="muted" align="center">
               {t('mobile.settle.rule')}
             </Text>
           )}
-        </View>
+        </InkSheet>
       </Screen>
     </KeyboardAvoidingView>
   );
@@ -249,6 +295,10 @@ export default function SettleScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  form: { gap: Spacing.three },
+  flow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  amountRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, borderBottomWidth: 1.5 },
+  amount: { flex: 1, paddingVertical: Spacing.one, paddingHorizontal: 0 },
+  receipt: { gap: Spacing.three },
+  receiptRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, paddingBottom: 14, borderBottomWidth: StyleSheet.hairlineWidth * 2 },
   apps: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
 });

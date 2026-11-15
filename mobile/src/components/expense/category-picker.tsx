@@ -41,6 +41,6 @@ export function CategoryPicker({ value, onChange, error }: Props) {
 }
 
 const styles = StyleSheet.create({
-  field: { gap: Spacing.one },
+  field: { gap: Spacing.two },
   row: { gap: Spacing.two },
 });

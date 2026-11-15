@@ -9,13 +9,13 @@ export default function TabsLayout() {
 
   return (
     <NativeTabs
-      backgroundColor={colors.surface}
-      tintColor={colors.primary}
-      iconColor={{ default: colors.textSecondary, selected: colors.primary }}
+      backgroundColor={colors.background}
+      tintColor={colors.primaryText}
+      iconColor={{ default: colors.textMuted, selected: colors.primaryText }}
       indicatorColor={colors.primarySoft}
       rippleColor={colors.border}
       labelVisibilityMode="labeled"
-      labelStyle={{ default: { color: colors.textSecondary }, selected: { color: colors.primaryText } }}>
+      labelStyle={{ default: { color: colors.textMuted }, selected: { color: colors.text, fontWeight: '700' } }}>
       <NativeTabs.Trigger name="index">
         <NativeTabs.Trigger.Icon sf={{ default: 'house', selected: 'house.fill' }} md="home" />
         <NativeTabs.Trigger.Label>{t('nav.home')}</NativeTabs.Trigger.Label>

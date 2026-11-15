@@ -1,27 +1,40 @@
 import { router } from 'expo-router';
-import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import { useState } from 'react';
+import { Alert, StyleSheet, View } from 'react-native';
 
 import { errorMessage } from '@/api/error-message';
 import type { PersonalTransactionListItem } from '@/api/types';
-import { CategoryIcon } from '@/components/category-icon';
-import { AmountText } from '@/components/ui/amount-text';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
+import { LedgerMonth, LedgerRow } from '@/components/ui/ledger';
 import { Text } from '@/components/ui/text';
 import { useDeletePersonalTransaction } from '@/hooks/mutations/use-personal-mutations';
 import { useLanguage } from '@/i18n/language-context';
-import { formatDate } from '@/lib/dates';
+import { categoryLabelKey } from '@/lib/categories';
+import { formatCurrency } from '@/lib/currency';
+import type { LedgerDate } from '@/lib/dates';
 import { useTheme } from '@/theme/theme-context';
-import { Radius, Spacing } from '@/theme/tokens';
+import { Spacing } from '@/theme/tokens';
 
-// One personal row. Your own rows can be edited and deleted; a row derived from a group expense is read-only and
-// links to its group instead (API_CONTRACT §2.2F).
-export function TransactionRow({ txn }: { txn: PersonalTransactionListItem }) {
+type Props = {
+  txn: PersonalTransactionListItem;
+  date: LedgerDate | null;
+  showDate: boolean;
+  newMonth?: boolean;
+};
+
+// One personal ledger line. Tapping your own row shows Edit and Delete; a row derived from a group expense is
+// read-only and opens its group instead (API_CONTRACT §2.2F).
+export function TransactionRow({ txn, date, showDate, newMonth = false }: Props) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const { mutate: remove, isPending } = useDeletePersonalTransaction();
+  const [open, setOpen] = useState(false);
   const income = txn.type === 'INCOME';
+  const fromGroup = txn.source === 'group';
+  const amount = `${income ? '+' : ''}${formatCurrency(txn.amount)}`;
+  const subtitle = fromGroup ? txn.groupName : t(categoryLabelKey(txn.category));
 
   const confirmDelete = () =>
     Alert.alert(t('personal.deleteModal.title'), t('personal.deleteModal.description', { description: txn.description }), [
@@ -35,73 +48,58 @@ export function TransactionRow({ txn }: { txn: PersonalTransactionListItem }) {
     ]);
 
   return (
-    <View style={[styles.row, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]} testID={`txn-${txn.id}`}>
-      <View style={[styles.icon, { backgroundColor: colors.surface }]}>
-        <CategoryIcon category={txn.category} type={txn.type} size={16} color={income ? colors.positive : colors.primaryText} />
-      </View>
-      <View style={styles.flex}>
-        <View style={styles.titleRow}>
-          <Text variant="bodyStrong" numberOfLines={1} style={styles.shrink}>
-            {txn.description}
+    <>
+      {newMonth && date ? <LedgerMonth label={date.monthLabel} /> : null}
+      <LedgerRow
+        testID={`txn-${txn.id}`}
+        pressTestID={fromGroup ? `txn-view-${txn.id}` : `txn-open-${txn.id}`}
+        date={date}
+        showDate={showDate}
+        title={txn.description}
+        titleAccessory={fromGroup ? <Badge label={t('personal.includeGroup.badge')} tone="primary" /> : undefined}
+        subtitle={subtitle}
+        amount={
+          <Text variant="bodyStrong" tone={income ? 'positive' : 'default'} style={styles.amount}>
+            {amount}
           </Text>
-          {txn.source === 'group' && <Badge label={t('personal.includeGroup.badge')} tone="primary" />}
-        </View>
-        <Text variant="caption" tone="secondary" numberOfLines={1}>
-          {txn.source === 'group'
-            ? `${txn.groupName} • ${formatDate(txn.transactionDate, t, { utc: true })}`
-            : formatDate(txn.transactionDate, t, { utc: true })}
-        </Text>
-      </View>
-      <View style={styles.trailing}>
-        <AmountText amount={txn.amount} variant="bodyStrong" tone={income ? 'positive' : 'default'} />
-        {txn.source === 'group' ? (
-          <Button
-            testID={`txn-view-${txn.id}`}
-            title={t('personal.includeGroup.viewInGroup')}
-            size="sm"
-            variant="ghost"
-            onPress={() => router.push({ pathname: '/group/[groupId]', params: { groupId: txn.groupId } })}
-          />
-        ) : (
+        }
+        note={fromGroup ? t('personal.includeGroup.viewInGroup') : undefined}
+        noteTone="primary"
+        onPress={
+          fromGroup
+            ? () => router.push({ pathname: '/group/[groupId]', params: { groupId: txn.groupId } })
+            : () => setOpen((value) => !value)
+        }
+        accessibilityState={fromGroup ? undefined : { expanded: open }}
+        accessibilityLabel={`${txn.description}, ${subtitle}, ${amount}`}
+        accessibilityHint={fromGroup ? t('personal.includeGroup.viewInGroup') : undefined}>
+        {open && !fromGroup ? (
           <View style={styles.actions}>
-            <Pressable
+            <Button
               testID={`txn-edit-${txn.id}`}
-              accessibilityRole="button"
-              accessibilityLabel={t('personal.editEntry', { description: txn.description })}
-              hitSlop={6}
-              onPress={() => router.push({ pathname: '/transaction', params: { id: txn.id } })}>
-              <Icon sf="pencil" md="edit" size={18} color={colors.textSecondary} />
-            </Pressable>
-            <Pressable
+              title={t('common.edit')}
+              variant="secondary"
+              size="sm"
+              icon={<Icon sf="pencil" md="edit" size={16} />}
+              onPress={() => router.push({ pathname: '/transaction', params: { id: txn.id } })}
+            />
+            <Button
               testID={`txn-delete-${txn.id}`}
-              accessibilityRole="button"
-              accessibilityLabel={t('personal.deleteEntry', { description: txn.description })}
-              accessibilityState={{ busy: isPending }}
-              disabled={isPending}
-              hitSlop={6}
-              onPress={confirmDelete}>
-              <Icon sf="trash" md="delete" size={18} color={colors.danger} />
-            </Pressable>
+              title={t('common.delete')}
+              variant="dangerGhost"
+              size="sm"
+              loading={isPending}
+              icon={<Icon sf="trash" md="delete" size={16} color={colors.danger} />}
+              onPress={confirmDelete}
+            />
           </View>
-        )}
-      </View>
-    </View>
+        ) : undefined}
+      </LedgerRow>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  shrink: { flexShrink: 1 },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.three,
-    padding: Spacing.three,
-    borderRadius: Radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  icon: { width: 40, height: 40, borderRadius: Radius.lg, alignItems: 'center', justifyContent: 'center' },
-  titleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
-  trailing: { alignItems: 'flex-end', gap: Spacing.one },
-  actions: { flexDirection: 'row', gap: Spacing.three },
+  amount: { fontWeight: '700' },
+  actions: { flexDirection: 'row', gap: Spacing.two },
 });

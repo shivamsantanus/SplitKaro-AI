@@ -32,7 +32,7 @@ export function Chip({ label, selected = false, onPress, disabled = false, guest
         styles.chip,
         selected
           ? { backgroundColor: accent, borderColor: accent }
-          : { backgroundColor: guest ? colors.warningSoft : colors.surface, borderColor: colors.borderStrong },
+          : { backgroundColor: guest ? colors.warningSoft : colors.surfaceSunken, borderColor: guest ? colors.warningSoft : colors.surfaceSunken },
         (pressed || disabled) && styles.dimmed,
       ]}>
       <Text variant="caption" tone={selected ? 'onPrimary' : guest ? 'warning' : 'default'} style={styles.label}>
@@ -50,6 +50,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: Spacing.three,
   },
-  label: { fontWeight: '700' },
+  label: { fontSize: 14, fontWeight: '600' },
   dimmed: { opacity: 0.6 },
 });

@@ -5,12 +5,13 @@ import { StyleSheet, View } from 'react-native';
 import { apiRequest } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
 import type { ExpenseCategory, FindUserResponse, SoloFeedItem, SplitInput } from '@/api/types';
+import { AmountField } from '@/components/expense/amount-field';
 import { CategoryPicker } from '@/components/expense/category-picker';
 import { DateField } from '@/components/expense/date-field';
 import { amountProblemMessage, serverFieldErrors, type FieldErrors } from '@/components/expense/form-errors';
+import { PersonPicker } from '@/components/expense/person-picker';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
-import { Chip } from '@/components/ui/chip';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { Text } from '@/components/ui/text';
@@ -162,21 +163,13 @@ export function SoloExpenseForm({ viewerId, existing, initialPerson }: Props) {
       {errors.form ? <Banner tone="danger" text={errors.form} testID="expense-form-error" /> : null}
 
       <View style={styles.field}>
-        <Text variant="label" tone="secondary">
-          {t('soloExpenseModal.friend')}
-        </Text>
-        <View style={styles.chips}>
-          {people.map((person) => (
-            <Chip
-              key={person.id}
-              testID={`solo-person-${person.id}`}
-              label={person.name || t('groupDetail.someone')}
-              guest={person.guest}
-              selected={counterpart?.id === person.id}
-              onPress={() => setCounterpart(person)}
-            />
-          ))}
-        </View>
+        <PersonPicker
+          label={t('soloExpenseModal.friend')}
+          testIDPrefix="solo-person-"
+          people={people.map((person) => ({ id: person.id, label: person.name || t('groupDetail.someone'), guest: person.guest }))}
+          value={counterpart?.id}
+          onChange={(id) => setCounterpart(people.find((person) => person.id === id) ?? null)}
+        />
         {!existing && (
           <>
             <View style={styles.inline}>
@@ -222,11 +215,9 @@ export function SoloExpenseForm({ viewerId, existing, initialPerson }: Props) {
         ) : null}
       </View>
 
-      <Input
+      <AmountField
         testID="expense-amount"
         label={t('soloExpenseModal.amount')}
-        placeholder={t('soloExpenseModal.amountPlaceholder')}
-        keyboardType="decimal-pad"
         value={amountText}
         onChangeText={setAmountText}
         error={errors.amount}
@@ -286,8 +277,7 @@ export function SoloExpenseForm({ viewerId, existing, initialPerson }: Props) {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  form: { gap: Spacing.three },
+  form: { gap: Spacing.four },
   field: { gap: Spacing.two },
-  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   inline: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two },
 });

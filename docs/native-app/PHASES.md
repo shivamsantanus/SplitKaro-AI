@@ -23,7 +23,8 @@ At the end of each phase, update the status table and that phase's **Handoff** n
 | 9 | Realtime (SSE) + push notifications + deep links | ✅ Done (2026-10-25), Android: Firebase (FCM) set up; one additive migration (`DeviceToken`, `PushTicket`), this branch only. iOS push waits for Apple |
 | 10 | Native features: UPI intents, share sheet, voice, biometrics | ✅ Done (2026-10-25), Android: pre-filled UPI link (Q22), text share into Paste a Message, voice for both AI parsers, optional app lock; no backend change. Receipt photo skipped by choice; iOS unverified (no Mac/Apple account) |
 | 11 | Release: store builds, privacy, production backend rollout | ✅ Done (2026-11-14): backend live on production (three additive migrations), account deletion, shared Redis subscriber, EAS preview/production profiles, OTA, Sentry, store and privacy docs; preview APK checked against production. Store submission waits for the paid accounts |
-| 12 | App redesign: several design directions, pick one, apply it; move "Simplify payments" into group settings | ⬜ (added by the user, 2026-11-14) |
+| 12 | App redesign: several design directions, pick one, apply it; move "Simplify payments" into group settings | ✅ Done (2026-11-15): "B + Ledger" applied to the app, reviewed by the user on the Redmi (release build, local server), plus the phone-review changes (panels folded, Toggle, People, two decimals, New group people picker); mobile only. TalkBack, Odia and the minor screens carried over |
+| 13 | Web redesign: the app's final Phase 12 look and behaviour applied to the web app, web mockups (phone and large screens) first | ⬜ Next (added 2026-11-15) |
 
 Phases 3–4 are backend-only and independent of the app phases. Phase 3 addresses suspected privacy leaks in the **live web app**, so consider running it before Phase 2. `Q<n>` references point to `API_CONTRACT.md` §8 Open questions.
 
@@ -1403,3 +1404,72 @@ Added by the user on 2026-11-14, during Phase 11. The app's stock look should be
 - Keep the accessibility basics: contrast in both themes, touch-target sizes, TalkBack labels (a TalkBack pass is still open from Phases 9 and 10).
 
 **Decision to ask up front:** which screens the design directions cover, and whether the web app gets the same redesign or stays as it is.
+
+**Decisions (user, 2026-11-14, at the start of Phase 12):**
+- **Mockups cover the five planned screens** (Home, a group, add expense, settle up, Me). Three directions were drawn: A Soft Cards, B Ink Header, C Quiet Ledger.
+- **Mockups stay local.** No claude.ai artifacts for designs (the account is shared). They live in `docs/native-app/design-mockups/phase-12-directions.html`, which is listed in `.git/info/exclude`, so it is never committed. Open the file in a browser; it has light/dark and accent switches.
+- **Chosen: B + Ledger.** B's ink header (the screen's key number big on a deep ink block, content on a white sheet sliding over it), Space Grotesk for numbers and titles with Inter for text, the bottom tab bar with a pill indicator (the native tabs stay), an extended floating Add button. Every list uses C's ledger: a date column (the day shows once per day), thin dividers, the amount on the right with a short note under it, payments on a light green band. Settle up keeps B's ink top with C's receipt rows. Add expense and Me follow B.
+- **The ink header is never the accent colour**, so a "+₹" figure never sits on red or orange in the Rose or Sunset accents; money stays emerald/rose (theme invariant).
+- **Web: mobile first, then the web.** Once the app's redesign is final, the same design goes to the web (its own step; the web is untouched in this phase).
+- **Simplify payments:** the web already shows it only in its Group Settings modal, so only the app changes.
+
+**Progress (2026-11-14, first pass, on the emulator):**
+- **Built** (mobile only, no backend change, typecheck and lint clean; README §8 "The Phase 12 look" explains the pieces):
+  - Theme: B's palette, ink colours, the accent's darker `fill` for buttons (white text passes 4.5:1 in every accent), `dangerFill`; Space Grotesk (`@expo-google-fonts/space-grotesk`) for display variants; labels 12 px.
+  - New primitives: `ui/ink.tsx` (`InkHeader`, `InkSheet`, `InkTile`, `InkChip`), `ui/ledger.tsx` (`LedgerRow`, `LedgerMonth`, `withLedgerDates`, with `ledgerDate()` in `lib/dates.ts`), `ui/fab.tsx`, `ui/link-button.tsx`, `ui/pressable-scale.tsx` (press shrink, off for reduced motion); `Segmented look="underline"`; `Button` variants `outline` and `onInk` (+ `expanded`).
+  - Screens: login, Home, Groups (+ Activity, People), a group (ink header with your net, Insights / Who Owes Whom toggles, balance rows, ledger feed, floating Add), Personal (+ All Transactions), Settle up (ink amount, receipt rows), Add expense (group and solo: big amount, avatar pickers, split checklist with each share, folded "Describe it"), Me (ink profile, sections). Other screens take the new primitives as they are.
+  - **Simplify payments moved into group settings.** The phase text said settings already had it; it didn't (only the group page did), so it was moved, keeping its refetch-after-refusal behaviour.
+  - **Status bar:** one controller (`theme/status-bar.ts`) driven by stack `screenListeners`; stacked `<StatusBar>` components didn't restore after a card push between nested stacks (found on the emulator).
+  - **Android icons:** `expo-symbols` loads its font per icon and stays blank if a load fails (seen on a cold start); the font is now loaded with the app's fonts under the splash.
+- **Checked on the emulator** (Pixel_6_API_36_Play, new dev build, local test server, dev login as aarav): every main screen in light and in dark + Rose (money stays green/rose), status-bar icons on 11 navigation paths, a settlement recorded end to end, the equal-split shares, Hindi on Home.
+- **Noted, not changed:** "1 entries" (existing plural string); the server shows a payee's UPI ID only once they have acted in the group, so Settle up for a seeded member can show no UPI box.
+- **Emulator note:** start it without `-no-snapshot-save`, or the dev build installed during a session is lost at the next boot (happened once; reinstall with `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`).
+
+**Phone review (2026-11-15, the user on the Redmi, release build against the local test server, rich seed data):** changes asked for and made, each rechecked on the phone:
+- **Group page:** Balances (with the Settle buttons), Who Owes Whom and Insights all start closed behind the ink-header toggles, one open at a time; the open toggle is accent-filled (a lighter tint didn't show which was open). Who Owes Whom is divider rows with an avatar pair, the payer's name and "owes <name>", so long and short names line up.
+- **Toggle:** a custom `ui/toggle.tsx` replaces React Native's `Switch` (MIUI restyled it and it looked broken), used in group settings (Simplify), Personal (include groups) and Me (app lock). Simplify refusing to turn off while a former member has a balance is the server's 409, shown as before.
+- **Activity / Groups:** the redundant subtitle and section headers removed.
+- **Amounts:** two decimals whenever there are paise ("₹565.60"), none for whole rupees; `scripts/check-currency.mjs` follows the rule (400,035 values match).
+- **People tab:** one row per person (net, first place "+N"), biggest first, tap for the per-place lines; Friends folded.
+- **New group:** add people while creating: friend suggestions (checklist), "Add <email>" (account looked up first), "Add <name> as a guest"; picks shown newest first in a fixed-height line above the pinned Create button, so the form never jumps; scrolling closes the keyboard. Created first, then people added (`useAddPeopleToNewGroup`); a failed add still opens the group with an alert pointing at Members.
+- **Rename:** the group name field starts at the beginning of a long name.
+
+**Handoff (2026-11-15):**
+- Mobile only, no backend or schema change. Typecheck, `expo lint` and the currency check clean. `mobile/android` was regenerated with `expo prebuild --clean` without `ALLOW_CLEARTEXT_HTTP`, so local release builds are back to HTTPS only.
+- **The Redmi has the local-test release build**, not the live app: reinstall the live preview APK from the EAS link before using it for real.
+- **Carried over (not in this phase, by the user's choice):** the same friend picker on the group Members screen (offered, not asked for); a closer look at group members, transaction and personal-parse screens (they only inherit the new primitives); a TalkBack pass (open since Phases 9 and 10); Odia text in the new screens; an EAS build and OTA of the redesign to testers.
+- The web is untouched: Phase 13.
+
+---
+
+## Phase 13 — Web redesign
+
+Added by the user on 2026-11-15, during Phase 12 ("next lets plan this same ui for web view"). The web app (`expense-ai/`) gets the look and behaviour the app ends Phase 12 with. Start it in a new chat once Phase 12 is approved and committed, so the app's design is final.
+
+**Source of truth:** the app as it stands at the end of Phase 12: `mobile/README.md` §8 "The Phase 12 look", `mobile/src/theme/` (palette, tokens, fonts) and `mobile/src/components/ui/`. The local mockups (`docs/native-app/design-mockups/phase-12-directions.html`) are only the starting point; the app went further after the phone review.
+
+**Scope:**
+1. **Theme.** Add the ink colours (`ink`, `onInk`, `onInkSecondary`, `inkTile`, `inkBorder`, `inkPositive`, `inkNegative`), the accent's darker `fill` and `dangerFill` as CSS variables in `src/app/globals.css` (light and dark), exposed through the Tailwind 4 `@theme` block. Load Space Grotesk with `next/font` for numbers and titles next to Inter. Keep the accent themes, and keep money green/rose whatever the accent (theme invariant); the ink header is never the accent colour.
+2. **Primitives** in `src/components/ui/`: InkHeader / InkSheet / InkTile, LedgerRow (date column, the day shown once, thin dividers, amount right with a note under it, payments on a light green band), Toggle switch, floating Add button, underline Segmented, Button variants `outline` and `onInk` (an open panel toggle is accent-filled), Chip, the avatar pair.
+3. **Screens**, one at a time, checked before the next:
+   - Home (`dashboard/page.tsx`), Groups with Activity and People (`dashboard/groups/page.tsx`).
+   - A group (`groups/[groupId]/page.tsx`, 2,600+ lines): ink header with your net, Balances / Who Owes Whom / Insights toggles that all start closed, Who Owes Whom as avatar-pair rows, the ledger feed. Split the parts being restyled into components under `src/features/groups/components/` rather than growing the file; no behaviour change while moving.
+   - Settle up (`PaymentConfirmModal`, `UpiPickerSheet`): ink amount, receipt rows.
+   - Add expense (`SoloExpenseModal`, `MessageExpenseModal`, `VoiceExpenseModal`, the group expense form): big amount, avatar pickers, split checklist with each share.
+   - New group (`create-group/page.tsx`): the app's people picker (friend suggestions, add by email with the account lookup, add a guest, picks shown newest first in a fixed strip above Create). Same APIs as the app, no backend change.
+   - Personal and All Transactions, Me, then login / welcome.
+4. **Behaviour parity from the phone review:** amounts show two decimals when not whole (check the web's currency formatter against `mobile/src/lib/currency.ts`); People shows one line per person (net, first place + "+N", expand for the breakdown), biggest balance first, Friends folded; Simplify payments stays in Group Settings only (already the case on the web).
+5. **Wide screens.** The app layouts are phone-width; the web needs a desktop answer (see the decision below).
+6. **Strings** go in `src/locales/` (en, hi, or); no hardcoded English.
+
+**Not in scope:** backend or schema changes (none expected; stop and ask if one turns up), new features beyond what the app has.
+
+**Testing:** on the local stack only (Postgres on 55432, `scripts/dev-redis.mjs`, `next dev` against them; never the live Supabase data). Check each screen at phone width and desktop width, light and dark, two accents (one of them Rose, for the money-colour invariant), Hindi and Odia, keyboard navigation and screen-reader labels, offline (`public/offline.html` stays self-contained; new fonts must not break `public/sw.js` caching). `npm run lint` and `npm run build` clean.
+
+**Shipping:** the web is live on Vercel from `main`, so this ships like the branch (review, backup, the user's OK, then fast-forward `main`), and every logged-in web user sees it at once.
+
+**Decided (user, 2026-11-15):** **web mockups first**, because the web needs large-screen layouts the app never had. Draw the main web screens (Home, Groups, a group with its panels, add expense, settle up, new group, Me) at phone width and at desktop width, in light and dark, as local HTML only (`docs/native-app/design-mockups/`, git-excluded; no claude.ai artifacts). The user picks the desktop layout from them; only then is code changed.
+
+**Decisions to ask up front:**
+- **Desktop layouts to draw:** for example a centred column, a two-pane layout (list and detail side by side), and a sidebar navigation in place of the bottom bar.
+- **Rollout:** ship the web redesign together with the app's next release, or on its own.

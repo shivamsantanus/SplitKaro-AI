@@ -51,7 +51,7 @@ export function Avatar({ name, size = 40, guest = false, testID }: Props) {
       <Text
         variant="caption"
         tone={guest ? 'warning' : 'primary'}
-        style={{ fontSize: size * 0.38, lineHeight: size * 0.5, fontWeight: '800' }}
+        style={{ fontSize: size * 0.38, lineHeight: size * 0.5, fontWeight: '700' }}
         numberOfLines={1}>
         {initials(name)}
       </Text>

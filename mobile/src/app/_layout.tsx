@@ -9,7 +9,6 @@ import {
   type ErrorBoundaryProps,
 } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState, type ReactNode } from 'react';
 
 import { AuthProvider, useAuth } from '@/auth/auth-context';
@@ -18,7 +17,8 @@ import { initCrashReporting, wrapErrorBoundary, wrapRoot } from '@/monitoring/cr
 import { loadPreferences, type Preferences } from '@/preferences/preferences';
 import { queryClient } from '@/query/query-client';
 import { AppLockGate, loadAppLock } from '@/security/app-lock';
-import { INTER_FAMILY } from '@/theme/fonts';
+import { APP_FONTS } from '@/theme/fonts';
+import { setInkOnTop, setStatusBarScheme } from '@/theme/status-bar';
 import { AppThemeProvider, useTheme } from '@/theme/theme-context';
 
 // Before anything renders, so start-up errors are reported too. Does nothing without a DSN.
@@ -54,18 +54,18 @@ function RootLayout() {
 
 function AppShell() {
   const [preferences, setPreferences] = useState<Preferences | null>(null);
-  const [interLoaded, fontError] = useFonts(INTER_FAMILY);
+  const [fontsLoaded, fontError] = useFonts(APP_FONTS);
 
   useEffect(() => {
     Promise.all([loadPreferences(), loadAppLock()]).then(([loaded]) => setPreferences(loaded));
   }, []);
 
   // A font that fails to load falls back to the system font rather than holding the splash.
-  if (!preferences || (!interLoaded && !fontError)) return null;
+  if (!preferences || (!fontsLoaded && !fontError)) return null;
 
   return (
     <LanguageProvider initialLanguage={preferences.language}>
-      <AppThemeProvider initialMode={preferences.themeMode} initialAccent={preferences.accent} interLoaded={interLoaded}>
+      <AppThemeProvider initialMode={preferences.themeMode} initialAccent={preferences.accent} fontsLoaded={fontsLoaded}>
         <NavigationTheme>
           <SplashScreenController />
           <RootNavigator />
@@ -91,12 +91,11 @@ function NavigationTheme({ children }: { children: ReactNode }) {
     },
   };
 
-  return (
-    <ThemeProvider value={theme}>
-      {children}
-      <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
-    </ThemeProvider>
-  );
+  useEffect(() => {
+    setStatusBarScheme(scheme);
+  }, [scheme]);
+
+  return <ThemeProvider value={theme}>{children}</ThemeProvider>;
 }
 
 function SplashScreenController() {
@@ -117,7 +116,10 @@ function RootNavigator() {
   const signedIn = status === 'signedIn';
 
   return (
-    <Stack screenOptions={{ headerShown: false }}>
+    <Stack
+      screenOptions={{ headerShown: false }}
+      // The sign-in screen starts with ink; the (app) stack reports its own routes.
+      screenListeners={({ route }) => ({ focus: () => (route.name === '(auth)' ? setInkOnTop(true) : undefined) })}>
       <Stack.Protected guard={signedIn} redirectTo="/login">
         <Stack.Screen name="(app)" />
       </Stack.Protected>

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
+import { PressableScale } from '@/components/ui/pressable-scale';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
 
@@ -12,6 +13,7 @@ type Props = {
   testID?: string;
 };
 
+// A bordered box, no shadow. The redesign keeps cards for grouped content; lists are ledger rows.
 export function Card({ children, onPress, accessibilityLabel, style, testID }: Props) {
   const { colors } = useTheme();
   const surface = [styles.card, { backgroundColor: colors.surface, borderColor: colors.border }, style];
@@ -24,23 +26,23 @@ export function Card({ children, onPress, accessibilityLabel, style, testID }: P
     );
   }
   return (
-    <Pressable
+    <PressableScale
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       onPress={onPress}
-      style={({ pressed }) => [surface, pressed && styles.pressed]}>
+      scaleTo={0.98}
+      style={surface}>
       {children}
-    </Pressable>
+    </PressableScale>
   );
 }
 
 const styles = StyleSheet.create({
   card: {
     borderRadius: Radius.card,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 1,
     padding: Spacing.three,
     gap: Spacing.two,
   },
-  pressed: { opacity: 0.75 },
 });

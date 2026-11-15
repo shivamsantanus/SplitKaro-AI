@@ -27,6 +27,25 @@ export function formatShortDate(iso: string, t: Translate, { utc = false }: { ut
   return `${day} ${monthName(month, t, 'short')}`;
 }
 
+// A ledger row's date column ("13" over "Nov") and the keys that decide when a row repeats the day above
+// it or starts a new month; same utc rule as formatDate.
+export function ledgerDate(iso: string, t: Translate, { utc = false }: { utc?: boolean } = {}) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const day = utc ? date.getUTCDate() : date.getDate();
+  const month = (utc ? date.getUTCMonth() : date.getMonth()) + 1;
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  return {
+    day: String(day),
+    month: monthName(month, t, 'short'),
+    dayKey: `${year}-${month}-${day}`,
+    monthKey: `${year}-${month}`,
+    monthLabel: formatMonthYear(month, year, t),
+  };
+}
+
+export type LedgerDate = NonNullable<ReturnType<typeof ledgerDate>>;
+
 // "October 2026", for month steppers and headers; month is 1-12.
 export function formatMonthYear(month: number, year: number, t: Translate) {
   return `${monthName(month, t)} ${year}`;

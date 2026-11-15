@@ -11,7 +11,10 @@ import { Card } from '@/components/ui/card';
 import { Chip } from '@/components/ui/chip';
 import { EmptyState } from '@/components/ui/empty-state';
 import { ErrorState } from '@/components/ui/error-state';
+import { InkChip, InkHeader, InkTile } from '@/components/ui/ink';
 import { Input } from '@/components/ui/input';
+import { LedgerMonth, LedgerRow } from '@/components/ui/ledger';
+import { LinkButton } from '@/components/ui/link-button';
 import { ListItem } from '@/components/ui/list-item';
 import { Screen } from '@/components/ui/screen';
 import { Segmented } from '@/components/ui/segmented';
@@ -21,10 +24,10 @@ import { Text } from '@/components/ui/text';
 import { useLanguage } from '@/i18n/language-context';
 import { LANGUAGE_NAMES, LANGUAGES, type TranslationKey } from '@/i18n/translations';
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '@/lib/categories';
-import { formatDate, formatMonthYear } from '@/lib/dates';
+import { formatDate, formatMonthYear, ledgerDate } from '@/lib/dates';
 import { ACCENT_NAMES, ACCENTS, THEME_MODES, type Accent } from '@/theme/palette';
 import { useTheme } from '@/theme/theme-context';
-import { Spacing, Typography, type TypographyVariant } from '@/theme/tokens';
+import { Radius, Spacing, Typography, type TypographyVariant } from '@/theme/tokens';
 
 // Dev builds only (the route is guarded by __DEV__). Section titles are component names, not copy;
 // everything a user would read comes from the locale files, so switching language shows coverage.
@@ -117,10 +120,52 @@ export default function KitchenSinkScreen() {
         <Button title={t('common.cancel')} variant="secondary" onPress={() => {}} />
         <Button title={t('groups.createGroup')} variant="ghost" onPress={() => {}} />
         <Button title={t('common.delete')} variant="danger" onPress={() => {}} />
+        <Button title={t('mobile.settle.payWithUpi')} variant="outline" onPress={() => {}} />
         <View style={styles.wrap}>
           <Button title={t('groupDetail.settle')} size="sm" onPress={() => {}} />
           <Button title={t('common.saving')} size="sm" variant="secondary" loading onPress={() => {}} />
           <Button title={t('common.edit')} size="sm" variant="secondary" disabled onPress={() => {}} />
+        </View>
+      </Section>
+
+      <Section title="InkHeader · InkTile · InkChip (Phase 12; money on ink never uses the accent)">
+        <View style={styles.inkDemo}>
+          <InkHeader style={styles.inkDemoHeader}>
+            <Text variant="label" tone="onInkSecondary">
+              {t('personal.stats.net')}
+            </Text>
+            <Text variant="hero" tone="inkPositive">
+              +₹12,480
+            </Text>
+            <InkChip text={`31% · ${t('personal.stats.savingsRate')}`} />
+            <View style={styles.wrap}>
+              <InkTile label={t('personal.stats.income')} value="₹40,000" tone="inkPositive" />
+              <InkTile label={t('personal.stats.expense')} value="₹27,520" tone="inkNegative" />
+            </View>
+            <Button title={t('groupDetail.insights.title')} variant="onInk" size="sm" onPress={() => {}} />
+          </InkHeader>
+        </View>
+      </Section>
+
+      <Section title="LedgerRow · LedgerMonth · LinkButton">
+        <LinkButton title={t('dashboard.viewAll')} onPress={() => {}} />
+        <View>
+          <LedgerMonth label={formatMonthYear(now.getMonth() + 1, now.getFullYear(), t)} />
+          <LedgerRow
+            date={ledgerDate(now.toISOString(), t)}
+            showDate
+            title="Beach shack dinner"
+            subtitle={t('groupDetail.activity.paidBy', { name: 'Priya' })}
+            amount={<AmountText amount={-800} signed tone="negative" variant="bodyStrong" />}
+            note={t('groupDetail.activity.youOwe')}
+          />
+          <LedgerRow
+            date={ledgerDate(now.toISOString(), t)}
+            showDate={false}
+            payment
+            title={t('mobile.feed.paid', { payer: 'Neha', receiver: t('groupDetail.addExpenseModal.you') })}
+            amount={<AmountText amount={600} tone="positive" variant="bodyStrong" />}
+          />
         </View>
       </Section>
 
@@ -274,4 +319,6 @@ const styles = StyleSheet.create({
   swatchRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
   swatch: { width: 14, height: 14, borderRadius: 7 },
   skeletons: { gap: Spacing.two },
+  inkDemo: { borderRadius: Radius.card, overflow: 'hidden' },
+  inkDemoHeader: { paddingBottom: Spacing.three },
 });

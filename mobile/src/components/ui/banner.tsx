@@ -20,5 +20,5 @@ export function Banner({ text, tone = 'warning', testID }: { text: string; tone?
 }
 
 const styles = StyleSheet.create({
-  banner: { borderRadius: Radius.md, padding: Spacing.three },
+  banner: { borderRadius: Radius.lg, paddingHorizontal: Spacing.three, paddingVertical: 12 },
 });

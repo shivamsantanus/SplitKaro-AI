@@ -1,16 +1,18 @@
 import { router } from 'expo-router';
-import { useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useRef, useState, type ReactNode } from 'react';
+import { Pressable, StyleSheet, View } from 'react-native';
 
 import { errorMessage } from '@/api/error-message';
 import type { ExpenseCategory, ExpenseSuggestion, GroupFeedItem, GroupMember, SplitInput } from '@/api/types';
+import { AmountField } from '@/components/expense/amount-field';
 import { CategoryPicker } from '@/components/expense/category-picker';
 import { DateField } from '@/components/expense/date-field';
 import { amountProblemMessage, serverFieldErrors, type FieldErrors } from '@/components/expense/form-errors';
+import { PersonPicker } from '@/components/expense/person-picker';
+import { Avatar } from '@/components/ui/avatar';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
-import { Chip } from '@/components/ui/chip';
+import { Icon } from '@/components/ui/icon';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { Text } from '@/components/ui/text';
@@ -22,7 +24,8 @@ import { inferExpenseCategory, normalizeExpenseCategory } from '@/lib/categories
 import { formatCurrency } from '@/lib/currency';
 import { localDateString } from '@/lib/dates';
 import { DESCRIPTION_MAX, amountInputText, equalSplits, fromPaise, isEqualSplit, parseAmountInput } from '@/lib/money';
-import { Spacing } from '@/theme/tokens';
+import { useTheme } from '@/theme/theme-context';
+import { Radius, Spacing } from '@/theme/tokens';
 
 const PARSE_MAX = 1000;
 
@@ -47,6 +50,7 @@ function storedDay(iso: string) {
 
 export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembersStale }: Props) {
   const { t } = useLanguage();
+  const { colors } = useTheme();
   const { create, update } = useSaveExpense(groupId);
   const parse = useParseExpense(groupId);
   const memberIds = members.map((member) => member.userId);
@@ -67,6 +71,7 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
   );
   const [parseText, setParseText] = useState('');
   const [parsed, setParsed] = useState(false);
+  const [parseOpen, setParseOpen] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
   const submitting = useRef(false);
 
@@ -169,11 +174,21 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
     else create.mutate({ groupId, ...body }, done);
   };
 
+  const equalShares = new Map(
+    equalSplits(totalPaise, memberIds.filter((id) => selected.has(id)), payerId).map((split) => [split.userId, split.amount]),
+  );
+  const toggleSplit = (userId: string) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(userId)) next.delete(userId);
+      else next.add(userId);
+      return next;
+    });
+
   return (
     <View style={styles.form}>
       {!existing && (
-        <Card>
-          <Text variant="bodyStrong">{t('mobile.expenseForm.parseTitle')}</Text>
+        <ParsePanel open={parseOpen || voice.listening || parse.isError} onToggle={() => setParseOpen((value) => !value)}>
           <Input
             testID="expense-parse-text"
             placeholder={t('mobile.expenseForm.parsePlaceholder')}
@@ -184,26 +199,25 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
             error={parse.isError ? errorMessage(parse.error, t) : undefined}
             hint={parsed ? t('mobile.expenseForm.parseDone') : undefined}
           />
-          <Button
-            testID="expense-parse-submit"
-            title={t('mobile.expenseForm.parseButton')}
-            variant="secondary"
-            size="sm"
-            loading={parse.isPending}
-            disabled={!parseText.trim() || voice.listening}
-            onPress={() => runParse()}
-          />
-          <VoiceButton testID="expense-parse-voice" voice={voice} disabled={parse.isPending} />
-        </Card>
+          <View style={styles.parseActions}>
+            <Button
+              testID="expense-parse-submit"
+              title={t('mobile.expenseForm.parseButton')}
+              size="sm"
+              loading={parse.isPending}
+              disabled={!parseText.trim() || voice.listening}
+              onPress={() => runParse()}
+            />
+            <VoiceButton testID="expense-parse-voice" voice={voice} disabled={parse.isPending} />
+          </View>
+        </ParsePanel>
       )}
 
       {errors.form ? <Banner tone="danger" text={errors.form} testID="expense-form-error" /> : null}
 
-      <Input
+      <AmountField
         testID="expense-amount"
         label={t('groupDetail.addExpenseModal.totalAmount')}
-        placeholder={t('groupDetail.addExpenseModal.amountPlaceholder')}
-        keyboardType="decimal-pad"
         value={amountText}
         onChangeText={setAmountText}
         error={errors.amount}
@@ -218,107 +232,102 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
         showCount
         error={errors.description}
       />
-      <CategoryPicker value={shownCategory} onChange={setCategory} error={errors.category} />
-      <DateField value={date} onChange={setDate} error={errors.date} />
+
+      <PersonPicker
+        label={t('groupDetail.addExpenseModal.whoPaid')}
+        testIDPrefix="expense-payer-"
+        people={members.map((member) => ({
+          id: member.userId,
+          label: name(member),
+          avatarName: member.user.name,
+          guest: member.user.isPlaceholder,
+        }))}
+        value={payerId}
+        onChange={setPayerId}
+        error={errors.payer}
+      />
 
       <View style={styles.field}>
-        <Text variant="label" tone="secondary">
-          {t('groupDetail.addExpenseModal.whoPaid')}
-        </Text>
-        <View style={styles.chips}>
-          {members.map((member) => (
-            <Chip
-              key={member.userId}
-              testID={`expense-payer-${member.userId}`}
-              label={name(member)}
-              guest={member.user.isPlaceholder}
-              selected={payerId === member.userId}
-              onPress={() => setPayerId(member.userId)}
+        <View style={styles.splitHead}>
+          <Text variant="label" tone="muted" style={styles.flex}>
+            {t('groupDetail.addExpenseModal.splitOptions')}
+          </Text>
+          <View style={styles.mode}>
+            <Segmented
+              testID="expense-split-mode"
+              value={mode}
+              onChange={setMode}
+              options={[
+                { value: 'equal', label: t('mobile.expenseForm.equal') },
+                { value: 'custom', label: t('mobile.expenseForm.custom') },
+              ]}
             />
-          ))}
+          </View>
         </View>
-        {errors.payer ? (
-          <Text variant="caption" tone="danger">
-            {errors.payer}
+        {members.map((member) => {
+          const checked = selected.has(member.userId);
+          return mode === 'equal' ? (
+            <Pressable
+              key={member.userId}
+              testID={`expense-split-${member.userId}`}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked }}
+              accessibilityLabel={name(member)}
+              onPress={() => toggleSplit(member.userId)}
+              style={[styles.memberRow, { borderBottomColor: colors.border }]}>
+              <View
+                style={[
+                  styles.box,
+                  checked ? { backgroundColor: colors.primary, borderColor: colors.primary } : { borderColor: colors.borderStrong },
+                ]}>
+                {checked ? <Icon sf="checkmark" md="check" size={14} color={colors.onPrimary} /> : null}
+              </View>
+              <Avatar name={member.user.name} size={32} guest={member.user.isPlaceholder} />
+              <Text variant="bodyStrong" style={styles.flex} numberOfLines={1}>
+                {name(member)}
+              </Text>
+              <Text variant="bodyStrong" tone={checked ? 'default' : 'muted'} style={styles.share}>
+                {checked && totalPaise > 0 ? formatCurrency(equalShares.get(member.userId) ?? 0) : '—'}
+              </Text>
+            </Pressable>
+          ) : (
+            <View key={member.userId} style={[styles.memberRow, { borderBottomColor: colors.border }]}>
+              <Avatar name={member.user.name} size={32} guest={member.user.isPlaceholder} />
+              <Text variant="bodyStrong" style={styles.flex} numberOfLines={1}>
+                {name(member)}
+              </Text>
+              <View style={styles.customInput}>
+                <Input
+                  testID={`expense-custom-${member.userId}`}
+                  accessibilityLabel={
+                    member.userId === viewerId ? t('mobile.expenseForm.yourShare') : t('mobile.expenseForm.shareOf', { name: name(member) })
+                  }
+                  placeholder="0"
+                  keyboardType="decimal-pad"
+                  value={custom[member.userId] ?? ''}
+                  onChangeText={(text) => setCustom((current) => ({ ...current, [member.userId]: text }))}
+                />
+              </View>
+            </View>
+          );
+        })}
+        {mode === 'custom' ? (
+          <Text variant="caption" tone={customTotal === totalPaise ? 'secondary' : 'danger'} testID="expense-custom-total">
+            {t('mobile.expenseForm.customTotal', {
+              entered: formatCurrency(fromPaise(customTotal)),
+              total: formatCurrency(fromPaise(totalPaise)),
+            })}
           </Text>
         ) : null}
-      </View>
-
-      <View style={styles.field}>
-        <Text variant="label" tone="secondary">
-          {t('groupDetail.addExpenseModal.splitOptions')}
-        </Text>
-        <Segmented
-          testID="expense-split-mode"
-          value={mode}
-          onChange={setMode}
-          options={[
-            { value: 'equal', label: t('mobile.expenseForm.equal') },
-            { value: 'custom', label: t('mobile.expenseForm.custom') },
-          ]}
-        />
-        {mode === 'equal' ? (
-          <>
-            <View style={styles.chips}>
-              {members.map((member) => (
-                <Chip
-                  key={member.userId}
-                  testID={`expense-split-${member.userId}`}
-                  label={name(member)}
-                  guest={member.user.isPlaceholder}
-                  selected={selected.has(member.userId)}
-                  onPress={() =>
-                    setSelected((current) => {
-                      const next = new Set(current);
-                      if (next.has(member.userId)) next.delete(member.userId);
-                      else next.add(member.userId);
-                      return next;
-                    })
-                  }
-                />
-              ))}
-            </View>
-            {selected.size > 0 && totalPaise > 0 ? (
-              <Text variant="caption" tone="secondary">
-                {t('groupDetail.addExpenseModal.splitInfo', { amount: (totalPaise / 100 / selected.size).toFixed(2) })}
-              </Text>
-            ) : null}
-          </>
-        ) : (
-          <View style={styles.customList}>
-            {members.map((member) => (
-              <View key={member.userId} style={styles.customRow}>
-                <Text style={styles.flex} numberOfLines={1}>
-                  {name(member)}
-                </Text>
-                <View style={styles.customInput}>
-                  <Input
-                    testID={`expense-custom-${member.userId}`}
-                    accessibilityLabel={
-                      member.userId === viewerId ? t('mobile.expenseForm.yourShare') : t('mobile.expenseForm.shareOf', { name: name(member) })
-                    }
-                    placeholder="0"
-                    keyboardType="decimal-pad"
-                    value={custom[member.userId] ?? ''}
-                    onChangeText={(text) => setCustom((current) => ({ ...current, [member.userId]: text }))}
-                  />
-                </View>
-              </View>
-            ))}
-            <Text variant="caption" tone={customTotal === totalPaise ? 'secondary' : 'danger'} testID="expense-custom-total">
-              {t('mobile.expenseForm.customTotal', {
-                entered: formatCurrency(fromPaise(customTotal)),
-                total: formatCurrency(fromPaise(totalPaise)),
-              })}
-            </Text>
-          </View>
-        )}
         {errors.splits ? (
           <Text variant="caption" tone="danger" testID="expense-splits-error">
             {errors.splits}
           </Text>
         ) : null}
       </View>
+
+      <CategoryPicker value={shownCategory} onChange={setCategory} error={errors.category} />
+      <DateField value={date} onChange={setDate} error={errors.date} />
 
       <Button
         testID="expense-save"
@@ -330,12 +339,49 @@ export function GroupExpenseForm({ groupId, viewerId, members, existing, onMembe
   );
 }
 
+// "Describe it, and we'll fill in the form": one tappable line until opened, so the form itself comes first.
+function ParsePanel({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: ReactNode }) {
+  const { t } = useLanguage();
+  const { colors } = useTheme();
+  return (
+    <View style={[styles.parse, { backgroundColor: colors.primarySoft }]}>
+      <Pressable
+        testID="expense-parse-toggle"
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        accessibilityLabel={t('mobile.expenseForm.parseTitle')}
+        onPress={onToggle}
+        style={styles.parseHead}>
+        <Icon sf="sparkles" md="auto_awesome" size={18} color={colors.primaryText} />
+        <Text variant="bodyStrong" tone="primary" style={styles.flex}>
+          {t('mobile.expenseForm.parseTitle')}
+        </Text>
+        <Icon sf={open ? 'chevron.up' : 'chevron.down'} md={open ? 'expand_less' : 'expand_more'} size={20} color={colors.primaryText} />
+      </Pressable>
+      {open ? <View style={styles.parseBody}>{children}</View> : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  form: { gap: Spacing.three },
+  form: { gap: Spacing.four },
   field: { gap: Spacing.two },
-  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
-  customList: { gap: Spacing.two },
-  customRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  splitHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
+  mode: { width: 180 },
+  memberRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.three,
+    minHeight: 56,
+    paddingVertical: Spacing.two,
+    borderBottomWidth: StyleSheet.hairlineWidth * 2,
+  },
+  box: { width: 24, height: 24, borderRadius: 7, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center' },
+  share: { fontVariant: ['tabular-nums'], fontWeight: '700' },
   customInput: { width: 120 },
+  parse: { borderRadius: Radius.lg, paddingHorizontal: Spacing.three },
+  parseHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 52 },
+  parseBody: { gap: Spacing.two, paddingBottom: Spacing.three },
+  parseActions: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two, flexWrap: 'wrap' },
 });

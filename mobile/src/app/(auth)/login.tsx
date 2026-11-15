@@ -8,6 +8,7 @@ import { googleSignInSupport } from '@/auth/google-sign-in';
 import { GoogleSignInButton } from '@/components/google-sign-in-button';
 import { Banner } from '@/components/ui/banner';
 import { Button } from '@/components/ui/button';
+import { InkHeader, InkSheet } from '@/components/ui/ink';
 import { Input } from '@/components/ui/input';
 import { Text } from '@/components/ui/text';
 import { API_URL } from '@/constants/config';
@@ -27,17 +28,16 @@ export default function LoginScreen() {
   const [busy, setBusy] = useState<Method | null>(null);
 
   return (
-    <SafeAreaView style={[styles.flex, { backgroundColor: colors.background }]}>
+    <SafeAreaView edges={['top']} style={[styles.flex, { backgroundColor: colors.ink }]}>
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-          <View style={styles.header}>
-            <Text variant="title" align="center">
+        <ScrollView style={{ backgroundColor: colors.background }} contentContainerStyle={styles.grow} keyboardShouldPersistTaps="handled">
+          <InkHeader style={styles.header}>
+            <Text variant="display" tone="onInk">
               {t('mobile.login.title')}
             </Text>
-            <Text tone="secondary" align="center">
-              {t('auth.tagline')}
-            </Text>
-          </View>
+            <Text tone="onInkSecondary">{t('auth.tagline')}</Text>
+          </InkHeader>
+          <InkSheet style={styles.content}>
           {/* Set by the sign-out that followed the deletion; it clears at the next sign-in. */}
           {notice === 'accountDeleted' && <Banner testID="login-account-deleted" text={t('mobile.account.deleted')} />}
           {API_URL ? (
@@ -49,6 +49,7 @@ export default function LoginScreen() {
           ) : (
             <Banner testID="login-config-error" text={t('mobile.dev.missingApiUrl')} tone="danger" />
           )}
+          </InkSheet>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -183,8 +184,9 @@ function DevLoginForm({ busy, setBusy }: LockProps) {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  content: { flexGrow: 1, justifyContent: 'center', padding: Spacing.four, gap: Spacing.four },
-  header: { gap: Spacing.two },
+  grow: { flexGrow: 1 },
+  content: { paddingTop: Spacing.five, paddingBottom: Spacing.five, gap: Spacing.four },
+  header: { gap: Spacing.two, paddingTop: Spacing.six * 2, paddingBottom: Spacing.six + 28 },
   form: { gap: Spacing.three },
   devForm: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: Spacing.four },
 });

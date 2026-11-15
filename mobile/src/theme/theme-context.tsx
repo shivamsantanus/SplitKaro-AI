@@ -3,13 +3,14 @@ import { Appearance, useColorScheme } from 'react-native';
 
 import { savePreference } from '@/preferences/preferences';
 import { buildColors, type Accent, type ColorScheme, type ThemeColors, type ThemeMode } from '@/theme/palette';
-import { FONT_FAMILY } from '@/theme/tokens';
+import { DISPLAY_FONT_FAMILY, FONT_FAMILY } from '@/theme/tokens';
 
 type ThemeContextValue = {
   colors: ThemeColors;
-  // Spread into text styles; empty when Inter failed to load, so text keeps the system font
-  // rather than naming a family the platform doesn't have.
+  // Spread into text styles; empty when the fonts failed to load, so text keeps the system font
+  // rather than naming a family the platform doesn't have. displayFont is for numbers and titles.
   font: { fontFamily?: string };
+  displayFont: { fontFamily?: string };
   scheme: ColorScheme;
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
@@ -28,12 +29,12 @@ function applyNativeScheme(mode: ThemeMode) {
 export function AppThemeProvider({
   initialMode,
   initialAccent,
-  interLoaded,
+  fontsLoaded,
   children,
 }: {
   initialMode: ThemeMode;
   initialAccent: Accent;
-  interLoaded: boolean;
+  fontsLoaded: boolean;
   children: ReactNode;
 }) {
   const [mode, setModeState] = useState(initialMode);
@@ -58,7 +59,8 @@ export function AppThemeProvider({
     <ThemeContext
       value={{
         colors: buildColors(scheme, accent),
-        font: interLoaded ? { fontFamily: FONT_FAMILY } : {},
+        font: fontsLoaded ? { fontFamily: FONT_FAMILY } : {},
+        displayFont: fontsLoaded ? { fontFamily: DISPLAY_FONT_FAMILY } : {},
         scheme,
         mode,
         setMode,

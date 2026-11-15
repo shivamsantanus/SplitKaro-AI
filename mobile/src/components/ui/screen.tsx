@@ -4,7 +4,7 @@ import { SafeAreaView, type Edge } from 'react-native-safe-area-context';
 
 import { useOnline } from '@/hooks/use-online';
 import { useTheme } from '@/theme/theme-context';
-import { Spacing } from '@/theme/tokens';
+import { Gutter, Spacing } from '@/theme/tokens';
 
 type Props = {
   children: ReactNode;
@@ -15,10 +15,23 @@ type Props = {
   padded?: boolean;
   // A stack header already covers the top inset.
   edges?: Edge[];
+  // The screen starts with an ink header: the status-bar strip is ink and its icons light.
+  ink?: boolean;
+  // Scrolling closes the keyboard, for a form whose list (New Group's friends) the keyboard leaves no room for.
+  dismissKeyboardOnScroll?: boolean;
   testID?: string;
 };
 
-export function Screen({ children, scroll = true, onRefresh, padded = true, edges = ['bottom'], testID }: Props) {
+export function Screen({
+  children,
+  scroll = true,
+  onRefresh,
+  padded = true,
+  edges = ['bottom'],
+  ink = false,
+  dismissKeyboardOnScroll = false,
+  testID,
+}: Props) {
   const { colors } = useTheme();
   const online = useOnline();
   const [refreshing, setRefreshing] = useState(false);
@@ -36,11 +49,17 @@ export function Screen({ children, scroll = true, onRefresh, padded = true, edge
   const content = padded ? styles.padded : undefined;
 
   return (
-    <SafeAreaView testID={testID} edges={edges} style={[styles.flex, { backgroundColor: colors.background }]}>
+    // Only the strip under the status bar is ink; a bottom inset (gesture bar) stays the page colour.
+    <SafeAreaView
+      testID={testID}
+      edges={edges}
+      style={[styles.flex, { backgroundColor: ink && edges.includes('top') ? colors.ink : colors.background }]}>
       {scroll ? (
         <ScrollView
+          style={{ backgroundColor: colors.background }}
           contentContainerStyle={[styles.grow, content]}
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={dismissKeyboardOnScroll ? 'on-drag' : 'none'}
           refreshControl={
             onRefresh ? (
               <RefreshControl
@@ -56,7 +75,7 @@ export function Screen({ children, scroll = true, onRefresh, padded = true, edge
           {children}
         </ScrollView>
       ) : (
-        <View style={[styles.flex, content]}>{children}</View>
+        <View style={[styles.flex, { backgroundColor: colors.background }, content]}>{children}</View>
       )}
     </SafeAreaView>
   );
@@ -65,5 +84,5 @@ export function Screen({ children, scroll = true, onRefresh, padded = true, edge
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   grow: { flexGrow: 1 },
-  padded: { padding: Spacing.three, gap: Spacing.three },
+  padded: { paddingHorizontal: Gutter, paddingVertical: Spacing.three, gap: Spacing.three },
 });

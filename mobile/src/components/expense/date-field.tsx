@@ -35,7 +35,7 @@ export function DateField({ value, onChange, error }: Props) {
         accessibilityRole="button"
         accessibilityLabel={`${label}, ${shown}`}
         onPress={() => setOpen(true)}
-        style={[styles.button, { borderColor: error ? colors.danger : colors.borderStrong, backgroundColor: colors.surface }]}>
+        style={[styles.button, { borderColor: error ? colors.danger : colors.border, backgroundColor: colors.surfaceSunken }]}>
         <Icon sf="calendar" md="calendar_today" size={18} />
         <Text>{shown}</Text>
       </Pressable>
@@ -63,14 +63,14 @@ export function DateField({ value, onChange, error }: Props) {
 }
 
 const styles = StyleSheet.create({
-  field: { gap: Spacing.one },
+  field: { gap: Spacing.two },
   button: {
-    minHeight: 48,
+    minHeight: 52,
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.two,
-    borderRadius: Radius.lg,
-    borderWidth: 1,
+    borderRadius: Radius.md,
+    borderWidth: 1.5,
     paddingHorizontal: Spacing.three,
   },
 });

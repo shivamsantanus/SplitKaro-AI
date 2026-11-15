@@ -31,7 +31,7 @@ export function Input({
   // Uncontrolled fields (no `value`) still need a live count.
   const [typed, setTyped] = useState(rest.defaultValue ?? '');
   const length = Array.from(value ?? typed).length;
-  const borderColor = error ? colors.danger : focused ? colors.primary : colors.borderStrong;
+  const borderColor = error ? colors.danger : focused ? colors.primary : colors.border;
 
   return (
     <View style={styles.field}>
@@ -69,7 +69,7 @@ export function Input({
           styles.input,
           Typography.body,
           font,
-          { color: colors.text, backgroundColor: colors.surface, borderColor },
+          { color: colors.text, backgroundColor: focused ? colors.surface : colors.surfaceSunken, borderColor },
           !editable && styles.disabled,
         ]}
       />
@@ -90,11 +90,11 @@ export function Input({
 }
 
 const styles = StyleSheet.create({
-  field: { gap: Spacing.one },
+  field: { gap: Spacing.two },
   input: {
-    minHeight: 48,
-    borderRadius: Radius.lg,
-    borderWidth: 1,
+    minHeight: 52,
+    borderRadius: Radius.md,
+    borderWidth: 1.5,
     paddingHorizontal: Spacing.three,
     paddingVertical: Spacing.two,
   },

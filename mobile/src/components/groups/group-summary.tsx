@@ -1,63 +1,123 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Switch, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
-import { apiRequest } from '@/api/client';
-import { errorMessage } from '@/api/error-message';
-import type { GroupSummaryResponse, UpdateGroupResponse } from '@/api/types';
+import type { GroupSummaryResponse } from '@/api/types';
 import { CategoryIcon } from '@/components/category-icon';
 import { AmountText } from '@/components/ui/amount-text';
 import { Avatar } from '@/components/ui/avatar';
-import { Badge } from '@/components/ui/badge';
 import { Banner } from '@/components/ui/banner';
+import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Icon } from '@/components/ui/icon';
-import { Text } from '@/components/ui/text';
-import { useOnline } from '@/hooks/use-online';
+import { InkHeader, InkSheet } from '@/components/ui/ink';
+import { Text, type TextTone } from '@/components/ui/text';
 import { useLanguage } from '@/i18n/language-context';
+import type { Translate } from '@/i18n/translations';
 import { categoryLabelKey } from '@/lib/categories';
 import { formatAmount, formatCurrency, roundCurrencyAmount } from '@/lib/currency';
-import { invalidateAfter } from '@/query/invalidate';
 import { useTheme } from '@/theme/theme-context';
-import { Radius, Spacing } from '@/theme/tokens';
+import { Gutter, Radius, Spacing } from '@/theme/tokens';
 
 // The server rounds balances to paise, so anything from half a paisa up is a real row (API_CONTRACT §1.11).
 const BALANCE_EPSILON = 0.005;
 
 type Props = { summary: GroupSummaryResponse; viewerId: string };
+type Named = (name: string | null | undefined, userId: string, isFormerMember?: boolean) => string;
+type Panel = 'balances' | 'insights' | 'whoOwes' | null;
 
-// Everything above the feed on the web's group page: members, balances, simplify, Who Owes Whom, Insights.
+// Everything above the feed: the ink header (your net in the group, members, and the Balances, Who Owes
+// Whom and Insights toggles) and the open panel at the top of the sheet. Every panel starts closed so the
+// expense list comes first; the net in the header already says where you stand.
+// Simplify payments lives in group settings only (Phase 12).
 export function GroupSummaryHeader({ summary, viewerId }: Props) {
   const { t } = useLanguage();
+  const { colors } = useTheme();
+  const [panel, setPanel] = useState<Panel>(null);
   const currentMemberIds = new Set(summary.members.map((member) => member.userId));
   // Rows involving someone who left carry isFormerMember; only the side no longer in members gets the marker.
-  const named = (name: string | null | undefined, userId: string, isFormerMember?: boolean) =>
+  const named: Named = (name, userId, isFormerMember) =>
     `${name || t('groupDetail.someone')}${isFormerMember === true && !currentMemberIds.has(userId) ? ` ${t('groupDetail.formerMember')}` : ''}`;
   const visibleDebts = summary.debts.filter((debt) => Math.abs(debt.amount) >= BALANCE_EPSILON);
+  // Transfers the viewer isn't part of; their own rows are in Balances.
+  const others = summary.isSolo
+    ? []
+    : summary.groupDebts.filter((debt) => debt.fromUserId !== viewerId && debt.toUserId !== viewerId);
+  const hasInsights = summary.stats.total > 0;
+  const toggle = (next: Exclude<Panel, null>) => setPanel((current) => (current === next ? null : next));
 
   return (
-    <View style={styles.container}>
-      <MembersRow summary={summary} />
-      {!summary.isSolo && summary.isArchived && <Banner text={t('mobile.groupDetail.archived')} />}
+    <>
+      <InkHeader testID="group-ink">
+        <NetBalance visibleDebts={visibleDebts} />
+        <MembersRow summary={summary} />
+        {hasInsights || others.length > 0 || visibleDebts.length > 0 ? (
+          // One line that scrolls sideways, bleeding to the screen edge: wrapping to a second row made the
+          // header taller than the feed it is meant to leave room for.
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.togglesScroll}
+            contentContainerStyle={styles.toggles}>
+            {visibleDebts.length > 0 && (
+              <Button
+                testID="group-balances-toggle"
+                title={`${t('groupDetail.balances')} · ${visibleDebts.length}`}
+                variant="onInk"
+                size="sm"
+                expanded={panel === 'balances'}
+                icon={<Icon sf="banknote" md="payments" size={16} color={colors.onInk} />}
+                onPress={() => toggle('balances')}
+              />
+            )}
+            {others.length > 0 && (
+              <Button
+                testID="group-who-owes"
+                title={`${t('mobile.groupDetail.whoOwesWhom')} · ${others.length}`}
+                variant="onInk"
+                size="sm"
+                expanded={panel === 'whoOwes'}
+                icon={<Icon sf="arrow.left.arrow.right" md="swap_horiz" size={16} color={colors.onInk} />}
+                onPress={() => toggle('whoOwes')}
+              />
+            )}
+            {hasInsights && (
+              <Button
+                testID="group-insights"
+                title={t('groupDetail.insights.title')}
+                variant="onInk"
+                size="sm"
+                expanded={panel === 'insights'}
+                icon={<Icon sf="chart.bar" md="bar_chart" size={16} color={colors.onInk} />}
+                onPress={() => toggle('insights')}
+              />
+            )}
+          </ScrollView>
+        ) : null}
+      </InkHeader>
 
-      {visibleDebts.length > 0 && (
-        <View style={styles.section} testID="group-balances">
-          <Text variant="label" tone="secondary">
-            {t('groupDetail.balances')}
-          </Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
+      <InkSheet style={styles.sheet}>
+        {!summary.isSolo && summary.isArchived && <Banner text={t('mobile.groupDetail.archived')} />}
+        {panel === 'insights' && hasInsights && <Insights summary={summary} visibleDebts={visibleDebts} />}
+        {panel === 'whoOwes' && others.length > 0 && !summary.isSolo && (
+          <WhoOwesWhom summary={summary} viewerId={viewerId} named={named} others={others} />
+        )}
+        {panel === 'balances' && visibleDebts.length > 0 && (
+          <View style={styles.section} testID="group-balances">
+            <Text variant="label" tone="muted">
+              {t('groupDetail.balances')}
+            </Text>
             {visibleDebts.map((debt) => {
               const former =
                 (debt as { isFormerMember?: boolean }).isFormerMember === true && !currentMemberIds.has(debt.userId);
               const theyPay = debt.amount > 0;
               return (
-                <BalanceChip
+                <BalanceRow
                   key={debt.userId}
                   testID={`group-balance-${debt.userId}`}
                   label={named(debt.name, debt.userId, former)}
                   amount={debt.amount}
-                  onPress={() =>
+                  onSettle={() =>
                     openSettle({
                       groupId: summary.id,
                       payerId: theyPay ? debt.userId : viewerId,
@@ -73,30 +133,75 @@ export function GroupSummaryHeader({ summary, viewerId }: Props) {
                 />
               );
             })}
-          </ScrollView>
-        </View>
-      )}
+          </View>
+        )}
+      </InkSheet>
+    </>
+  );
+}
 
-      {!summary.isSolo && <SimplifyToggle summary={summary} viewerId={viewerId} />}
-      {!summary.isSolo && <WhoOwesWhom summary={summary} viewerId={viewerId} named={named} />}
-      <Insights summary={summary} visibleDebts={visibleDebts} />
+// Your net in the group, as the header and Insights show it.
+function describeNet(visibleDebts: { amount: number }[], t: Translate) {
+  const netBalance = visibleDebts.reduce((sum, debt) => sum + debt.amount, 0);
+  const owedToYou = netBalance >= BALANCE_EPSILON;
+  const youOwe = netBalance <= -BALANCE_EPSILON;
+  // Pairwise debts can cancel to a zero net while rows remain open, and those rows still block leaving.
+  const settled = visibleDebts.length === 0;
+  return {
+    owedToYou,
+    youOwe,
+    text: owedToYou
+      ? `+${formatCurrency(netBalance)}`
+      : youOwe
+        ? `−${formatCurrency(Math.abs(netBalance))}`
+        : settled
+          ? t('groupDetail.insights.settled')
+          : formatCurrency(0),
+    note: owedToYou
+      ? t('groupDetail.insights.othersOweYou')
+      : youOwe
+        ? t('groupDetail.insights.youOweOthers')
+        : settled
+          ? t('groupDetail.insights.allClear')
+          : t('groupDetail.insights.balancesOpen'),
+  };
+}
+
+function NetBalance({ visibleDebts }: { visibleDebts: { amount: number }[] }) {
+  const { t } = useLanguage();
+  const { owedToYou, youOwe, text, note } = describeNet(visibleDebts, t);
+  const tone: TextTone = owedToYou ? 'inkPositive' : youOwe ? 'inkNegative' : 'onInk';
+
+  return (
+    <View accessible accessibilityLabel={`${t('groupDetail.insights.netBalance')}, ${text.replace('−', '-')}, ${note}`} testID="group-net">
+      <Text variant="label" tone="onInkSecondary">
+        {t('groupDetail.insights.netBalance')}
+      </Text>
+      <Text variant="hero" tone={tone} numberOfLines={1} adjustsFontSizeToFit>
+        {text}
+      </Text>
+      <Text variant="caption" tone="onInkSecondary">
+        {note}
+      </Text>
     </View>
   );
 }
 
 function MembersRow({ summary }: { summary: GroupSummaryResponse }) {
   const { t } = useLanguage();
+  const { colors } = useTheme();
+  const total = summary.stats.total > 0 ? ` · ${t('groups.totalAmount', { amount: formatAmount(summary.stats.total) })}` : '';
   return (
     <View style={styles.members}>
       <View style={styles.avatars}>
-        {summary.members.slice(0, 3).map((member) => (
-          <View key={member.userId} style={styles.avatar}>
+        {summary.members.slice(0, 4).map((member) => (
+          <View key={member.userId} style={[styles.avatar, { borderColor: colors.ink }]}>
             <Avatar name={member.user.name} size={28} guest={member.user.isPlaceholder === true} />
           </View>
         ))}
       </View>
-      <Text variant="caption" tone="secondary">
-        {t('groupDetail.members', { count: summary.members.length })}
+      <Text variant="caption" tone="onInkSecondary" style={styles.flex} numberOfLines={1}>
+        {`${t('groupDetail.members', { count: summary.members.length })}${total}`}
       </Text>
     </View>
   );
@@ -124,104 +229,27 @@ function openSettle({ amount, cap, formerName, ...rest }: SettleParams) {
   });
 }
 
-function BalanceChip({
-  label,
-  amount,
-  onPress,
-  testID,
-}: {
-  label: string;
-  amount: number;
-  onPress: () => void;
-  testID?: string;
-}) {
+function BalanceRow({ label, amount, onSettle, testID }: { label: string; amount: number; onSettle: () => void; testID?: string }) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const owedToYou = amount > 0;
+  const note = owedToYou ? t('groups.people.owesYou') : t('groups.people.youOwe');
   return (
-    <Pressable
-      testID={testID}
-      accessibilityRole="button"
-      accessibilityLabel={`${label}, ${formatCurrency(Math.abs(amount))}`}
-      accessibilityHint={t('groupDetail.settle')}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.balanceChip,
-        {
-          backgroundColor: owedToYou ? colors.positiveSoft : colors.negativeSoft,
-          borderColor: colors.border,
-        },
-        pressed && styles.pressed,
-      ]}>
-      <Text variant="caption" tone={owedToYou ? 'positive' : 'negative'} style={styles.bold} numberOfLines={1}>
-        {label}
-      </Text>
-      <AmountText amount={amount} tone="balance" signed variant="caption" />
-      <Icon sf="chevron.right" md="chevron_right" size={14} color={owedToYou ? colors.positive : colors.negative} />
-    </Pressable>
-  );
-}
-
-function SimplifyToggle({
-  summary,
-  viewerId,
-}: {
-  summary: Extract<GroupSummaryResponse, { isSolo?: undefined }>;
-  viewerId: string;
-}) {
-  const { t } = useLanguage();
-  const { colors } = useTheme();
-  const online = useOnline();
-  const queryClient = useQueryClient();
-  const isAdmin = summary.members.some((member) => member.userId === viewerId && member.role === 'ADMIN');
-  const update = useMutation({
-    mutationFn: (simplifyDebts: boolean) =>
-      apiRequest<UpdateGroupResponse>(`/api/groups/${encodeURIComponent(summary.id)}`, {
-        method: 'PUT',
-        body: { simplifyDebts },
-      }),
-    // A refusal (409 FORMER_MEMBER_BALANCES) can mean the shown state is stale, so refetch either way.
-    onSettled: () =>
-      invalidateAfter(queryClient, {
-        type: 'groupUpdated',
-        groupId: summary.id,
-      }),
-  });
-  const value = update.isPending && update.variables !== undefined ? update.variables : summary.simplifyDebts;
-
-  return (
-    <Card testID="group-simplify">
-      <View style={styles.row}>
-        <View style={styles.flex}>
-          <Text variant="bodyStrong">{t('groupDetail.settingsModal.simplifyPayments')}</Text>
-          <Text variant="caption" tone="secondary">
-            {t('groupDetail.settingsModal.simplifyDescription')}
+    <View style={[styles.balanceRow, { borderBottomColor: colors.border }]}>
+      <Avatar name={label} size={36} />
+      <View style={styles.flex} accessible accessibilityLabel={`${label}, ${note}, ${formatCurrency(Math.abs(amount))}`}>
+        <Text variant="bodyStrong" numberOfLines={1}>
+          {label}
+        </Text>
+        <View style={styles.inline}>
+          <AmountText amount={amount} tone="balance" signed variant="heading" style={styles.balanceAmount} />
+          <Text variant="caption" tone="muted">
+            {note}
           </Text>
         </View>
-        {/* Android barely dims a disabled Switch; non-admins need to see it's read-only. */}
-        <View style={!isAdmin && styles.readOnly}>
-          <Switch
-            testID="group-simplify-switch"
-            accessibilityLabel={t('groupDetail.settingsModal.simplifyPayments')}
-            value={value}
-            disabled={!isAdmin || !online || update.isPending}
-            onValueChange={(next) => update.mutate(next)}
-            trackColor={{ false: colors.borderStrong, true: colors.primary }}
-            thumbColor={value ? colors.onPrimary : colors.textMuted}
-          />
-        </View>
       </View>
-      {!isAdmin && (
-        <Text variant="caption" tone="muted">
-          {t('mobile.groupDetail.adminOnly')}
-        </Text>
-      )}
-      {update.isError && (
-        <Text variant="caption" tone="danger" testID="group-simplify-error">
-          {errorMessage(update.error, t)}
-        </Text>
-      )}
-    </Card>
+      <Button testID={testID} title={t('groupDetail.settle')} variant="secondary" size="sm" onPress={onSettle} />
+    </View>
   );
 }
 
@@ -229,169 +257,132 @@ function WhoOwesWhom({
   summary,
   viewerId,
   named,
+  others,
 }: {
   summary: Extract<GroupSummaryResponse, { isSolo?: undefined }>;
   viewerId: string;
-  named: (name: string | null | undefined, userId: string, isFormerMember?: boolean) => string;
+  named: Named;
+  others: Extract<GroupSummaryResponse, { isSolo?: undefined }>['groupDebts'];
 }) {
   const { t } = useLanguage();
-  const [open, setOpen] = useState(false);
-  // Transfers the viewer isn't part of; their own rows are in the balances strip.
-  const others = summary.groupDebts.filter((debt) => debt.fromUserId !== viewerId && debt.toUserId !== viewerId);
-  if (others.length === 0) return null;
+  const { colors } = useTheme();
   // Q29: someone else's payment is recorded by them, except that an admin records a guest's side (guests can't sign in).
   const isAdmin = summary.members.some((member) => member.userId === viewerId && member.role === 'ADMIN');
   const guestIds = new Set(summary.members.filter((member) => member.user.isPlaceholder).map((member) => member.userId));
 
+  // Names of any length: payer on one line, "owes <receiver>" on the next, amount in its own right column.
   return (
-    <Card testID="group-who-owes">
-      <Collapsible open={open} onToggle={() => setOpen((v) => !v)} title={t('mobile.groupDetail.whoOwesWhom')}>
-        <Badge label={String(others.length)} />
-      </Collapsible>
-      {open &&
-        others.map((debt) => (
-          <View key={`${debt.fromUserId}-${debt.toUserId}`} style={styles.row}>
-            <Text variant="caption" tone="negative" style={[styles.flex, styles.bold]} numberOfLines={1}>
-              {named(debt.fromName, debt.fromUserId, debt.isFormerMember)}
-            </Text>
-            <Text variant="label" tone="secondary">
-              {t('mobile.groupDetail.owes')}
-            </Text>
-            <Text variant="caption" tone="positive" style={[styles.flex, styles.bold]} numberOfLines={1}>
-              {named(debt.toName, debt.toUserId, debt.isFormerMember)}
-            </Text>
-            <AmountText amount={debt.amount} variant="caption" />
-            {isAdmin && (guestIds.has(debt.fromUserId) || guestIds.has(debt.toUserId)) && (
-              <Pressable
-                testID={`group-who-settle-${debt.fromUserId}-${debt.toUserId}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${t('groupDetail.settle')}: ${debt.fromName} → ${debt.toName}`}
-                hitSlop={8}
-                onPress={() =>
-                  openSettle({
-                    groupId: summary.id,
-                    payerId: debt.fromUserId,
-                    receiverId: debt.toUserId,
-                    payerName: debt.fromName,
-                    receiverName: debt.toName,
-                    amount: debt.amount,
-                  })
-                }>
-                <Text variant="caption" tone="primary" style={styles.bold}>
-                  {t('groupDetail.settle')}
-                </Text>
-              </Pressable>
-            )}
+    <View style={styles.section} testID="group-who-owes-panel">
+      <Text variant="label" tone="muted">
+        {t('mobile.groupDetail.whoOwesWhom')}
+      </Text>
+      {others.map((debt) => {
+        const from = named(debt.fromName, debt.fromUserId, debt.isFormerMember);
+        const to = named(debt.toName, debt.toUserId, debt.isFormerMember);
+        const owes = t('mobile.groupDetail.owes', { name: to });
+        return (
+          <View key={`${debt.fromUserId}-${debt.toUserId}`} style={[styles.balanceRow, { borderBottomColor: colors.border }]}>
+            <View style={styles.pair}>
+              <Avatar name={from} size={34} guest={guestIds.has(debt.fromUserId)} />
+              <View style={[styles.pairTo, { borderColor: colors.background }]}>
+                <Avatar name={to} size={22} guest={guestIds.has(debt.toUserId)} />
+              </View>
+            </View>
+            <View style={styles.flex} accessible accessibilityLabel={`${from} ${owes}, ${formatCurrency(debt.amount)}`}>
+              <Text variant="bodyStrong" numberOfLines={1}>
+                {from}
+              </Text>
+              <Text variant="caption" tone="secondary" numberOfLines={1}>
+                {owes}
+              </Text>
+            </View>
+            <View style={styles.trailing}>
+              <AmountText amount={debt.amount} variant="bodyStrong" style={styles.bold} />
+              {isAdmin && (guestIds.has(debt.fromUserId) || guestIds.has(debt.toUserId)) && (
+                <Pressable
+                  testID={`group-who-settle-${debt.fromUserId}-${debt.toUserId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${t('groupDetail.settle')}: ${from} → ${to}`}
+                  hitSlop={12}
+                  onPress={() =>
+                    openSettle({
+                      groupId: summary.id,
+                      payerId: debt.fromUserId,
+                      receiverId: debt.toUserId,
+                      payerName: debt.fromName,
+                      receiverName: debt.toName,
+                      amount: debt.amount,
+                    })
+                  }>
+                  <Text variant="caption" tone="primary" style={styles.bold}>
+                    {t('groupDetail.settle')}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
           </View>
-        ))}
-    </Card>
+        );
+      })}
+    </View>
   );
 }
 
 function Insights({ summary, visibleDebts }: { summary: GroupSummaryResponse; visibleDebts: { amount: number }[] }) {
   const { t } = useLanguage();
   const { colors } = useTheme();
-  const [open, setOpen] = useState(false);
   const { stats } = summary;
-  if (!(stats.total > 0)) return null;
-
-  const netBalance = visibleDebts.reduce((sum, debt) => sum + debt.amount, 0);
-  const owedToYou = netBalance >= BALANCE_EPSILON;
-  const youOwe = netBalance <= -BALANCE_EPSILON;
-  // Pairwise debts can cancel to a zero net while rows remain open, and those rows still block leaving.
-  const settled = visibleDebts.length === 0;
-  const netText = owedToYou
-    ? `+${formatCurrency(netBalance)}`
-    : youOwe
-      ? `−${formatCurrency(Math.abs(netBalance))}`
-      : settled
-        ? t('groupDetail.insights.settled')
-        : formatCurrency(0);
-  const netTone = owedToYou ? 'positive' : youOwe ? 'negative' : 'secondary';
+  const net = describeNet(visibleDebts, t);
+  const netTone = net.owedToYou ? 'positive' : net.youOwe ? 'negative' : 'secondary';
   const categoryTotal = stats.categories.reduce((sum, item) => sum + item.total, 0);
 
   return (
-    <Card testID="group-insights">
-      <Collapsible open={open} onToggle={() => setOpen((v) => !v)} title={t('groupDetail.insights.title')}>
-        <Text variant="label" tone={netTone}>
-          {netText}
-        </Text>
-        <Text variant="caption" tone="muted">
-          {t('groups.totalAmount', { amount: formatAmount(stats.total) })}
-        </Text>
-      </Collapsible>
-      {open && (
-        <>
-          <View style={styles.statsGrid}>
-            <Stat
-              label={t('groupDetail.insights.groupTotal')}
-              value={formatCurrency(stats.total)}
-              note={t('mobile.groupDetail.expenseCount', {
-                count: stats.expenseCount,
-              })}
-            />
-            <Stat
-              label={t('groupDetail.insights.myShare')}
-              value={formatCurrency(stats.myShare)}
-              note={`${Math.round((stats.myShare / stats.total) * 100)}${t('groupDetail.insights.percentOfTotal')}`}
-            />
-            <Stat
-              label={t('groupDetail.insights.iPaid')}
-              value={formatCurrency(stats.iPaid)}
-              note={
-                stats.settledOut > 0
-                  ? t('mobile.groupDetail.settledAmount', {
-                      amount: formatCurrency(stats.settledOut),
-                    })
-                  : t('groupDetail.insights.asPayer')
-              }
-            />
-            <Stat
-              label={t('groupDetail.insights.netBalance')}
-              value={netText}
-              tone={netTone}
-              note={
-                owedToYou
-                  ? t('groupDetail.insights.othersOweYou')
-                  : youOwe
-                    ? t('groupDetail.insights.youOweOthers')
-                    : settled
-                      ? t('groupDetail.insights.allClear')
-                      : t('groupDetail.insights.balancesOpen')
-              }
-            />
-          </View>
-          {stats.categories.length > 0 && (
-            <View style={styles.section}>
-              <Text variant="label" tone="secondary">
-                {t('groupDetail.insights.byCategory')}
-              </Text>
-              {stats.categories.slice(0, 5).map((item) => {
-                const pct = categoryTotal > 0 ? (item.total / categoryTotal) * 100 : 0;
-                return (
-                  <View key={item.category} style={styles.row}>
-                    <CategoryIcon category={item.category} size={14} color={colors.primaryText} />
-                    <Text variant="caption" tone="secondary" style={styles.categoryLabel} numberOfLines={1}>
-                      {t(categoryLabelKey(item.category))}
-                    </Text>
-                    <View style={[styles.track, { backgroundColor: colors.surfaceSunken }]}>
-                      <View
-                        style={[
-                          styles.fill,
-                          {
-                            backgroundColor: colors.primary,
-                            width: `${Math.max(pct, 3)}%`,
-                          },
-                        ]}
-                      />
-                    </View>
-                    <AmountText amount={roundCurrencyAmount(item.total)} variant="caption" style={styles.categoryAmount} />
-                  </View>
-                );
-              })}
-            </View>
-          )}
-        </>
+    <Card testID="group-insights-panel">
+      <Text variant="label" tone="muted">
+        {t('groupDetail.insights.title')}
+      </Text>
+      <View style={styles.statsGrid}>
+        <Stat
+          label={t('groupDetail.insights.groupTotal')}
+          value={formatCurrency(stats.total)}
+          note={t('mobile.groupDetail.expenseCount', { count: stats.expenseCount })}
+        />
+        <Stat
+          label={t('groupDetail.insights.myShare')}
+          value={formatCurrency(stats.myShare)}
+          note={`${Math.round((stats.myShare / stats.total) * 100)}${t('groupDetail.insights.percentOfTotal')}`}
+        />
+        <Stat
+          label={t('groupDetail.insights.iPaid')}
+          value={formatCurrency(stats.iPaid)}
+          note={
+            stats.settledOut > 0
+              ? t('mobile.groupDetail.settledAmount', { amount: formatCurrency(stats.settledOut) })
+              : t('groupDetail.insights.asPayer')
+          }
+        />
+        <Stat label={t('groupDetail.insights.netBalance')} value={net.text} tone={netTone} note={net.note} />
+      </View>
+      {stats.categories.length > 0 && (
+        <View style={styles.section}>
+          <Text variant="label" tone="muted">
+            {t('groupDetail.insights.byCategory')}
+          </Text>
+          {stats.categories.slice(0, 5).map((item) => {
+            const pct = categoryTotal > 0 ? (item.total / categoryTotal) * 100 : 0;
+            return (
+              <View key={item.category} style={styles.row}>
+                <CategoryIcon category={item.category} size={14} color={colors.primaryText} />
+                <Text variant="caption" tone="secondary" style={styles.categoryLabel} numberOfLines={1}>
+                  {t(categoryLabelKey(item.category))}
+                </Text>
+                <View style={[styles.track, { backgroundColor: colors.surfaceSunken }]}>
+                  <View style={[styles.fill, { backgroundColor: colors.primary, width: `${Math.max(pct, 3)}%` }]} />
+                </View>
+                <AmountText amount={roundCurrencyAmount(item.total)} variant="caption" style={styles.categoryAmount} />
+              </View>
+            );
+          })}
+        </View>
       )}
     </Card>
   );
@@ -410,11 +401,11 @@ function Stat({
 }) {
   const { colors } = useTheme();
   return (
-    <View style={[styles.stat, { backgroundColor: colors.surfaceMuted }]}>
-      <Text variant="label" tone="secondary" numberOfLines={1}>
+    <View style={[styles.stat, { backgroundColor: colors.surfaceSunken }]}>
+      <Text variant="label" tone="muted" numberOfLines={1}>
         {label}
       </Text>
-      <Text variant="bodyStrong" tone={tone} numberOfLines={1} adjustsFontSizeToFit>
+      <Text variant="heading" tone={tone} numberOfLines={1} adjustsFontSizeToFit>
         {value}
       </Text>
       <Text variant="caption" tone="muted" numberOfLines={1}>
@@ -424,66 +415,39 @@ function Stat({
   );
 }
 
-function Collapsible({
-  open,
-  onToggle,
-  title,
-  children,
-}: {
-  open: boolean;
-  onToggle: () => void;
-  title: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ expanded: open }}
-      accessibilityLabel={title}
-      onPress={onToggle}
-      style={styles.row}>
-      <Text variant="label" tone="secondary">
-        {title}
-      </Text>
-      {children}
-      <View style={styles.flex} />
-      <Icon sf={open ? 'chevron.up' : 'chevron.down'} md={open ? 'expand_less' : 'expand_more'} size={18} />
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  readOnly: { opacity: 0.45 },
-  pressed: { opacity: 0.75 },
   bold: { fontWeight: '700' },
-  container: { gap: Spacing.three, paddingBottom: Spacing.three },
-  section: { gap: Spacing.two },
-  row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  togglesScroll: { marginHorizontal: -Gutter },
+  toggles: { flexDirection: 'row', gap: Spacing.two, paddingHorizontal: Gutter },
+  sheet: { flexGrow: 0, paddingBottom: Spacing.two },  section: { gap: Spacing.two },
+  row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, minHeight: 32 },
+  inline: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.two },
   members: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
   avatars: { flexDirection: 'row' },
-  avatar: { marginRight: -8 },
-  strip: { gap: Spacing.two },
-  balanceChip: {
+  avatar: { marginRight: -8, borderWidth: 2, borderRadius: Radius.pill },
+  balanceRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two,
-    maxWidth: 260,
-    paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.two,
-    borderRadius: Radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.three,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth * 2,
   },
+  balanceAmount: { fontSize: 17, lineHeight: 22 },
+  // The receiver's small avatar sits on the payer's bottom-right edge, clear of the payer's initials.
+  pair: { width: 56, height: 44 },
+  pairTo: { position: 'absolute', left: 28, top: 18, borderWidth: 2, borderRadius: Radius.pill },
+  trailing: { alignItems: 'flex-end', gap: Spacing.half },
   statsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   stat: {
     flexBasis: '47%',
     flexGrow: 1,
     borderRadius: Radius.md,
-    padding: Spacing.two,
+    padding: 12,
     gap: Spacing.half,
   },
   categoryLabel: { width: 88 },
-  track: { flex: 1, height: 4, borderRadius: Radius.pill, overflow: 'hidden' },
+  track: { flex: 1, height: 6, borderRadius: Radius.pill, overflow: 'hidden' },
   fill: { height: '100%', borderRadius: Radius.pill },
   categoryAmount: { minWidth: 64, textAlign: 'right' },
 });

@@ -11,7 +11,8 @@ export function roundCurrencyAmount(value: number) {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-// Lakh/crore grouping (12,34,56,789) and 0-2 decimals, like Intl.NumberFormat("en-IN").
+// Lakh/crore grouping (12,34,56,789), like Intl.NumberFormat("en-IN"). Whole rupees have no
+// decimals; anything with paise always shows two ("₹565.60", not "₹565.6": Phase 12, the web follows).
 export function formatAmount(value: number) {
   const rounded = roundCurrencyAmount(value);
   const paise = Math.round(Math.abs(rounded) * 100);
@@ -22,11 +23,11 @@ export function formatAmount(value: number) {
     whole.length <= 3
       ? whole
       : `${whole.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',')},${whole.slice(-3)}`;
-  const decimals = fraction === 0 ? '' : fraction % 10 === 0 ? `.${fraction / 10}` : `.${String(fraction).padStart(2, '0')}`;
+  const decimals = fraction === 0 ? '' : `.${String(fraction).padStart(2, '0')}`;
   return `${rounded < 0 ? '-' : ''}${grouped}${decimals}`;
 }
 
-// Same output as the web's formatCurrency, including "₹-5" for negatives.
+// The web's formatCurrency apart from the two-decimal rule above, including "₹-5" for negatives.
 export function formatCurrency(value: number) {
   return `₹${formatAmount(value)}`;
 }

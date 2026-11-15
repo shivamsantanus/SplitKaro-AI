@@ -1,15 +1,16 @@
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 
 import type { AnalyticsOverview, GroupActivityItem, PersonalTransaction } from '@/api/types';
-import { CategoryIcon } from '@/components/category-icon';
 import { AmountText } from '@/components/ui/amount-text';
+import { Avatar } from '@/components/ui/avatar';
 import { Banner } from '@/components/ui/banner';
-import { Card } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty-state';
 import { ErrorState } from '@/components/ui/error-state';
-import { Icon } from '@/components/ui/icon';
+import { InkChip, InkHeader, InkSheet, InkTile } from '@/components/ui/ink';
+import { LedgerRow, withLedgerDates } from '@/components/ui/ledger';
+import { LinkButton } from '@/components/ui/link-button';
 import { Screen } from '@/components/ui/screen';
 import { Segmented } from '@/components/ui/segmented';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -18,8 +19,9 @@ import { useOverview } from '@/hooks/queries/use-analytics';
 import { useMe } from '@/hooks/queries/use-me';
 import { useOnline } from '@/hooks/use-online';
 import { useLanguage } from '@/i18n/language-context';
+import { categoryLabelKey } from '@/lib/categories';
 import { formatCurrency } from '@/lib/currency';
-import { formatDate, formatMonthYear } from '@/lib/dates';
+import { formatMonthYear, ledgerDate } from '@/lib/dates';
 import { useTheme } from '@/theme/theme-context';
 import { Radius, Spacing } from '@/theme/tokens';
 
@@ -34,151 +36,156 @@ export default function HomeScreen() {
   const firstName = me.data?.name?.trim().split(/\s+/)[0] || t('mobile.dashboard.fallbackName');
 
   return (
-    <Screen edges={['top']} onRefresh={() => Promise.all([overview.refetch(), me.refetch()])} testID="home-screen">
-      <View style={styles.heading}>
-        <Text variant="title">{t('dashboard.greeting', { name: firstName })}</Text>
-        <Text tone="secondary">
-          {t('dashboard.subtitle', { month: formatMonthYear(now.getMonth() + 1, now.getFullYear(), t) })}
-        </Text>
-      </View>
+    <Screen ink edges={['top']} padded={false} onRefresh={() => Promise.all([overview.refetch(), me.refetch()])} testID="home-screen">
+      <InkHeader>
+        <View style={styles.greeting}>
+          <View style={styles.flex}>
+            <Text tone="onInkSecondary">{t('dashboard.greeting', { name: firstName })}</Text>
+            <Text variant="title" tone="onInk">
+              {formatMonthYear(now.getMonth() + 1, now.getFullYear(), t)}
+            </Text>
+          </View>
+          <Avatar name={me.data?.name} size={44} />
+        </View>
+        {overview.data ? <OverviewHeader overview={overview.data} /> : overview.isError ? null : <HeaderSkeleton />}
+      </InkHeader>
 
-      {!online && <Banner text={t('mobile.offline.banner')} />}
-
-      {overview.data ? (
-        <Overview overview={overview.data} />
-      ) : overview.isError ? (
-        <ErrorState testID="home-error" error={overview.error} onRetry={() => overview.refetch()} />
-      ) : (
-        <OverviewSkeleton />
-      )}
+      <InkSheet>
+        {!online && <Banner text={t('mobile.offline.banner')} />}
+        {overview.data ? (
+          <RecentActivity overview={overview.data} />
+        ) : overview.isError ? (
+          <ErrorState testID="home-error" error={overview.error} onRetry={() => overview.refetch()} />
+        ) : (
+          <View accessibilityLabel={t('dashboard.loading')} style={styles.skeleton} testID="home-loading">
+            {[0, 1, 2, 3].map((key) => (
+              <Skeleton key={key} height={48} radius={Radius.md} />
+            ))}
+          </View>
+        )}
+      </InkSheet>
     </Screen>
   );
 }
 
-function Overview({ overview }: { overview: AnalyticsOverview }) {
+function OverviewHeader({ overview }: { overview: AnalyticsOverview }) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
   const { personal, groups } = overview;
-  const [view, setView] = useState<ActivityView>('personal');
+  const saved = personal.netMonthly >= 0;
+  // Zero counts as savings here, as on the web: "+₹0" in emerald.
+  const net = `${saved ? '+' : '−'}${formatCurrency(Math.abs(personal.netMonthly))}`;
 
   return (
     <>
-      <View style={styles.statsRow}>
-        <Card
-          style={styles.stat}
-          onPress={() => router.navigate('/personal')}
-          accessibilityLabel={t('personal.stats.net')}
-          testID="home-net">
-          <View style={styles.statHead}>
-            <View style={[styles.statIcon, { backgroundColor: colors.primarySoft }]}>
-              <Icon sf="wallet.bifold" md="account_balance_wallet" size={16} color={colors.primaryText} />
-            </View>
-            <Text variant="label" tone="secondary" style={styles.flex} numberOfLines={2}>
-              {t('personal.stats.net')}
-            </Text>
-          </View>
-          {/* Zero counts as savings here, as on the web: "+₹0" in emerald. */}
-          <Text variant="amount" tone={personal.netMonthly >= 0 ? 'positive' : 'negative'} numberOfLines={1} adjustsFontSizeToFit>
-            {`${personal.netMonthly >= 0 ? '+' : '−'}${formatCurrency(Math.abs(personal.netMonthly))}`}
-          </Text>
-          <Text variant="caption" tone="secondary">
-            {`${Math.round(personal.savingsRate * 100)}% · ${t('personal.stats.savingsRate')}`}
-          </Text>
-          {/* Q14: the overview leaves group shares out (unlike the Personal tab's default), so say so. */}
-          <Text variant="caption" tone="muted" testID="home-net-scope">
-            {t('mobile.personal.personalOnly')}
-          </Text>
-        </Card>
-
-        <Card
-          style={styles.stat}
-          onPress={() => router.navigate('/groups')}
-          accessibilityLabel={t('dashboard.groupTotal')}
-          testID="home-group-total">
-          <View style={styles.statHead}>
-            <View style={[styles.statIcon, { backgroundColor: colors.positiveSoft }]}>
-              <Icon sf="person.2" md="handshake" size={16} color={colors.positive} />
-            </View>
-            <Text variant="label" tone="secondary" style={styles.flex} numberOfLines={2}>
-              {t('dashboard.groupTotal')}
-            </Text>
-          </View>
-          <AmountText amount={groups.totalPaid} numberOfLines={1} adjustsFontSizeToFit />
-          <Text variant="caption" tone="secondary">
-            {t('dashboard.groupExpenses', { count: groups.expenseCount })}
-          </Text>
-        </Card>
-      </View>
-
-      <Card testID="home-activity">
-        <View style={styles.activityHead}>
-          <View style={styles.flex}>
-            <Text variant="label" tone="secondary">
-              {t('dashboard.recentActivity')}
-            </Text>
-            <Text variant="caption" tone="secondary">
-              {t('dashboard.recentDescription')}
-            </Text>
-          </View>
-          <Text
-            variant="label"
-            tone="primary"
-            accessibilityRole="link"
-            onPress={() => router.navigate(view === 'personal' ? '/personal' : '/groups')}
-            style={styles.viewAll}>
-            {t('dashboard.viewAll')}
-          </Text>
-        </View>
-        <Segmented
-          testID="home-activity-view"
-          value={view}
-          onChange={setView}
-          options={[
-            { value: 'personal', label: t('nav.personal') },
-            { value: 'groups', label: t('nav.groups') },
-          ]}
-        />
-        {view === 'personal' ? (
-          personal.recentTransactions.length > 0 ? (
-            personal.recentTransactions.map((txn) => <PersonalRow key={txn.id} txn={txn} />)
-          ) : (
-            <EmptyState title={t('dashboard.empty.personal')} description={t('dashboard.empty.personalDescription')} />
-          )
-        ) : groups.recentActivity.length > 0 ? (
-          groups.recentActivity.map((item) => <GroupRow key={`${item.type}-${item.id}`} item={item} />)
-        ) : (
-          <EmptyState title={t('dashboard.empty.groups')} description={t('dashboard.empty.groupsDescription')} />
-        )}
-      </Card>
+      <Pressable
+        testID="home-net"
+        accessibilityRole="button"
+        accessibilityLabel={`${t('personal.stats.net')}, ${net.replace('−', '-')}`}
+        onPress={() => router.navigate('/personal')}>
+        <Text variant="label" tone="onInkSecondary">
+          {t('personal.stats.net')}
+        </Text>
+        <Text variant="hero" tone={saved ? 'inkPositive' : 'inkNegative'} numberOfLines={1} adjustsFontSizeToFit>
+          {net}
+        </Text>
+      </Pressable>
+      <InkChip text={`${Math.round(personal.savingsRate * 100)}% · ${t('personal.stats.savingsRate')}`} />
+      {/* Q14: the overview leaves group shares out (unlike the Personal tab's default), so say so. */}
+      <Text variant="caption" tone="onInkSecondary" testID="home-net-scope">
+        {t('mobile.personal.personalOnly')}
+      </Text>
+      <InkTile
+        testID="home-group-total"
+        label={t('dashboard.groupTotal')}
+        value={formatCurrency(groups.totalPaid)}
+        note={t('dashboard.groupExpenses', { count: groups.expenseCount })}
+        onPress={() => router.navigate('/groups')}
+      />
     </>
   );
 }
 
-function PersonalRow({ txn }: { txn: PersonalTransaction }) {
-  const { t } = useLanguage();
+function HeaderSkeleton() {
   const { colors } = useTheme();
-  const income = txn.type === 'INCOME';
   return (
-    <View style={[styles.row, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}>
-      <View style={[styles.rowIcon, { backgroundColor: colors.surface }]}>
-        <CategoryIcon category={txn.category} type={txn.type} size={16} color={income ? colors.positive : colors.primaryText} />
-      </View>
-      <View style={styles.flex}>
-        <Text variant="bodyStrong" numberOfLines={1}>
-          {txn.description}
-        </Text>
-        <Text variant="caption" tone="secondary">
-          {formatDate(txn.transactionDate, t, { utc: true })}
-        </Text>
-      </View>
-      <AmountText amount={txn.amount} variant="bodyStrong" tone={income ? 'positive' : 'default'} />
+    <View style={styles.skeleton}>
+      <Skeleton width={120} height={14} color={colors.inkTile} />
+      <Skeleton width={220} height={48} radius={Radius.md} color={colors.inkTile} />
+      <Skeleton height={72} radius={Radius.lg} color={colors.inkTile} />
     </View>
   );
 }
 
-function GroupRow({ item }: { item: GroupActivityItem }) {
+function RecentActivity({ overview }: { overview: AnalyticsOverview }) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
+  const [view, setView] = useState<ActivityView>('personal');
+  const { personal, groups } = overview;
+
+  return (
+    <View testID="home-activity" style={styles.section}>
+      <View style={styles.sectionHead}>
+        <Text variant="heading" style={styles.flex}>
+          {t('dashboard.recentActivity')}
+        </Text>
+        <LinkButton title={t('dashboard.viewAll')} onPress={() => router.navigate(view === 'personal' ? '/personal' : '/groups')} />
+      </View>
+      <Segmented
+        look="underline"
+        testID="home-activity-view"
+        value={view}
+        onChange={setView}
+        options={[
+          { value: 'personal', label: t('nav.personal') },
+          { value: 'groups', label: t('nav.groups') },
+        ]}
+      />
+      {view === 'personal' ? (
+        personal.recentTransactions.length > 0 ? (
+          <View>
+            {withLedgerDates(personal.recentTransactions, (txn) => ledgerDate(txn.transactionDate, t, { utc: true })).map((row) => (
+              <PersonalRow key={row.item.id} txn={row.item} date={row.date} showDate={row.showDate} />
+            ))}
+          </View>
+        ) : (
+          <EmptyState title={t('dashboard.empty.personal')} description={t('dashboard.empty.personalDescription')} />
+        )
+      ) : groups.recentActivity.length > 0 ? (
+        <View>
+          {withLedgerDates(groups.recentActivity, (item) => ledgerDate(item.createdAt, t)).map((row) => (
+            <GroupRow key={`${row.item.type}-${row.item.id}`} item={row.item} date={row.date} showDate={row.showDate} />
+          ))}
+        </View>
+      ) : (
+        <EmptyState title={t('dashboard.empty.groups')} description={t('dashboard.empty.groupsDescription')} />
+      )}
+    </View>
+  );
+}
+
+type RowDate = Pick<ReturnType<typeof withLedgerDates>[number], 'date' | 'showDate'>;
+
+function PersonalRow({ txn, date, showDate }: { txn: PersonalTransaction } & RowDate) {
+  const { t } = useLanguage();
+  const income = txn.type === 'INCOME';
+  const amount = `${income ? '+' : ''}${formatCurrency(txn.amount)}`;
+  return (
+    <LedgerRow
+      date={date}
+      showDate={showDate}
+      title={txn.description}
+      subtitle={t(categoryLabelKey(txn.category))}
+      accessibilityLabel={`${txn.description}, ${date ? `${date.day} ${date.month}` : ''}, ${amount}`}
+      amount={
+        <Text variant="bodyStrong" tone={income ? 'positive' : 'default'} style={styles.amount}>
+          {amount}
+        </Text>
+      }
+    />
+  );
+}
+
+function GroupRow({ item, date, showDate }: { item: GroupActivityItem } & RowDate) {
+  const { t } = useLanguage();
   const expense = item.type === 'EXPENSE';
   const someone = t('groupDetail.someone');
   const title = expense
@@ -187,61 +194,23 @@ function GroupRow({ item }: { item: GroupActivityItem }) {
   const groupName = item.group?.name || t('mobile.dashboard.groupFallback');
 
   return (
-    <View style={[styles.row, { backgroundColor: colors.surfaceMuted, borderColor: colors.border }]}>
-      <View style={[styles.rowIcon, { backgroundColor: expense ? colors.surface : colors.positiveSoft }]}>
-        {expense ? (
-          <CategoryIcon category={item.category} size={16} color={colors.primaryText} />
-        ) : (
-          <Icon sf="hands.clap" md="handshake" size={16} color={colors.positive} />
-        )}
-      </View>
-      <View style={styles.flex}>
-        <Text variant="bodyStrong" numberOfLines={1}>
-          {title}
-        </Text>
-        <Text variant="caption" tone="secondary" numberOfLines={1}>
-          {`${groupName} • ${formatDate(item.createdAt, t)}`}
-        </Text>
-      </View>
-      <AmountText amount={item.amount} variant="bodyStrong" />
-    </View>
-  );
-}
-
-function OverviewSkeleton() {
-  const { t } = useLanguage();
-  return (
-    <View accessibilityLabel={t('dashboard.loading')} style={styles.skeleton} testID="home-loading">
-      <View style={styles.statsRow}>
-        <View style={styles.stat}>
-          <Skeleton height={112} radius={Radius.card} />
-        </View>
-        <View style={styles.stat}>
-          <Skeleton height={112} radius={Radius.card} />
-        </View>
-      </View>
-      <Skeleton height={280} radius={Radius.card} />
-    </View>
+    <LedgerRow
+      date={date}
+      showDate={showDate}
+      payment={!expense}
+      title={title}
+      subtitle={groupName}
+      accessibilityLabel={`${title}, ${groupName}, ${formatCurrency(item.amount)}`}
+      amount={<AmountText amount={item.amount} variant="bodyStrong" tone={expense ? 'default' : 'positive'} />}
+    />
   );
 }
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  heading: { gap: Spacing.half },
-  statsRow: { flexDirection: 'row', gap: Spacing.three },
-  stat: { flex: 1 },
-  statHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
-  statIcon: { width: 36, height: 36, borderRadius: Radius.md, alignItems: 'center', justifyContent: 'center' },
-  activityHead: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two },
-  viewAll: { paddingVertical: Spacing.one },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.three,
-    padding: Spacing.three,
-    borderRadius: Radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  rowIcon: { width: 40, height: 40, borderRadius: Radius.lg, alignItems: 'center', justifyContent: 'center' },
+  greeting: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
+  section: { gap: Spacing.two },
+  sectionHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  amount: { fontWeight: '700' },
   skeleton: { gap: Spacing.three },
 });

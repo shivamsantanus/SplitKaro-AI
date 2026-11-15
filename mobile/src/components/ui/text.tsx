@@ -1,8 +1,8 @@
-import { Text as RNText, type TextProps as RNTextProps } from 'react-native';
+import { Text as RNText, StyleSheet, type TextProps as RNTextProps } from 'react-native';
 
 import { useTheme } from '@/theme/theme-context';
 import type { ThemeColors } from '@/theme/palette';
-import { Typography, type TypographyVariant } from '@/theme/tokens';
+import { DISPLAY_VARIANTS, Typography, type TypographyVariant } from '@/theme/tokens';
 
 export type TextTone =
   | 'default'
@@ -13,7 +13,11 @@ export type TextTone =
   | 'negative'
   | 'warning'
   | 'danger'
-  | 'onPrimary';
+  | 'onPrimary'
+  | 'onInk'
+  | 'onInkSecondary'
+  | 'inkPositive'
+  | 'inkNegative';
 
 const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
   default: 'text',
@@ -25,6 +29,10 @@ const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
   warning: 'warning',
   danger: 'danger',
   onPrimary: 'onPrimary',
+  onInk: 'onInk',
+  onInkSecondary: 'onInkSecondary',
+  inkPositive: 'inkPositive',
+  inkNegative: 'inkNegative',
 };
 
 export type TextProps = RNTextProps & {
@@ -34,16 +42,23 @@ export type TextProps = RNTextProps & {
 };
 
 export function Text({ variant = 'body', tone = 'default', align, style, ...rest }: TextProps) {
-  const { colors, font } = useTheme();
+  const { colors, font, displayFont } = useTheme();
+  const display = DISPLAY_VARIANTS.has(variant);
   return (
     <RNText
       {...rest}
       style={[
         Typography[variant],
         { color: colors[TONE_COLOR[tone]], textAlign: align },
-        font,
+        display ? displayFont : font,
+        // Amounts line up in columns (ledger rows, totals).
+        display && styles.tabular,
         style,
       ]}
     />
   );
 }
+
+const styles = StyleSheet.create({
+  tabular: { fontVariant: ['tabular-nums'] },
+});

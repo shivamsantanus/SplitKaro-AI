@@ -1,3 +1,5 @@
+import { StyleSheet } from 'react-native';
+
 import { formatCurrency, isSettled, roundCurrencyAmount } from '@/lib/currency';
 import { Text, type TextProps, type TextTone } from '@/components/ui/text';
 
@@ -21,6 +23,7 @@ export function AmountText({ amount, tone = 'default', signed = false, variant =
   return (
     <Text
       {...rest}
+      style={[styles.tabular, rest.style]}
       variant={variant}
       tone={resolvedTone}
       // Screen readers read U+2212 inconsistently; give them a plain minus.
@@ -29,3 +32,7 @@ export function AmountText({ amount, tone = 'default', signed = false, variant =
     </Text>
   );
 }
+
+const styles = StyleSheet.create({
+  tabular: { fontVariant: ['tabular-nums'] },
+});

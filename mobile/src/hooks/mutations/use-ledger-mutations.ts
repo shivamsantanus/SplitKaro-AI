@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient, type MutateOptions } from '@tanstack/react-query';
 import { useCallback, useRef } from 'react';
 
-import { ApiError, apiRequest } from '@/api/client';
+import { ApiError, apiRequest, newIdempotencyKey } from '@/api/client';
 import type {
   AddGuestsResponse,
   AddMembersResponse,
@@ -157,6 +157,42 @@ export function useAddGuest(groupId: string) {
       }),
     () => invalidateAfter(queryClient, { type: 'membersAdded', groupId }),
   );
+}
+
+// The New Group screen's people: registered ones by email (one all-or-nothing request), then guests by name. Each
+// request gets its own key; a failure is returned, not thrown, because the group already exists by then and the
+// screen goes to it either way, saying what didn't get added.
+export function useAddPeopleToNewGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ groupId, emails, guests }: { groupId: string; emails: string[]; guests: string[] }) => {
+      const failures: unknown[] = [];
+      if (emails.length > 0) {
+        try {
+          await apiRequest<AddMembersResponse>(`/api/groups/${enc(groupId)}/members`, {
+            method: 'POST',
+            body: { emails },
+            idempotencyKey: newIdempotencyKey(),
+          });
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (guests.length > 0) {
+        try {
+          await apiRequest<AddGuestsResponse>(`/api/groups/${enc(groupId)}/members/placeholder`, {
+            method: 'POST',
+            body: { names: guests },
+            idempotencyKey: newIdempotencyKey(),
+          });
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      return failures;
+    },
+    onSettled: (_data, _error, { groupId }) => void invalidateAfter(queryClient, { type: 'membersAdded', groupId }),
+  });
 }
 
 export function useLeaveGroup(groupId: string) {

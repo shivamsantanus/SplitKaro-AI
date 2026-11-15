@@ -87,7 +87,7 @@
       "archived": "This group is archived.",
       "adminOnly": "Only group admins can change this.",
       "whoOwesWhom": "Who Owes Whom",
-      "owes": "owes",
+      "owes": "owes {name}",
       "expenseCount": "{count} expenses",
       "settledAmount": "{amount} settled",
       "goneTitle": "Group not available",
@@ -130,7 +130,18 @@
       "removeMessage": "{name} can be removed only once all of their balances in this group are settled."
     },
     "newGroup": {
-      "description": "Create a group, then add people by email or as guests."
+      "description": "Name the group, then add people now or later.",
+      "addPeople": "Add people",
+      "addPeopleHint": "Optional. Pick friends, or type an email or a guest’s name.",
+      "search": "Search friends or type an email",
+      "addEmail": "Add {email}",
+      "addGuest": "Add “{name}” as a guest",
+      "selected": "{count} selected",
+      "noneYet": "No one added yet",
+      "showAll": "Show all ({count})",
+      "tooMany": "Up to 25 people with accounts and 25 guests here; add more later from Members.",
+      "partialTitle": "Group created",
+      "partialMessage": "Some people weren’t added: {reason} You can add them from Members."
     },
     "settle": {
       "direction": "{payer} paid {receiver}",
@@ -163,9 +174,6 @@
       "simplifyOff": "{actor} turned off simplified payments"
     },
     "people": {
-      "total": "total",
-      "individualSettle": "individual · settle",
-      "goToGroup": "{group} · open",
       "friends": "Friends ({count})",
       "searchPlaceholder": "Search friends by name",
       "noMatch": "No friends match that name.",

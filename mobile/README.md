@@ -289,8 +289,8 @@ languages, except `mobile.dev.*` (developer text, English only); the check enfor
 | `t(key, vars)`, language switch (same API as the web's `LanguageContext`) | `src/i18n/language-context.tsx`, `src/i18n/translations.ts` |
 | Keys are typed: a key that doesn't exist fails `tsc` | `TranslationKey` in `src/i18n/translations.ts` |
 | Server error → localised message (by `code`, then known message, then status) | `src/api/error-message.ts` |
-| Colours: light/dark, 6 accents, semantic money colours | `src/theme/palette.ts` |
-| Spacing, radius, typography; Inter weights 400-900 | `src/theme/tokens.ts`, `src/theme/fonts.ts` |
+| Colours: light/dark, 6 accents, semantic money colours, the ink header | `src/theme/palette.ts` |
+| Spacing, radius, typography; Inter 400-900 for text, Space Grotesk 500-700 for numbers and titles | `src/theme/tokens.ts`, `src/theme/fonts.ts` |
 | Theme mode and accent (`useTheme()`) | `src/theme/theme-context.tsx` |
 | Language, theme mode, accent kept on the device (AsyncStorage) | `src/preferences/preferences.ts` |
 | UI primitives | `src/components/ui/` |
@@ -310,6 +310,64 @@ languages, except `mobile.dev.*` (developer text, English only); the check enfor
 - **Sheets** use Expo UI's native `BottomSheet` (`<Sheet>`), with React Native content inside.
 - Long lists render a `FlatList` of `ListItem`s, not a mapped `ScrollView`
   (`<Screen scroll={false}>`).
+
+### The Phase 12 look ("B + Ledger")
+
+Chosen by the user from three directions; the mockups are local only
+(`docs/native-app/design-mockups/`, git-excluded). How the pieces fit:
+
+- **Ink header** (`InkHeader`, `InkSheet`, `InkTile`, `InkChip` in `ui/ink.tsx`). The main
+  screens (Home, Groups, Personal, Me, a group, Settle up, login) put their key number big
+  (`variant="hero"`) on a deep ink block; the content sits on a sheet that overlaps its
+  bottom edge by `Radius.sheet`. The ink is **never the accent**: money on it uses
+  `inkPositive` / `inkNegative`, so a "+₹" never sits on red or orange in the Rose or Sunset
+  accents.
+- **Status bar.** One controller (`src/theme/status-bar.ts`) sets the icons: light over ink
+  or in dark mode, dark otherwise. The stacks report it on focus (`screenListeners` in
+  `app/_layout.tsx` and `app/(app)/_layout.tsx`; a new ink route goes in `INK_ROUTES`).
+  Never render a `<StatusBar>` component: stacked ones didn't restore after a card push
+  between the nested stacks. Tab screens pass `ink` to `<Screen>` (or paint their
+  `SafeAreaView` ink) so the strip under the status bar is ink too. Stack screens with ink set
+  `headerStyle` to `colors.ink`, so the header and the block read as one and the block
+  scrolls away under it.
+- **Android icons are a font** (`expo-symbols` draws Material Symbols as text). Each icon
+  loads the font itself and stays blank for good if that load fails, which showed as missing
+  icons on a fresh start; `src/theme/fonts.ts` now loads it with the app's fonts, under the
+  splash.
+- **Ledger rows** (`LedgerRow`, `LedgerMonth`, `withLedgerDates` in `ui/ledger.tsx`) for
+  every list of money: a date column that shows the day once per day, the amount on the
+  right with a short note under it, payments on a green band. `ledgerDate()` in `lib/dates.ts`
+  follows the same UTC rule as `formatDate` (an expense's `transactionDate` is UTC midnight,
+  a payment's `createdAt` is local).
+- **Buttons** fill with the accent's darker `fill` shade (`ACCENTS[*].fill`), not the swatch
+  colour, so white text passes 4.5:1 in every accent. `danger` buttons use `dangerFill`.
+  `Button`, `Card`, `Fab` and `InkTile` press with a slight shrink (`PressableScale`), off
+  when the system asks for reduced motion.
+- **Switches** are `Toggle` (`components/ui/toggle.tsx`), never React Native's `Switch`:
+  MIUI and other skins restyle the native one with custom colours, and it looked broken on a
+  Redmi. The thumb has an outline, not a shadow (Android draws an elevation shadow as a
+  polygon under the disabled opacity).
+- **Group page panels** (Balances with the Settle buttons, Who Owes Whom, Insights) all start
+  closed behind toggles on the ink header, one open at a time, so the expense list comes first;
+  the net balance stays in the header. The toggles are one sideways-scrolling row; the open one
+  is filled with the accent (`Button variant="onInk" expanded`), the closed ones are a faint tile.
+- **People tab**: one row per person (net, first place "+N", owes you / you owe), biggest first;
+  tap for the per-place lines (open the group, or Settle for individual payments). Friends is
+  folded behind its heading; a friend row starts an individual payment.
+- **New group** adds people in the same step: one field filters your friends (`/api/friends`,
+  checklist), offers "Add <email>" (looked up first via `/api/users/find`) and "Add <name> as a
+  guest". The group is created, then everyone is added (`useAddPeopleToNewGroup`: emails in one
+  request, guests in another, 25 each); if that fails the group still opens, with an alert
+  pointing at Members. The Create button is pinned above the keyboard, with the picked people
+  as one fixed-height, sideways-scrolling line above it, newest first (a note while empty): the bar never
+  changes height, so picking or removing people never resizes or moves the list. Scrolling the
+  form closes the keyboard (`Screen dismissKeyboardOnScroll`).
+- **Amounts** with paise always show two decimals ("₹565.60"); whole rupees show none
+  (`formatAmount`, checked by `scripts/check-currency.mjs`). The web adopts this in its redesign.
+- **Simplify payments** lives only in group settings (`group-settings.tsx`), with its own
+  mutation that refetches after a refusal too (409 `FORMER_MEMBER_BALANCES`).
+- Space Grotesk and Inter have no Devanagari or Odia glyphs; Android falls back to the
+  system font for those characters, as before.
 
 ## 9. Groups screens (Phase 6)
 
@@ -349,8 +407,8 @@ scrolled through. A 403/404 shows "Group not available" (deleted, left or not yo
 |---|---|
 | Icons (SF Symbols on iOS, Material Symbols on Android, via `expo-symbols`) | `src/components/ui/icon.tsx` |
 | Category icons (the web's lucide choices mapped to both sets) | `src/components/category-icon.tsx` |
-| Expense card, settlement pill | `src/components/groups/feed-items.tsx` |
-| Members, balances, simplify switch, Who Owes Whom, Insights | `src/components/groups/group-summary.tsx` |
+| Expense and payment ledger rows (`ExpenseRow`, `SettlementRow`) | `src/components/groups/feed-items.tsx` |
+| Ink header (your net, members), balances, Who Owes Whom, Insights | `src/components/groups/group-summary.tsx` |
 | Pull to refresh for `FlatList` screens (ignored offline) | `src/hooks/use-pull-refresh.ts` |
 | "Individual Payments" translated (the server sends English) | `groupDisplayName()` in `src/lib/groups.ts` |
 
@@ -359,7 +417,7 @@ scrolled through. A 403/404 shows "Group not available" (deleted, left or not yo
 - Money colours follow Q24: what you owe is rose, never orange, and owed is emerald, never the accent.
 - Amounts use lakh grouping everywhere (`₹4,32,135`); the web's groups page uses the browser's grouping.
 - Groups are sorted by name, with Individual Payments last; the server's order is undefined.
-- The simplify switch is live (admins only), because the plan puts it with the balances.
+- The simplify switch is live (admins only). Since Phase 12 it is in group settings, as on the web.
 
 ## 10. Money screens (Phase 7)
 

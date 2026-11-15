@@ -35,9 +35,10 @@ export function ListItem({ title, subtitle, leading, trailing, onPress, accessib
     </>
   );
 
+  const divider = { borderBottomColor: colors.border };
   if (!onPress) {
     return (
-      <View testID={testID} style={styles.row}>
+      <View testID={testID} style={[styles.row, divider]}>
         {body}
       </View>
     );
@@ -49,21 +50,23 @@ export function ListItem({ title, subtitle, leading, trailing, onPress, accessib
       accessibilityLabel={accessibilityLabel ?? (subtitle ? `${title}, ${subtitle}` : title)}
       onPress={onPress}
       android_ripple={{ color: colors.border }}
-      style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.surfaceSunken }]}>
+      style={({ pressed }) => [styles.row, divider, pressed && styles.pressed]}>
       {body}
     </Pressable>
   );
 }
 
+// A divider row, flush with its container's padding, like a ledger line.
 const styles = StyleSheet.create({
   row: {
     minHeight: 56,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.three,
-    paddingVertical: Spacing.two,
-    paddingHorizontal: Spacing.three,
+    gap: 14,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth * 2,
   },
+  pressed: { opacity: 0.7 },
   body: { flex: 1, gap: Spacing.half },
   trailing: { alignItems: 'flex-end' },
 });

@@ -1,5 +1,5 @@
 import { Stack, useLocalSearchParams } from 'expo-router';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { FlatList, RefreshControl, StyleSheet, View } from 'react-native';
 
 import type { TransactionType } from '@/api/types';
@@ -8,6 +8,7 @@ import { TransactionRow } from '@/components/personal/transaction-row';
 import { Banner } from '@/components/ui/banner';
 import { EmptyState } from '@/components/ui/empty-state';
 import { ErrorState } from '@/components/ui/error-state';
+import { withLedgerDates } from '@/components/ui/ledger';
 import { Segmented } from '@/components/ui/segmented';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Text } from '@/components/ui/text';
@@ -15,9 +16,10 @@ import { usePersonalTransactions } from '@/hooks/queries/use-personal';
 import { useOnline } from '@/hooks/use-online';
 import { usePullRefresh } from '@/hooks/use-pull-refresh';
 import { useLanguage } from '@/i18n/language-context';
+import { ledgerDate } from '@/lib/dates';
 import { useIncludeGroup } from '@/preferences/include-group';
 import { useTheme } from '@/theme/theme-context';
-import { Radius, Spacing } from '@/theme/tokens';
+import { Gutter, Radius, Spacing } from '@/theme/tokens';
 
 type Filter = 'ALL' | TransactionType;
 
@@ -42,12 +44,17 @@ export default function TransactionsScreen() {
   const [includeGroup, setIncludeGroup] = useIncludeGroup();
   const list = usePersonalTransactions(period.month, period.year, filter === 'ALL' ? undefined : filter, includeGroup);
   const { refreshing, onRefresh } = usePullRefresh(() => list.refetch());
+  const rows = useMemo(
+    () => withLedgerDates(list.data ?? [], (txn) => ledgerDate(txn.transactionDate, t, { utc: true })),
+    [list.data, t]
+  );
 
   const header = (
     <View style={styles.header}>
       {!online && <Banner text={t('mobile.offline.banner')} />}
       <MonthStepper value={period} onChange={setPeriod} />
       <Segmented
+        look="underline"
         testID="transactions-filter"
         value={filter}
         onChange={setFilter}
@@ -88,12 +95,11 @@ export default function TransactionsScreen() {
       <FlatList
         testID="transactions-screen"
         style={{ backgroundColor: colors.background }}
-        data={list.data ?? []}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => <TransactionRow txn={item} />}
+        data={rows}
+        keyExtractor={(row) => row.item.id}
+        renderItem={({ item: row }) => <TransactionRow txn={row.item} date={row.date} showDate={row.showDate} />}
         ListHeaderComponent={header}
         ListEmptyComponent={empty}
-        ItemSeparatorComponent={Separator}
         contentContainerStyle={styles.content}
         refreshControl={
           <RefreshControl
@@ -109,12 +115,7 @@ export default function TransactionsScreen() {
   );
 }
 
-function Separator() {
-  return <View style={styles.separator} />;
-}
-
 const styles = StyleSheet.create({
-  content: { padding: Spacing.three, paddingBottom: Spacing.six, flexGrow: 1 },
-  header: { gap: Spacing.three, marginBottom: Spacing.three },
-  separator: { height: Spacing.two },
+  content: { paddingHorizontal: Gutter, paddingTop: Spacing.three, paddingBottom: Spacing.six, flexGrow: 1 },
+  header: { gap: Spacing.three, marginBottom: Spacing.two },
 });

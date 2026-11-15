@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
-import { useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, View } from 'react-native';
+import { useRef, useState, type ReactNode } from 'react';
+import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
 
 import { ApiError, apiRequest, devSessionTools } from '@/api/client';
 import { errorMessage } from '@/api/error-message';
@@ -13,12 +13,15 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { ErrorState } from '@/components/ui/error-state';
 import { Icon } from '@/components/ui/icon';
+import { InkHeader, InkSheet } from '@/components/ui/ink';
 import { Input } from '@/components/ui/input';
 import { ListItem } from '@/components/ui/list-item';
 import { Screen } from '@/components/ui/screen';
 import { Segmented } from '@/components/ui/segmented';
 import { Sheet } from '@/components/ui/sheet';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Text } from '@/components/ui/text';
+import { Toggle } from '@/components/ui/toggle';
 import {
   accountUnsettled,
   useAccountDeletionCheck,
@@ -75,86 +78,156 @@ export default function MeScreen() {
   }
 
   return (
-    <Screen edges={['top']} onRefresh={() => me.refetch()}>
-      <Text variant="title">{t('profile.title')}</Text>
-      {banner && <Banner testID="me-banner" text={banner.text} tone={banner.tone} />}
+    <Screen ink edges={['top']} padded={false} onRefresh={() => me.refetch()}>
+      <InkHeader>
+        {me.data ? (
+          <ProfileHeader profile={me.data} />
+        ) : me.isError || !online ? null : (
+          <View style={styles.headerRow}>
+            <Skeleton width={64} height={64} radius={Radius.pill} color={colors.inkTile} />
+            <View style={[styles.flex, styles.stack]}>
+              <Skeleton width={160} height={24} color={colors.inkTile} />
+              <Skeleton width={200} height={14} color={colors.inkTile} />
+            </View>
+          </View>
+        )}
+      </InkHeader>
 
-      {me.data ? (
-        <Profile profile={me.data} />
-      ) : me.isError ? (
-        <ErrorState testID="me-error" error={me.error} onRetry={() => me.refetch()} />
-      ) : online ? (
-        <ActivityIndicator testID="me-loading" style={styles.loading} color={colors.primary} />
-      ) : null}
+      <InkSheet>
+        {banner && <Banner testID="me-banner" text={banner.text} tone={banner.tone} />}
 
-      <LanguageCard />
-      <AppearanceCard />
-      <NotificationsCard />
-      <AppLockCard />
-      <ActiveGroups />
+        {me.data ? (
+          <Section label={t('profile.title')}>
+            <NameField profile={me.data} />
+            <UpiField profile={me.data} />
+          </Section>
+        ) : me.isError ? (
+          <ErrorState testID="me-error" error={me.error} onRetry={() => me.refetch()} />
+        ) : online ? (
+          <ActivityIndicator testID="me-loading" style={styles.loading} color={colors.primary} />
+        ) : null}
 
-      <Button
-        testID="me-sign-out"
-        title={signingOut ? t('mobile.home.signingOut') : t('profile.logout')}
-        variant="secondary"
-        onPress={onSignOut}
-        loading={signingOut}
-      />
-      <Button
-        testID="me-sign-out-all"
-        title={t('mobile.profile.signOutAll')}
-        variant="dangerGhost"
-        loading={everywhere.isPending}
-        onPress={confirmEverywhere}
-      />
-      {everywhere.isError ? (
-        <Text variant="caption" tone="danger" testID="me-sign-out-all-error">
-          {errorMessage(everywhere.error, t)}
-        </Text>
-      ) : null}
+        <AppearanceSection />
+        <Section label={t('mobile.appearance.language')}>
+          <LanguagePicker />
+        </Section>
+        <Section>
+          <NotificationsRow />
+          <AppLockRow />
+        </Section>
+        <ActiveGroups />
 
-      <DeleteAccount />
+        <View style={styles.account}>
+          <Button
+            testID="me-sign-out"
+            title={signingOut ? t('mobile.home.signingOut') : t('profile.logout')}
+            variant="secondary"
+            icon={<Icon sf="rectangle.portrait.and.arrow.right" md="logout" size={18} color={colors.text} />}
+            onPress={onSignOut}
+            loading={signingOut}
+          />
+          <Button
+            testID="me-sign-out-all"
+            title={t('mobile.profile.signOutAll')}
+            variant="dangerGhost"
+            loading={everywhere.isPending}
+            onPress={confirmEverywhere}
+          />
+          {everywhere.isError ? (
+            <Text variant="caption" tone="danger" testID="me-sign-out-all-error">
+              {errorMessage(everywhere.error, t)}
+            </Text>
+          ) : null}
 
-      {__DEV__ && <DevDiagnostics />}
+          <DeleteAccount />
+        </View>
+
+        {__DEV__ && <DevDiagnostics />}
+      </InkSheet>
     </Screen>
   );
 }
 
-function Profile({ profile }: { profile: MeProfile }) {
+// A titled block of divider rows.
+function Section({ label, trailing, children, testID }: { label?: string; trailing?: ReactNode; children: ReactNode; testID?: string }) {
+  return (
+    <View testID={testID}>
+      {label ? (
+        <View style={styles.sectionHead}>
+          <Text variant="label" tone="muted" style={styles.flex}>
+            {label}
+          </Text>
+          {trailing}
+        </View>
+      ) : null}
+      {children}
+    </View>
+  );
+}
+
+function ProfileHeader({ profile }: { profile: MeProfile }) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const created = new Date(profile.createdAt);
 
   return (
-    <Card testID="me-profile">
-      <View style={styles.profileHead}>
-        <Avatar name={profile.name} size={56} />
-        <View style={styles.flex}>
-          <NameField profile={profile} />
-          <View style={styles.infoRow}>
-            <Icon sf="envelope" md="mail" size={14} color={colors.textMuted} />
-            <Text variant="caption" tone="secondary" numberOfLines={1} style={styles.flex}>
-              {profile.email}
-            </Text>
-          </View>
-          {!Number.isNaN(created.getTime()) && (
-            <View style={styles.infoRow}>
-              <Icon sf="calendar" md="calendar_today" size={14} color={colors.textMuted} />
-              <Text variant="caption" tone="muted">
-                {t('profile.memberSince', { date: formatMonthYear(created.getMonth() + 1, created.getFullYear(), t) })}
-              </Text>
-            </View>
-          )}
-        </View>
+    <View testID="me-profile" style={styles.headerRow}>
+      <View style={[styles.avatarRing, { borderColor: colors.inkBorder }]}>
+        <Avatar name={profile.name} size={64} />
       </View>
-      <UpiField profile={profile} />
-    </Card>
+      <View style={styles.flex}>
+        <Text variant="title" tone="onInk" numberOfLines={2}>
+          {profile.name || t('mobile.profile.noName')}
+        </Text>
+        <Text variant="caption" tone="onInkSecondary" numberOfLines={1}>
+          {profile.email}
+        </Text>
+        {!Number.isNaN(created.getTime()) && (
+          <Text variant="caption" tone="onInkSecondary">
+            {t('profile.memberSince', { date: formatMonthYear(created.getMonth() + 1, created.getFullYear(), t) })}
+          </Text>
+        )}
+      </View>
+    </View>
+  );
+}
+
+// "Name    Aarav Sharma  ✎": tapping it opens the editor in place.
+function ValueRow({
+  testID,
+  label,
+  value,
+  muted,
+  accessibilityLabel,
+  onPress,
+}: {
+  testID: string;
+  label: string;
+  value: string;
+  muted?: boolean;
+  accessibilityLabel: string;
+  onPress: () => void;
+}) {
+  const { colors } = useTheme();
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onPress}
+      android_ripple={{ color: colors.border }}
+      style={[styles.valueRow, { borderBottomColor: colors.border }]}>
+      <Text variant="bodyStrong">{label}</Text>
+      <Text tone={muted ? 'muted' : 'secondary'} numberOfLines={1} style={styles.value}>
+        {value}
+      </Text>
+      <Icon sf="pencil" md="edit" size={16} color={colors.textMuted} />
+    </Pressable>
   );
 }
 
 function NameField({ profile }: { profile: MeProfile }) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
   const update = useUpdateMe();
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState('');
@@ -177,17 +250,14 @@ function NameField({ profile }: { profile: MeProfile }) {
 
   if (!editing) {
     return (
-      <Pressable
+      <ValueRow
         testID="me-name"
-        accessibilityRole="button"
+        label={t('profile.name')}
+        value={profile.name || t('mobile.profile.noName')}
+        muted={!profile.name}
         accessibilityLabel={`${t('profile.name')}: ${profile.name ?? t('mobile.home.nameNotSet')}. ${t('common.edit')}`}
         onPress={start}
-        style={styles.infoRow}>
-        <Text variant="heading" numberOfLines={2} style={styles.shrink}>
-          {profile.name || t('mobile.profile.noName')}
-        </Text>
-        <Icon sf="pencil" md="edit" size={14} color={colors.textMuted} />
-      </Pressable>
+      />
     );
   }
   return (
@@ -216,7 +286,6 @@ function NameField({ profile }: { profile: MeProfile }) {
 
 function UpiField({ profile }: { profile: MeProfile }) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
   const update = useUpdateMe();
   const [editing, setEditing] = useState(false);
   const [upi, setUpi] = useState('');
@@ -240,21 +309,14 @@ function UpiField({ profile }: { profile: MeProfile }) {
 
   if (!editing) {
     return (
-      <Pressable
+      <ValueRow
         testID="me-upi"
-        accessibilityRole="button"
+        label={t('profile.upiId')}
+        value={profile.upiId ? maskUpi(profile.upiId) : t('mobile.profile.addUpi')}
+        muted={!profile.upiId}
         accessibilityLabel={`${t('profile.upiId')}: ${profile.upiId ? maskUpi(profile.upiId) : t('mobile.home.upiNotSet')}. ${t('common.edit')}`}
         onPress={start}
-        style={[styles.upiRow, { borderColor: colors.border }]}>
-        <Icon sf="iphone" md="smartphone" size={16} color={colors.textMuted} />
-        <View style={styles.flex}>
-          <Text variant="label" tone="secondary">
-            {t('profile.upiId')}
-          </Text>
-          <Text tone={profile.upiId ? 'default' : 'muted'}>{profile.upiId ? maskUpi(profile.upiId) : t('mobile.profile.addUpi')}</Text>
-        </View>
-        <Icon sf="pencil" md="edit" size={14} color={colors.textMuted} />
-      </Pressable>
+      />
     );
   }
   return (
@@ -419,7 +481,7 @@ function UnsettledList({ unsettled, onLeave }: { unsettled: AccountUnsettled; on
   const { t } = useLanguage();
   const known = useGroups(false).data;
   const open = (
-    <Text variant="label" tone="primary">
+    <Text variant="caption" tone="primary" style={styles.bold}>
       {t('common.open')}
     </Text>
   );
@@ -462,25 +524,21 @@ function UnsettledList({ unsettled, onLeave }: { unsettled: AccountUnsettled; on
   );
 }
 
-function LanguageCard() {
-  const { t, language, setLanguage } = useLanguage();
+function LanguagePicker() {
+  const { language, setLanguage } = useLanguage();
   return (
-    <Card>
-      <Text variant="label" tone="secondary">
-        {t('mobile.appearance.language')}
-      </Text>
-      <Segmented
-        testID="me-language"
-        value={language}
-        onChange={setLanguage}
-        options={LANGUAGES.map((value) => ({ value, label: LANGUAGE_NAMES[value] }))}
-      />
-    </Card>
+    <Segmented
+      testID="me-language"
+      value={language}
+      onChange={setLanguage}
+      options={LANGUAGES.map((value) => ({ value, label: LANGUAGE_NAMES[value] }))}
+    />
   );
 }
 
-function NotificationsCard() {
+function NotificationsRow() {
   const { t } = useLanguage();
+  const { colors } = useTheme();
   const { permission, enable } = usePushPermission();
   if (permission === null) return null;
 
@@ -492,57 +550,64 @@ function NotificationsCard() {
         : t('mobile.notifications.off');
 
   return (
-    <Card testID="me-notifications">
-      <Text variant="label" tone="secondary">
-        {t('mobile.notifications.title')}
+    <View testID="me-notifications" style={[styles.settingRow, { borderBottomColor: colors.border }]}>
+      <View style={styles.settingHead}>
+        <Icon sf="bell" md="notifications" size={20} color={colors.textSecondary} />
+        <Text variant="bodyStrong" style={styles.flex}>
+          {t('mobile.notifications.title')}
+        </Text>
+      </View>
+      <Text variant="caption" tone="secondary" testID="me-notifications-status" style={styles.settingText}>
+        {text}
       </Text>
-      <Text testID="me-notifications-status">{text}</Text>
       {permission !== 'granted' && (
-        <Button
-          testID="me-notifications-enable"
-          title={permission === 'blocked' ? t('mobile.notifications.openSettings') : t('mobile.notifications.turnOn')}
-          variant="secondary"
-          onPress={() => void enable()}
-        />
+        <View style={styles.settingText}>
+          <Button
+            testID="me-notifications-enable"
+            title={permission === 'blocked' ? t('mobile.notifications.openSettings') : t('mobile.notifications.turnOn')}
+            variant="secondary"
+            size="sm"
+            onPress={() => void enable()}
+          />
+        </View>
       )}
-    </Card>
+    </View>
   );
 }
 
-function AppLockCard() {
+function AppLockRow() {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const lock = useAppLockSetting();
 
   return (
-    <Card testID="me-app-lock">
-      <View style={styles.infoRow}>
+    <View testID="me-app-lock" style={[styles.settingRow, { borderBottomColor: colors.border }]}>
+      <View style={styles.settingHead}>
+        <Icon sf="lock" md="lock" size={20} color={colors.textSecondary} />
         <Text variant="bodyStrong" style={styles.flex}>
           {t('mobile.lock.title')}
         </Text>
-        <Switch
+        <Toggle
           testID="me-app-lock-switch"
           accessibilityLabel={t('mobile.lock.title')}
           value={lock.on}
           disabled={lock.busy}
           onValueChange={(next) => void lock.change(next)}
-          trackColor={{ false: colors.borderStrong, true: colors.primary }}
-          thumbColor={lock.on ? colors.onPrimary : colors.textMuted}
         />
       </View>
-      <Text variant="caption" tone="secondary">
+      <Text variant="caption" tone="secondary" style={styles.settingText}>
         {t('mobile.lock.description')}
       </Text>
       {lock.problem ? (
-        <Text variant="caption" tone="danger" testID="me-app-lock-problem">
+        <Text variant="caption" tone="danger" testID="me-app-lock-problem" style={styles.settingText}>
           {lock.problem}
         </Text>
       ) : null}
-    </Card>
+    </View>
   );
 }
 
-function AppearanceCard() {
+function AppearanceSection() {
   const { t } = useLanguage();
   const { colors, mode, setMode, accent, setAccent } = useTheme();
   const modes: { value: ThemeMode; label: string }[] = [
@@ -552,55 +617,53 @@ function AppearanceCard() {
   ];
 
   return (
-    <Card>
-      <Text variant="label" tone="secondary">
-        {t('profile.appearance')}
-      </Text>
-      <Segmented testID="me-theme-mode" value={mode} onChange={setMode} options={modes} />
-      <Text variant="caption" tone="secondary">
-        {t('profile.themeColor')}
-      </Text>
-      <View style={styles.swatches}>
-        {ACCENT_NAMES.map((name) => {
-          const label = t(`profile.theme${name.charAt(0).toUpperCase()}${name.slice(1)}` as TranslationKey);
-          const selected = accent === name;
-          return (
-            <Pressable
-              key={name}
-              testID={`me-accent-${name}`}
-              accessibilityRole="radio"
-              accessibilityLabel={label}
-              accessibilityState={{ selected }}
-              onPress={() => setAccent(name)}
-              style={[
-                styles.swatch,
-                // The swatch is the accent's own colour, the one value here that can't be a theme token.
-                { backgroundColor: ACCENTS[name].primary, borderColor: selected ? colors.text : 'transparent' },
-              ]}>
-              {selected && <Icon sf="checkmark" md="check" size={16} color={colors.onPrimary} />}
-            </Pressable>
-          );
-        })}
+    <Section label={t('profile.appearance')}>
+      <View style={styles.appearance}>
+        <Segmented testID="me-theme-mode" value={mode} onChange={setMode} options={modes} />
+        <Text variant="caption" tone="secondary">
+          {t('profile.themeColor')}
+        </Text>
+        <View style={styles.swatches}>
+          {ACCENT_NAMES.map((name) => {
+            const label = t(`profile.theme${name.charAt(0).toUpperCase()}${name.slice(1)}` as TranslationKey);
+            const selected = accent === name;
+            return (
+              <Pressable
+                key={name}
+                testID={`me-accent-${name}`}
+                accessibilityRole="radio"
+                accessibilityLabel={label}
+                accessibilityState={{ selected }}
+                onPress={() => setAccent(name)}
+                style={[styles.swatchRing, { borderColor: selected ? colors.text : 'transparent' }]}>
+                {/* The swatch is the accent's own colour, the one value here that can't be a theme token. */}
+                <View style={[styles.swatch, { backgroundColor: ACCENTS[name].primary }]}>
+                  {selected && <Icon sf="checkmark" md="check" size={16} color={colors.onPrimary} />}
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
-    </Card>
+    </Section>
   );
 }
 
 function ActiveGroups() {
   const { t } = useLanguage();
+  const { colors } = useTheme();
   const groups = useGroups(false);
   const real = (groups.data ?? []).filter((group) => !group.isSolo);
 
   return (
-    <Card testID="me-groups">
-      <View style={styles.infoRow}>
-        <Text variant="label" tone="secondary" style={styles.flex}>
-          {t('profile.activeGroups')}
-        </Text>
-        <Text variant="bodyStrong" tone="primary">
+    <Section
+      testID="me-groups"
+      label={t('profile.activeGroups')}
+      trailing={
+        <Text variant="caption" tone="primary" style={styles.bold}>
           {String(real.length)}
         </Text>
-      </View>
+      }>
       {groups.isError ? (
         <ErrorState error={groups.error} onRetry={() => groups.refetch()} />
       ) : !groups.data ? (
@@ -618,15 +681,11 @@ function ActiveGroups() {
             testID={`me-group-${group.id}`}
             title={group.name}
             onPress={() => router.push({ pathname: '/group/[groupId]', params: { groupId: group.id } })}
-            trailing={
-              <Text variant="label" tone="primary">
-                {t('common.open')}
-              </Text>
-            }
+            trailing={<Icon sf="chevron.right" md="chevron_right" size={18} color={colors.textMuted} />}
           />
         ))
       )}
-    </Card>
+    </Section>
   );
 }
 
@@ -655,7 +714,7 @@ function DevDiagnostics() {
 
   return (
     <Card>
-      <Text variant="label" tone="secondary">
+      <Text variant="label" tone="muted">
         {t('mobile.dev.title')}
       </Text>
       <Text testID="dev-realtime">{t('mobile.dev.realtime', { status: realtime })}</Text>
@@ -671,20 +730,30 @@ function DevDiagnostics() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  shrink: { flexShrink: 1 },
+  bold: { fontWeight: '700' },
+  stack: { gap: Spacing.two },
   loading: { paddingVertical: Spacing.five },
-  profileHead: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.three },
-  infoRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
-  upiRow: {
+  headerRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three },
+  avatarRing: { borderWidth: 3, borderRadius: Radius.pill },
+  sectionHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingTop: Spacing.two, paddingBottom: Spacing.one },
+  valueRow: {
+    minHeight: 56,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.two,
-    paddingTop: Spacing.two,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.three,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth * 2,
   },
-  editor: { gap: Spacing.two },
+  value: { flex: 1, textAlign: 'right' },
+  editor: { gap: Spacing.two, paddingVertical: Spacing.three },
   editorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
   unsettled: { gap: Spacing.two },
+  settingRow: { paddingVertical: 14, gap: Spacing.one, borderBottomWidth: StyleSheet.hairlineWidth * 2 },
+  settingHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, minHeight: 32 },
+  settingText: { marginLeft: 20 + Spacing.three },
+  appearance: { gap: Spacing.three, paddingVertical: Spacing.two },
   swatches: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.three },
-  swatch: { width: 40, height: 40, borderRadius: Radius.pill, borderWidth: 3, alignItems: 'center', justifyContent: 'center' },
+  swatchRing: { borderWidth: 2.5, borderRadius: Radius.pill, padding: 2 },
+  swatch: { width: 36, height: 36, borderRadius: Radius.pill, alignItems: 'center', justifyContent: 'center' },
+  account: { gap: Spacing.two, paddingTop: Spacing.three },
 });

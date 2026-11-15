@@ -5,11 +5,15 @@ import { useNotificationTaps, usePushRegistration } from '@/notifications/push';
 import { useResumePendingUpi } from '@/payments/pending-upi';
 import { RealtimeConnection } from '@/realtime/realtime-connection';
 import { useIncomingShare } from '@/sharing/incoming-share';
+import { setInkOnTop } from '@/theme/status-bar';
 import { useTheme } from '@/theme/theme-context';
+
+// Every tab starts with an ink header, and so do a group and Settle up.
+const INK_ROUTES: ReadonlySet<string> = new Set(['(tabs)', 'group/[groupId]', 'settle']);
 
 export default function AppLayout() {
   const { t } = useLanguage();
-  const { font } = useTheme();
+  const { displayFont } = useTheme();
   usePushRegistration();
   useNotificationTaps();
   useIncomingShare();
@@ -18,7 +22,10 @@ export default function AppLayout() {
   return (
     <>
       <RealtimeConnection />
-      <Stack screenOptions={{ headerTitleStyle: { ...font, fontWeight: '800' } }}>
+      <Stack
+        screenOptions={{ headerTitleStyle: { ...displayFont, fontWeight: '700' }, headerShadowVisible: false }}
+        // Light status-bar icons on the routes whose top is ink (see theme/status-bar.ts).
+        screenListeners={({ route }) => ({ focus: () => setInkOnTop(INK_ROUTES.has(route.name)) })}>
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         {/* Above the tabs, so the tab bar is hidden on a group. */}
         <Stack.Screen name="group/[groupId]" options={{ title: '' }} />
